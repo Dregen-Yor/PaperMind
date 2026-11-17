@@ -16,6 +16,8 @@ app startup
   → register preview controller
 ```
 
+初始化数据库时，先恢复旧 PDF 事务并补齐历史列，再恢复或执行文档迁移。迁移保留旧 PDF，将副本写入 `.document-migration/staged/`，准备文档 SQL 表并切换目录，通过应用受管读取路径校验所有来源的 SHA-256 与大小后才最终提交 schema 版本。最后删除旧副本和日志；准备后的失败只有在旧副本全部可验证时才能回滚。新建数据库直接使用 `DOCUMENT_SCHEMA`。
+
 主窗口开启 sandbox 和 context isolation，关闭 Node integration。preload 只通过 `window.db` 和 `window.preview` 暴露白名单能力。
 
 ## 2. PDF Import and Reading
@@ -25,12 +27,12 @@ renderer selects PDF
   → fileData crosses typed IPC
   → main process validates metadata and ownership
   → stage managed file
-  → write paper metadata
+  → write document metadata
   → finalize file transaction
   → papermind-paper:// serves PDF with range support
 ```
 
-导入、替换、删除等选定操作使用 `paperFileTransactions.ts` 暂存、回滚和启动恢复。SQLite 与文件系统并没有共享事务管理器，因此异常恢复依赖显式状态和补偿逻辑。
+导入、替换、删除等选定操作使用 `documentFiles.ts` 暂存、回滚和启动恢复。文件按类型保存在 `userData/documents/<id>/source.pdf`（或 `source.docx`、`source.md`）。PDF 创建返回安全元数据，不返回绝对路径；PDF URL 仍由主进程协议服务读取同一受管路径。删除在 SQLite 提交后移除受管目录。SQLite 与文件系统并没有共享事务管理器，因此异常恢复依赖显式状态和补偿逻辑。
 
 批注经 `highlight` API 写入 SQLite，并由 `paper` store 在阅读组件之间共享。当前阅读页码/位置由 renderer 写入 `localStorage`，不会进入数据库或备份。
 

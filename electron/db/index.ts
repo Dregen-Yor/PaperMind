@@ -1,9 +1,10 @@
 import Database from 'better-sqlite3'
 import { app } from 'electron'
-import { join, resolve } from 'path'
-import { createHash } from 'crypto'
-import { mkdirSync, writeFileSync, readFileSync, unlinkSync, existsSync, readdirSync, lstatSync } from 'fs'
-import { SCHEMA } from './schema'
+import { join } from 'path'
+import { mkdirSync, readdirSync, lstatSync } from 'fs'
+import { DOCUMENT_SCHEMA, LEGACY_PAPER_SCHEMA } from './schema'
+import { migrateLocalDocuments, recoverDocumentMigration } from './documentMigration'
+import { createDocumentFiles, documentSourcePath, sourceHash, fileStat } from '../documentFiles'
 import { createDoclingRepository } from './docling'
 import { createDocumentSummaryRepository } from './documentSummary'
 import { createAbstractCheckpointRepository } from './abstractCheckpoint'
@@ -13,30 +14,25 @@ import { migrateWebPageHistory } from './webQaMigration'
 import { normalizeSourceList } from '../../src/utils/sourceRef'
 import { stripApiKeysFromSettings } from '../../src/utils/exportSanitize'
 import { planFragmentMerge } from '../../src/utils/highlightMerge'
-import { isSafePaperId, storedPaperFilePath } from '../paperProtocol'
+import { isSafePaperId } from '../paperProtocol'
 import { migrateChatRuns } from './chatRun'
 import { normalizeSettingForImport, validateBackupInput, validatePaperCreateInput, validateChatMessageWrite, validateChatMessagePatch } from './backupValidation'
-import { createPaperFileTransactions, type PaperFileChange } from './paperFileTransactions'
+import { createPaperFileTransactions } from './paperFileTransactions'
 import type { KnowledgeBase } from '../../src/types/paper'
 
 let db: Database.Database
 let papersDir: string
-let paperFiles: ReturnType<typeof createPaperFileTransactions>
+let paperFiles: ReturnType<typeof createDocumentFiles>
 
-function paperFileRemovals(papers: Array<{ id: string; file_path: string }>): PaperFileChange[] {
-  return papers.filter(paper => storedPaperFilePath(paper.id, paper.file_path, papersDir))
-    .map(paper => ({ id: paper.id, data: null }))
+function paperFileRemovals(papers: Array<{ id: string }>) {
+  return papers.map(paper => ({ id: paper.id, type: 'pdf' as const, data: null }))
 }
 
 function checkedPaperDestination(id: unknown, allowExisting: boolean): string {
   if (!isSafePaperId(id)) throw new Error('论文 ID 无效')
-  const filePath = join(papersDir, `${id}.pdf`)
-  try {
-    const stat = lstatSync(filePath)
-    if (!allowExisting || !stat.isFile()) throw new Error('论文 PDF 目标路径无效')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-  }
+  const filePath = documentSourcePath(papersDir, { id, type: 'pdf' })
+  const stat = fileStat(filePath)
+  if (stat && (!allowExisting || !stat.isFile())) throw new Error('论文 PDF 目标路径无效')
   return filePath
 }
 
@@ -44,44 +40,42 @@ export function initDb() {
   if (db?.open) db.close()
   const userData = app.getPath('userData')
   const dbPath = join(userData, 'papermind.db')
-  papersDir = join(userData, 'papers')
-  mkdirSync(papersDir, { recursive: true })
+  papersDir = join(userData, 'documents')
+  const legacyPapersRoot = join(userData, 'papers')
 
   db = new Database(dbPath)
   db.pragma('journal_mode = WAL')
   db.pragma('foreign_keys = ON')
-  db.exec(SCHEMA)
-  paperFiles = createPaperFileTransactions(db, papersDir)
-  // Recover interrupted file switches before migrations or callers see the data.
+  const migration = { db, userData, documentsRoot: papersDir, legacyPapersRoot }
+  // Older installations may lack columns required by the SQL copy. Recover
+  // their existing PDF transactions before reading any source bytes.
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='papers'").get()) {
+    db.exec(LEGACY_PAPER_SCHEMA)
+    mkdirSync(legacyPapersRoot, { recursive: true })
+    createPaperFileTransactions(db, legacyPapersRoot).recover()
+    const add = (table: string, name: string, definition: string) => {
+      const columns = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]
+      if (!columns.some(column => column.name === name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`)
+    }
+    add('highlights', 'start_offset', 'INTEGER DEFAULT 0')
+    add('highlights', 'end_offset', 'INTEGER DEFAULT 0')
+    add('paper_trees', 'build_config_hash', "TEXT DEFAULT ''")
+    add('messages', 'error', "TEXT DEFAULT ''")
+    add('messages', 'truncated', 'INTEGER DEFAULT 0')
+    add('messages', 'context', "TEXT DEFAULT ''")
+    add('papers', 'file_hash', "TEXT DEFAULT ''")
+    add('paper_abstracts', 'pipeline_version', 'INTEGER NOT NULL DEFAULT 0')
+    migrateChatRuns(db)
+  }
+  recoverDocumentMigration(migration)
+  migrateLocalDocuments(migration)
+  db.exec(DOCUMENT_SCHEMA)
+  paperFiles = createDocumentFiles(db, papersDir)
   paperFiles.recover()
+  migrateChatRuns(db)
   migrateWebPageHistory(db)
   const webSnapshotColumns = (db.prepare('PRAGMA table_info(web_snapshots)').all() as Array<{ name: string }>).map(row => row.name)
   if (!webSnapshotColumns.includes('visual_pdf')) db.exec('ALTER TABLE web_snapshots ADD COLUMN visual_pdf BLOB')
-
-  // Migration: highlight character offsets (added 2026-08-16)
-  const highlightCols = (db.prepare('PRAGMA table_info(highlights)').all() as Array<{ name: string }>).map(c => c.name)
-  if (!highlightCols.includes('start_offset')) db.exec('ALTER TABLE highlights ADD COLUMN start_offset INTEGER DEFAULT 0')
-  if (!highlightCols.includes('end_offset')) db.exec('ALTER TABLE highlights ADD COLUMN end_offset INTEGER DEFAULT 0')
-
-  // 语义树建树配置指纹（2026-09-15）。旧记录留空串即可：空串永远不等于任何
-  // 真实指纹，那些树会被当作过期并重建，不需要回填。
-  const treeCols = (db.prepare('PRAGMA table_info(paper_trees)').all() as Array<{ name: string }>).map(c => c.name)
-  if (!treeCols.includes('build_config_hash')) db.exec("ALTER TABLE paper_trees ADD COLUMN build_config_hash TEXT DEFAULT ''")
-
-  // 消息失败/截断标记（#2/#3，2026-09-21）
-  const messageCols = (db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).map(c => c.name)
-  if (!messageCols.includes('error')) db.exec("ALTER TABLE messages ADD COLUMN error TEXT DEFAULT ''")
-  if (!messageCols.includes('truncated')) db.exec('ALTER TABLE messages ADD COLUMN truncated INTEGER DEFAULT 0')
-  if (!messageCols.includes('context')) db.exec("ALTER TABLE messages ADD COLUMN context TEXT DEFAULT ''")
-  migrateChatRuns(db)
-
-  // 论文文件内容哈希（#10，2026-09-21）。旧行留空串：空值不参与重复导入查重。
-  const paperCols = (db.prepare('PRAGMA table_info(papers)').all() as Array<{ name: string }>).map(c => c.name)
-  if (!paperCols.includes('file_hash')) db.exec("ALTER TABLE papers ADD COLUMN file_hash TEXT DEFAULT ''")
-
-  // Reports saved before pipeline versioning may contain figures now rejected by Docling.
-  const abstractCols = (db.prepare('PRAGMA table_info(paper_abstracts)').all() as Array<{ name: string }>).map(c => c.name)
-  if (!abstractCols.includes('pipeline_version')) db.exec('ALTER TABLE paper_abstracts ADD COLUMN pipeline_version INTEGER NOT NULL DEFAULT 0')
 
   // Seed default knowledge base
   const count = (db.prepare('SELECT COUNT(*) AS n FROM knowledge_bases').get() as { n: number }).n
@@ -92,10 +86,10 @@ export function initDb() {
 
   // 历史碎片合并（#7，2026-09-21）：一次划选被按文本节点拆成的多行，合并为一条
   const fragmentRows = db.prepare(
-    'SELECT id, paper_id, page_num, text, start_offset, end_offset, created_at, note FROM highlights',
+    'SELECT id, document_id, page_num, text, start_offset, end_offset, created_at, note FROM highlights',
   ).all() as Array<{
     id: string
-    paper_id: string
+    document_id: string
     page_num: number
     text: string
     start_offset: number
@@ -104,7 +98,7 @@ export function initDb() {
     note: string
   }>
   const mergePlan = planFragmentMerge(fragmentRows.map(r => ({
-    id: r.id, paperId: r.paper_id, pageNum: r.page_num, text: r.text,
+    id: r.id, paperId: r.document_id, pageNum: r.page_num, text: r.text,
     startOffset: r.start_offset, endOffset: r.end_offset, createdAt: r.created_at,
     note: r.note ?? '',
   })))
@@ -128,7 +122,7 @@ export const kbApi = {
   },
   remove: (id: string) => {
     paperFiles.recover()
-    const papers = db.prepare('SELECT id, file_path FROM papers WHERE knowledge_base_id = ?').all(id) as { id: string; file_path: string }[]
+    const papers = db.prepare('SELECT id FROM documents WHERE knowledge_base_id = ?').all(id) as { id: string }[]
     paperFiles.run(paperFileRemovals(papers), () => {
       db.prepare('DELETE FROM knowledge_bases WHERE id = ?').run(id)
     })
@@ -138,89 +132,78 @@ export const kbApi = {
 // ---------- Papers ----------
 export const paperApi = {
   list: () => {
-    const rows = db.prepare('SELECT * FROM papers ORDER BY added_at DESC').all() as any[]
+    const rows = db.prepare("SELECT * FROM documents WHERE type='pdf' ORDER BY added_at DESC").all() as any[]
     return rows.map(deserializePaper)
   },
   get: (id: string) => {
-    const row = db.prepare('SELECT * FROM papers WHERE id = ?').get(id) as any
+    const row = db.prepare("SELECT * FROM documents WHERE id=? AND type='pdf'").get(id) as any
     return row ? deserializePaper(row) : null
   },
   filePath: (id: string): string | null => {
-    const row = db.prepare('SELECT file_path FROM papers WHERE id = ?').get(id) as { file_path: string } | undefined
-    return storedPaperFilePath(id, row?.file_path, papersDir)
+    const row = db.prepare('SELECT type FROM documents WHERE id=?').get(id) as { type: string } | undefined
+    return row?.type === 'pdf' ? paperFiles.path(id) : null
   },
   restoreFile: (id: unknown, fileData: unknown): void => {
     paperFiles.recover()
     if (!isSafePaperId(id)) throw new Error('论文 ID 无效')
-    const row = db.prepare('SELECT file_path, file_hash FROM papers WHERE id = ?').get(id) as { file_path: string; file_hash: string } | undefined
-    if (!row) throw new Error('论文不存在')
-    if (!/^[a-f0-9]{64}$/i.test(row.file_hash ?? '')) throw new Error('这篇论文没有可信的原文件哈希，无法安全补回 PDF；请使用包含原文件的备份恢复。')
-    const destination = checkedPaperDestination(id, false)
-    if (typeof row.file_path !== 'string' || resolve(row.file_path) !== resolve(destination)) throw new Error('论文 PDF 保存路径无效')
-    if (typeof fileData !== 'string' || !fileData || fileData.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(fileData)) {
-      throw new Error('PDF 文件数据无效')
-    }
+    const row = db.prepare('SELECT type,source_hash FROM documents WHERE id=?').get(id) as { type: string; source_hash: string } | undefined
+    if (!row || row.type !== 'pdf') throw new Error('论文不存在或类型不匹配')
+    if (!/^[a-f0-9]{64}$/i.test(row.source_hash ?? '')) throw new Error('这篇论文没有可信的原文件哈希，无法安全补回 PDF；请使用包含原文件的备份恢复。')
+    checkedPaperDestination(id, false)
+    if (typeof fileData !== 'string' || !fileData || fileData.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(fileData)) throw new Error('PDF 文件数据无效')
     const bytes = Buffer.from(fileData, 'base64')
     if (bytes.toString('base64') !== fileData) throw new Error('PDF 文件数据无效')
-    // Match the known original bytes; pdf.js also accepts leading data before
-    // the PDF header, so repair must not impose a stricter signature check.
-    if (createHash('sha256').update(bytes).digest('hex') !== row.file_hash.toLowerCase()) throw new Error('所选 PDF 与原论文不匹配，请选择原始 PDF 文件。')
-    paperFiles.run([{ id, data: bytes }], () => {
-      // Recheck after recovery/planning: repair never replaces an existing file.
+    // Exact trusted bytes also accept leading PDF data supported by pdf.js.
+    if (sourceHash(bytes) !== row.source_hash.toLowerCase()) throw new Error('所选 PDF 与原论文不匹配，请选择原始 PDF 文件。')
+    paperFiles.run([{ id, type: 'pdf', data: bytes }], () => {
       checkedPaperDestination(id, false)
-      db.prepare('UPDATE papers SET file_path = ? WHERE id = ?').run(destination, id)
+      db.prepare('UPDATE documents SET source_size=? WHERE id=?').run(bytes.length, id)
     })
   },
-  // create: fileData is base64; we write it to disk and store only the path
   create: (paper: unknown) => {
     validatePaperCreateInput(paper)
-    if (!db.prepare('SELECT 1 FROM knowledge_bases WHERE id = ?').get(paper.knowledgeBaseId)) throw new Error('论文知识库不存在')
-    if (db.prepare('SELECT 1 FROM papers WHERE id = ?').get(paper.id)) throw new Error('论文 ID 已存在')
-    const filePath = checkedPaperDestination(paper.id, false)
-    writeFileSync(filePath, Buffer.from(paper.fileData, 'base64'))
-    try {
-      db.prepare(`INSERT INTO papers
-        (id, knowledge_base_id, title, authors, abstract, year, tags, status, file_name, file_path, file_hash, added_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    if (!db.prepare('SELECT 1 FROM knowledge_bases WHERE id=?').get(paper.knowledgeBaseId)) throw new Error('论文知识库不存在')
+    if (db.prepare('SELECT 1 FROM documents WHERE id=?').get(paper.id)) throw new Error('论文 ID 已存在')
+    checkedPaperDestination(paper.id, false)
+    const bytes = Buffer.from(paper.fileData, 'base64')
+    const hash = sourceHash(bytes)
+    if (paper.fileHash && paper.fileHash.toLowerCase() !== hash) throw new Error('PDF 哈希不匹配')
+    paperFiles.run([{ id: paper.id, type: 'pdf', data: bytes }], () => {
+      db.prepare(`INSERT INTO documents
+        (id, knowledge_base_id, type, title, creators, description, year, tags, status, source_name, source_hash, source_size, added_at, updated_at)
+        VALUES (?, ?, 'pdf', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
         paper.id, paper.knowledgeBaseId, paper.title, JSON.stringify(paper.authors),
         paper.abstract, paper.year, JSON.stringify(paper.tags), paper.status,
-        paper.fileName, filePath, paper.fileHash ?? '', paper.addedAt,
+        paper.fileName, hash, bytes.length, paper.addedAt, paper.addedAt,
       )
-    } catch (error) {
-      if (existsSync(filePath)) unlinkSync(filePath)
-      throw error
-    }
-    return { ...paper, fileHash: paper.fileHash ?? '', filePath }
+    })
+    return { ...paper, fileHash: hash }
   },
   update: (id: string, patch: any) => {
-    const current = db.prepare('SELECT * FROM papers WHERE id = ?').get(id) as any
+    const current = db.prepare("SELECT * FROM documents WHERE id=? AND type='pdf'").get(id) as any
     if (!current) return
     const merged = {
       title: patch.title ?? current.title,
-      authors: patch.authors !== undefined ? JSON.stringify(patch.authors) : current.authors,
-      abstract: patch.abstract ?? current.abstract,
+      authors: patch.authors !== undefined ? JSON.stringify(patch.authors) : current.creators,
+      abstract: patch.abstract ?? current.description,
       year: patch.year ?? current.year,
       tags: patch.tags !== undefined ? JSON.stringify(patch.tags) : current.tags,
       status: patch.status ?? current.status,
       knowledge_base_id: patch.knowledgeBaseId ?? current.knowledge_base_id,
     }
-    db.prepare(`UPDATE papers SET title=?, authors=?, abstract=?, year=?, tags=?, status=?, knowledge_base_id=? WHERE id=?`)
+    db.prepare(`UPDATE documents SET title=?, creators=?, description=?, year=?, tags=?, status=?, knowledge_base_id=? WHERE id=?`)
       .run(merged.title, merged.authors, merged.abstract, merged.year, merged.tags, merged.status, merged.knowledge_base_id, id)
   },
   remove: (id: string) => {
     paperFiles.recover()
-    const row = db.prepare('SELECT file_path FROM papers WHERE id = ?').get(id) as any
-    const removals = row ? paperFileRemovals([{ id, file_path: row.file_path }]) : []
+    const row = db.prepare("SELECT id FROM documents WHERE id=? AND type='pdf'").get(id) as any
+    const removals = row ? paperFileRemovals([{ id }]) : []
     paperFiles.run(removals, () => {
-      db.prepare('DELETE FROM papers WHERE id = ?').run(id)
+      db.prepare("DELETE FROM documents WHERE id=? AND type='pdf'").run(id)
     })
   },
-  // read PDF binary as base64 for the renderer
-  readFile: (id: string) => {
-    const row = db.prepare('SELECT file_path FROM papers WHERE id = ?').get(id) as any
-    if (!row?.file_path || !existsSync(row.file_path)) return null
-    return readFileSync(row.file_path).toString('base64')
-  },
+  // PDF-only compatibility façade; paths never cross into the renderer.
+  readFile: (id: string) => paperApi.filePath(id) ? paperFiles.read(id)?.toString('base64') ?? null : null,
 }
 
 function deserializePaper(row: any) {
@@ -228,13 +211,13 @@ function deserializePaper(row: any) {
     id: row.id,
     knowledgeBaseId: row.knowledge_base_id,
     title: row.title,
-    authors: JSON.parse(row.authors),
-    abstract: row.abstract,
+    authors: JSON.parse(row.creators),
+    abstract: row.description,
     year: row.year,
     tags: JSON.parse(row.tags),
     status: row.status,
-    fileName: row.file_name,
-    fileHash: row.file_hash ?? '',
+    fileName: row.source_name,
+    fileHash: row.source_hash ?? '',
     addedAt: row.added_at,
   }
 }
@@ -246,22 +229,22 @@ export const chatApi = {
     return convs.map(c => ({
       id: c.id,
       title: c.title,
-      paperIds: JSON.parse(c.paper_ids),
+      paperIds: JSON.parse(c.document_ids),
       createdAt: c.created_at,
       messages: (db.prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY timestamp ASC').all(c.id) as any[])
         .map(m => ({ id: m.id, role: m.role, content: m.content, sources: normalizeSourceList(JSON.parse(m.sources)), timestamp: m.timestamp, error: m.error ?? '', truncated: !!m.truncated, context: m.context ?? '', runId: m.run_id || undefined, runStatus: m.run_status || undefined })),
     }))
   },
   createConversation: (conv: { id: string; title: string; paperIds: string[]; createdAt: number }) => {
-    db.prepare('INSERT INTO conversations (id, title, paper_ids, created_at) VALUES (?, ?, ?, ?)')
+    db.prepare('INSERT INTO conversations (id, title, document_ids, created_at) VALUES (?, ?, ?, ?)')
       .run(conv.id, conv.title, JSON.stringify(conv.paperIds), conv.createdAt)
     return { ...conv, messages: [] }
   },
   updateConversation: (id: string, patch: { title?: string; paperIds?: string[] }) => {
     const cur = db.prepare('SELECT * FROM conversations WHERE id = ?').get(id) as any
     if (!cur) return
-    db.prepare('UPDATE conversations SET title=?, paper_ids=? WHERE id=?')
-      .run(patch.title ?? cur.title, patch.paperIds ? JSON.stringify(patch.paperIds) : cur.paper_ids, id)
+    db.prepare('UPDATE conversations SET title=?, document_ids=? WHERE id=?')
+      .run(patch.title ?? cur.title, patch.paperIds ? JSON.stringify(patch.paperIds) : cur.document_ids, id)
   },
   removeConversation: (id: string) => db.prepare('DELETE FROM conversations WHERE id = ?').run(id),
   addMessage: (input: unknown) => {
@@ -292,10 +275,10 @@ export const chatApi = {
 // ---------- Highlights ----------
 export const highlightApi = {
   listByPaper: (paperId: string) => {
-    const rows = db.prepare('SELECT * FROM highlights WHERE paper_id = ? ORDER BY created_at ASC').all(paperId) as any[]
+    const rows = db.prepare('SELECT * FROM highlights WHERE document_id = ? ORDER BY created_at ASC').all(paperId) as any[]
     return rows.map(r => ({
       id: r.id,
-      paperId: r.paper_id,
+      paperId: r.document_id,
       text: r.text,
       pageNum: r.page_num,
       color: r.color,
@@ -306,7 +289,7 @@ export const highlightApi = {
     }))
   },
   create: (h: { id: string; paperId: string; text: string; pageNum: number; color: string; note: string; startOffset?: number; endOffset?: number; createdAt: number }) => {
-    db.prepare('INSERT INTO highlights (id, paper_id, text, page_num, color, note, start_offset, end_offset, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    db.prepare('INSERT INTO highlights (id, document_id, text, page_num, color, note, start_offset, end_offset, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(h.id, h.paperId, h.text, h.pageNum, h.color, h.note, h.startOffset ?? 0, h.endOffset ?? 0, h.createdAt)
     return { ...h, startOffset: h.startOffset ?? 0, endOffset: h.endOffset ?? 0 }
   },
@@ -332,13 +315,13 @@ export const settingsApi = {
 
 // ---------- Paper Indexes ----------
 export const indexApi = {
-  list: () => (db.prepare('SELECT paper_id FROM paper_indexes').all() as any[]).map(r => r.paper_id as string),
+  list: () => (db.prepare('SELECT document_id FROM document_indexes').all() as any[]).map(r => r.document_id as string),
   get: (paperId: string) => {
-    const row = db.prepare('SELECT index_json, pages_json FROM paper_indexes WHERE paper_id = ?').get(paperId) as any
+    const row = db.prepare('SELECT index_json, pages_json FROM document_indexes WHERE document_id = ?').get(paperId) as any
     return row ? { indexJson: row.index_json, pagesJson: row.pages_json } : null
   },
   set: (paperId: string, indexJson: string, pagesJson: string) => {
-    db.prepare('INSERT INTO paper_indexes (paper_id, index_json, pages_json, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(paper_id) DO UPDATE SET index_json=excluded.index_json, pages_json=excluded.pages_json, created_at=excluded.created_at')
+    db.prepare('INSERT INTO document_indexes (document_id, index_json, pages_json, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(document_id) DO UPDATE SET index_json=excluded.index_json, pages_json=excluded.pages_json, created_at=excluded.created_at')
       .run(paperId, indexJson, pagesJson, Date.now())
   },
 }
@@ -348,7 +331,7 @@ export const indexApi = {
 // 建树元信息（模型 / 提示版本 / 指纹 / token / 时延）随行保存，供判断是否需要重建（§10.3）。
 function deserializeTree(row: any) {
   return {
-    paperId: row.paper_id,
+    paperId: row.document_id,
     treeJson: row.tree_json,
     blocksJson: row.blocks_json,
     schemaVersion: row.schema_version,
@@ -371,21 +354,21 @@ export const treeApi = {
    */
   list: (filter?: { schemaVersion?: number; buildConfigHash?: string }) => {
     const rows = (filter
-      ? db.prepare('SELECT paper_id FROM paper_trees WHERE schema_version = ? AND build_config_hash = ?')
+      ? db.prepare('SELECT document_id FROM document_trees WHERE schema_version = ? AND build_config_hash = ?')
           .all(filter.schemaVersion, filter.buildConfigHash)
-      : db.prepare('SELECT paper_id FROM paper_trees').all()) as any[]
-    return rows.map(r => r.paper_id as string)
+      : db.prepare('SELECT document_id FROM document_trees').all()) as any[]
+    return rows.map(r => r.document_id as string)
   },
   get: (paperId: string) => {
-    const row = db.prepare('SELECT * FROM paper_trees WHERE paper_id = ?').get(paperId) as any
+    const row = db.prepare('SELECT * FROM document_trees WHERE document_id = ?').get(paperId) as any
     return row ? deserializeTree(row) : null
   },
   set: (paperId: string, record: any) => {
-    db.prepare(`INSERT INTO paper_trees
-      (paper_id, tree_json, blocks_json, schema_version, prompt_version, build_model,
+    db.prepare(`INSERT INTO document_trees
+      (document_id, tree_json, blocks_json, schema_version, prompt_version, build_model,
        source_hash, build_config_hash, input_tokens, output_tokens, build_latency_ms, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(paper_id) DO UPDATE SET
+      ON CONFLICT(document_id) DO UPDATE SET
         tree_json=excluded.tree_json, blocks_json=excluded.blocks_json,
         schema_version=excluded.schema_version, prompt_version=excluded.prompt_version,
         build_model=excluded.build_model, source_hash=excluded.source_hash,
@@ -399,7 +382,7 @@ export const treeApi = {
         record.buildLatencyMs ?? 0, Date.now(),
       )
   },
-  remove: (paperId: string) => db.prepare('DELETE FROM paper_trees WHERE paper_id = ?').run(paperId),
+  remove: (paperId: string) => db.prepare('DELETE FROM document_trees WHERE document_id = ?').run(paperId),
 }
 
 export const getDoclingRepository = () => createDoclingRepository(db)
@@ -408,15 +391,19 @@ export const getAbstractCheckpointRepository = () => createAbstractCheckpointRep
 export const getPaperAbstractRepository = () => createPaperAbstractRepository(db)
 export const getWebQaRepository = () => createWebQaRepository(db)
 
+function legacyBackupRows(rows: unknown[]) {
+  return (rows as Record<string, unknown>[]).map(({ document_id, ...row }) => ({ ...row, paper_id: document_id }))
+}
+
 /** 全量导出。默认剔除设置里的明文 API Key，勾选后才原样带出（#5）。 */
 export function exportAll(opts: { includeApiKey?: boolean } = {}) {
   // An earlier rollback can still hold an original in quarantine. Never turn
   // that recoverable PDF into a successful backup with fileData: null.
   paperFiles.recover()
-  const paperRows = db.prepare('SELECT * FROM papers ORDER BY added_at DESC').all() as any[]
+  const paperRows = db.prepare("SELECT * FROM documents WHERE type='pdf' ORDER BY added_at DESC").all() as any[]
   const papers = paperRows.map(row => ({
     ...deserializePaper(row),
-    fileData: existsSync(row.file_path) ? readFileSync(row.file_path).toString('base64') : null,
+    fileData: paperFiles.read(row.id)?.toString('base64') ?? null,
   }))
   const settingsRows = db.prepare('SELECT * FROM settings').all() as Array<{ key: string; value: string }>
   return {
@@ -425,12 +412,12 @@ export function exportAll(opts: { includeApiKey?: boolean } = {}) {
     knowledgeBases: kbApi.list(),
     papers,
     conversations: chatApi.listConversations(),
-    highlights: db.prepare('SELECT * FROM highlights').all(),
-    paperIndexes: db.prepare('SELECT paper_id, index_json, pages_json FROM paper_indexes').all(),
-    paperTrees: db.prepare('SELECT * FROM paper_trees').all(),
+    highlights: legacyBackupRows(db.prepare('SELECT * FROM highlights').all()),
+    paperIndexes: legacyBackupRows(db.prepare('SELECT document_id, index_json, pages_json FROM document_indexes').all()),
+    paperTrees: legacyBackupRows(db.prepare('SELECT * FROM document_trees').all()),
     docling: getDoclingRepository().exportBackup(),
     documentSummary: getDocumentSummaryRepository().exportBackup(),
-    paperAbstracts: db.prepare('SELECT * FROM paper_abstracts').all(),
+    paperAbstracts: legacyBackupRows(db.prepare('SELECT * FROM document_abstracts').all()),
     webQa: getWebQaRepository().exportBackup(),
     settings: opts.includeApiKey ? settingsRows : stripApiKeysFromSettings(settingsRows),
   }
@@ -438,9 +425,9 @@ export function exportAll(opts: { includeApiKey?: boolean } = {}) {
 
 export function clearAll() {
   paperFiles.recover()
-  const papers = db.prepare('SELECT id, file_path FROM papers').all() as { id: string; file_path: string }[]
+  const papers = db.prepare('SELECT id FROM documents').all() as { id: string }[]
   paperFiles.run(paperFileRemovals(papers), () => {
-    db.exec('DELETE FROM web_qa_messages; DELETE FROM web_qa_sessions; DELETE FROM web_snapshots; DELETE FROM web_pages; DELETE FROM messages; DELETE FROM conversations; DELETE FROM highlights; DELETE FROM papers; DELETE FROM knowledge_bases; DELETE FROM settings;')
+    db.exec('DELETE FROM web_qa_messages; DELETE FROM web_qa_sessions; DELETE FROM web_snapshots; DELETE FROM web_pages; DELETE FROM messages; DELETE FROM conversations; DELETE FROM highlights; DELETE FROM documents; DELETE FROM knowledge_bases; DELETE FROM settings;')
     db.prepare('INSERT INTO knowledge_bases (id, name, description, color, created_at) VALUES (?, ?, ?, ?, ?)')
       .run('default', '默认知识库', '未分类论文', '#3db8a0', Date.now())
   })
@@ -465,26 +452,24 @@ export function importAll(input: unknown) {
 
   for (const paper of papers) checkedPaperDestination(paper.id, true)
 
-  // Only regular PDFs directly in the managed directory participate. Stage
-  // replacements first, and quarantine obsolete files until SQL commits.
-  const fileChanges = new Map<string, PaperFileChange>()
-  for (const name of readdirSync(papersDir)) {
-    if (!name.endsWith('.pdf')) continue
-    const id = name.slice(0, -4)
-    if (isSafePaperId(id) && lstatSync(join(papersDir, name)).isFile()) {
-      fileChanges.set(id, { id, data: null })
+  // Discover managed directories, including orphaned imports. Stage replacement
+  // sources first; obsolete directories remain until SQL commits.
+  const fileChanges = new Map<string, { id: string; type: 'pdf'; data: Buffer | null }>()
+  for (const id of readdirSync(papersDir)) {
+    if (isSafePaperId(id) && lstatSync(join(papersDir, id)).isDirectory()) {
+      fileChanges.set(id, { id, type: 'pdf', data: null })
     }
   }
   for (const paper of papers) {
     fileChanges.set(paper.id, {
-      id: paper.id,
+      id: paper.id, type: 'pdf',
       // Missing bytes must not retain a same-ID PDF from before the restore.
       data: typeof paper.fileData === 'string' ? Buffer.from(paper.fileData, 'base64') : null,
     })
   }
 
   paperFiles.run([...fileChanges.values()], () => {
-    db.exec('DELETE FROM web_qa_messages; DELETE FROM web_qa_sessions; DELETE FROM web_snapshots; DELETE FROM web_pages; DELETE FROM messages; DELETE FROM conversations; DELETE FROM highlights; DELETE FROM paper_indexes; DELETE FROM paper_trees; DELETE FROM document_parses; DELETE FROM document_assets; DELETE FROM abstract_checkpoints; DELETE FROM paper_abstracts; DELETE FROM papers; DELETE FROM knowledge_bases; DELETE FROM settings;')
+    db.exec('DELETE FROM web_qa_messages; DELETE FROM web_qa_sessions; DELETE FROM web_snapshots; DELETE FROM web_pages; DELETE FROM messages; DELETE FROM conversations; DELETE FROM highlights; DELETE FROM document_indexes; DELETE FROM document_trees; DELETE FROM document_parses; DELETE FROM document_assets; DELETE FROM abstract_checkpoints; DELETE FROM document_abstracts; DELETE FROM documents; DELETE FROM knowledge_bases; DELETE FROM settings;')
 
     for (const kb of kbs) {
       db.prepare('INSERT INTO knowledge_bases (id, name, description, color, created_at) VALUES (?, ?, ?, ?, ?)')
@@ -492,16 +477,20 @@ export function importAll(input: unknown) {
     }
 
     for (const p of papers) {
-      db.prepare(`INSERT INTO papers
-        (id, knowledge_base_id, title, authors, abstract, year, tags, status, file_name, file_path, file_hash, added_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(p.id, p.knowledgeBaseId, p.title ?? '', JSON.stringify(p.authors ?? []),
-          p.abstract ?? '', p.year ?? 0, JSON.stringify(p.tags ?? []), p.status ?? 'unread',
-          p.fileName ?? '', join(papersDir, `${p.id}.pdf`), p.fileHash ?? '', p.addedAt ?? Date.now())
+      const bytes = typeof p.fileData === 'string' ? Buffer.from(p.fileData, 'base64') : null
+      const hash = bytes ? sourceHash(bytes) : p.fileHash ?? ''
+      if (bytes && p.fileHash && p.fileHash.toLowerCase() !== hash) throw new Error('备份 PDF 哈希不匹配')
+      db.prepare(`INSERT INTO documents
+        (id, knowledge_base_id, type, title, creators, description, year, tags, status, source_name, source_hash, source_size, added_at, updated_at)
+        VALUES (?, ?, 'pdf', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        p.id, p.knowledgeBaseId, p.title ?? '', JSON.stringify(p.authors ?? []),
+        p.abstract ?? '', p.year ?? 0, JSON.stringify(p.tags ?? []), p.status ?? 'unread',
+        p.fileName ?? '', hash, bytes?.length ?? 0, p.addedAt ?? Date.now(), p.addedAt ?? Date.now(),
+      )
     }
 
     for (const c of conversations) {
-      db.prepare('INSERT INTO conversations (id, title, paper_ids, created_at) VALUES (?, ?, ?, ?)')
+      db.prepare('INSERT INTO conversations (id, title, document_ids, created_at) VALUES (?, ?, ?, ?)')
         .run(c.id, c.title, JSON.stringify(c.paperIds ?? []), c.createdAt ?? Date.now())
       for (const m of (c.messages ?? [])) {
         db.prepare('INSERT INTO messages (id, conversation_id, role, content, sources, error, truncated, context, run_id, run_status, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
@@ -513,24 +502,24 @@ export function importAll(input: unknown) {
     }
 
     for (const h of highlights) {
-      db.prepare('INSERT INTO highlights (id, paper_id, text, page_num, color, note, start_offset, end_offset, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(h.id, h.paper_id ?? h.paperId, h.text, h.page_num ?? h.pageNum ?? 0, h.color ?? '#c9a84c',
+      db.prepare('INSERT INTO highlights (id, document_id, text, page_num, color, note, start_offset, end_offset, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(h.id, h.paper_id ?? h.document_id ?? h.paperId, h.text, h.page_num ?? h.pageNum ?? 0, h.color ?? '#c9a84c',
           h.note ?? '', h.start_offset ?? h.startOffset ?? 0, h.end_offset ?? h.endOffset ?? 0,
           h.created_at ?? h.createdAt ?? Date.now())
     }
 
     for (const ix of indexes) {
-      db.prepare('INSERT INTO paper_indexes (paper_id, index_json, pages_json, created_at) VALUES (?, ?, ?, ?)')
-        .run(ix.paper_id ?? ix.paperId, ix.index_json ?? ix.indexJson, ix.pages_json ?? ix.pagesJson, Date.now())
+      db.prepare('INSERT INTO document_indexes (document_id, index_json, pages_json, created_at) VALUES (?, ?, ?, ?)')
+        .run(ix.paper_id ?? ix.document_id ?? ix.paperId, ix.index_json ?? ix.indexJson, ix.pages_json ?? ix.pagesJson, Date.now())
     }
 
     for (const t of trees) {
-      db.prepare(`INSERT INTO paper_trees
-        (paper_id, tree_json, blocks_json, schema_version, prompt_version, build_model,
+      db.prepare(`INSERT INTO document_trees
+        (document_id, tree_json, blocks_json, schema_version, prompt_version, build_model,
          source_hash, build_config_hash, input_tokens, output_tokens, build_latency_ms, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(
-          t.paper_id ?? t.paperId, t.tree_json ?? t.treeJson, t.blocks_json ?? t.blocksJson,
+          t.paper_id ?? t.document_id ?? t.paperId, t.tree_json ?? t.treeJson, t.blocks_json ?? t.blocksJson,
           t.schema_version ?? t.schemaVersion ?? 1, t.prompt_version ?? t.promptVersion ?? '',
           t.build_model ?? t.buildModel ?? '', t.source_hash ?? t.sourceHash ?? '',
           t.build_config_hash ?? t.buildConfigHash ?? '',
@@ -545,7 +534,7 @@ export function importAll(input: unknown) {
 
     for (const row of paperAbstracts) {
       getPaperAbstractRepository().save({
-        paperId: row.paper_id ?? row.paperId,
+        paperId: row.paper_id ?? row.document_id ?? row.paperId,
         content: row.content,
         sources: typeof row.sources_json === 'string' ? JSON.parse(row.sources_json) : row.sources ?? [],
         truncated: !!row.truncated,

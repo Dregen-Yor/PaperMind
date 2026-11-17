@@ -172,12 +172,12 @@ describe('same backup import task before and after IPC boundary changes', () => 
     expect(exportAll().knowledgeBases[0].name).toBe('')
   })
 
-  it('does not delete a file outside the managed paper directory from a stale database row', () => {
+  it('does not interpret source display names as filesystem paths when deleting', () => {
     const protectedFile = join(appPath.userData, 'protected.pdf')
     writeFileSync(protectedFile, 'keep me')
     const direct = new Database(join(appPath.userData, 'papermind.db'))
     try {
-      direct.prepare('UPDATE papers SET file_path = ? WHERE id = ?').run(protectedFile, 'paper-empty-label')
+      direct.prepare('UPDATE documents SET source_name = ? WHERE id = ?').run(protectedFile, 'paper-empty-label')
     } finally { direct.close() }
     paperApi.remove('paper-empty-label')
     expect(existsSync(protectedFile)).toBe(true)
@@ -185,19 +185,21 @@ describe('same backup import task before and after IPC boundary changes', () => 
 
   it('rejects a symlinked PDF destination before touching its target', () => {
     const protectedFile = join(appPath.userData, 'protected.pdf')
-    const link = join(appPath.userData, 'papers', 'symlink-paper.pdf')
+    mkdirSync(join(appPath.userData, 'documents', 'symlink-paper'))
+    const link = join(appPath.userData, 'documents', 'symlink-paper', 'source.pdf')
     symlinkSync(protectedFile, link)
     expect(() => importAll(backup('symlink-paper'))).toThrow()
     expect(readFileSync(protectedFile, 'utf8')).toBe('keep me')
+    rmSync(join(appPath.userData, 'documents', 'symlink-paper'), { recursive: true })
   })
 
   it('rejects a blocked PDF destination before replacing database rows', () => {
     const before = exportAll().papers.map((paper: { id: string }) => paper.id)
-    mkdirSync(join(appPath.userData, 'papers', 'blocked-paper.pdf'))
+    mkdirSync(join(appPath.userData, 'documents', 'blocked-paper', 'source.pdf'), { recursive: true })
     expect(() => importAll(backup('blocked-paper'))).toThrow()
     const direct = new Database(join(appPath.userData, 'papermind.db'))
     try {
-      expect((direct.prepare('SELECT id FROM papers ORDER BY id').all() as Array<{ id: string }>).map(row => row.id)).toEqual(before)
+      expect((direct.prepare('SELECT id FROM documents ORDER BY id').all() as Array<{ id: string }>).map(row => row.id)).toEqual(before)
     } finally { direct.close() }
   })
 

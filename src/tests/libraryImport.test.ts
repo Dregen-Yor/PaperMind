@@ -35,7 +35,7 @@ beforeEach(() => {
   vi.mocked(parsePdfMeta).mockImplementation(async file => metadata(file.name))
   vi.mocked(window.db.paper.contentUrl).mockResolvedValue(null)
   vi.mocked(window.db.paper.create).mockImplementation(async paper => ({
-    ...paper, fileHash: paper.fileHash ?? '', filePath: `/test/papers/${paper.id}.pdf`,
+    ...paper, fileHash: paper.fileHash ?? '',
   }))
   vi.mocked(window.db.paper.restoreFile).mockResolvedValue(undefined)
   vi.mocked(ElMessageBox.confirm).mockResolvedValue(confirmResult)

@@ -22,13 +22,13 @@ export function createDoclingRepository(db: Database.Database) {
     return `data:${row.mime};base64,${row.bytes.toString('base64')}`
   }
   const get = (paperId: string, sourceHash: string, configHash: string): DoclingRecord | null => {
-    const row = db.prepare('SELECT document_json FROM document_parses WHERE paper_id = ? AND source_hash = ? AND config_hash = ?').get(paperId, sourceHash, configHash) as { document_json: string } | undefined
+    const row = db.prepare('SELECT document_json FROM document_parses WHERE document_id = ? AND source_hash = ? AND config_hash = ?').get(paperId, sourceHash, configHash) as { document_json: string } | undefined
     if (!row) return null
     try {
       const document: unknown = JSON.parse(row.document_json)
       if (!isParsedDocument(document)) return null
       for (const item of document.items) for (const image of item.images) {
-        if (!image.assetId || image.data || !db.prepare('SELECT id FROM document_assets WHERE id = ? AND paper_id = ?').get(image.assetId, paperId)) return null
+        if (!image.assetId || image.data || !db.prepare('SELECT id FROM document_assets WHERE id = ? AND document_id = ?').get(image.assetId, paperId)) return null
       }
       return { document: assignTypedDocumentIds(document), sourceHash, configHash, cached: true }
     } catch { return null }
@@ -43,15 +43,15 @@ export function createDoclingRepository(db: Database.Database) {
         if (image.data) {
           const { mime, bytes } = decodeImage(image.data)
           const id = imageIdentity(paperId, image.data)
-          db.prepare('INSERT OR IGNORE INTO document_assets (id, paper_id, mime, bytes) VALUES (?, ?, ?, ?)').run(id, paperId, mime, bytes)
+          db.prepare('INSERT OR IGNORE INTO document_assets (id, document_id, mime, bytes) VALUES (?, ?, ?, ?)').run(id, paperId, mime, bytes)
           image.assetId = id
           delete image.data
-        } else if (!image.assetId || !db.prepare('SELECT id FROM document_assets WHERE id = ? AND paper_id = ?').get(image.assetId, paperId)) {
+        } else if (!image.assetId || !db.prepare('SELECT id FROM document_assets WHERE id = ? AND document_id = ?').get(image.assetId, paperId)) {
           throw new Error('Docling 原文素材不存在，请重新解析')
         }
       }
-      db.prepare(`INSERT INTO document_parses (paper_id, source_hash, config_hash, document_json, created_at)
-        VALUES (?, ?, ?, ?, ?) ON CONFLICT(paper_id) DO UPDATE SET
+      db.prepare(`INSERT INTO document_parses (document_id, source_hash, config_hash, document_json, created_at)
+        VALUES (?, ?, ?, ?, ?) ON CONFLICT(document_id) DO UPDATE SET
         source_hash=excluded.source_hash, config_hash=excluded.config_hash,
         document_json=excluded.document_json, created_at=excluded.created_at`)
         .run(paperId, record.sourceHash, record.configHash, JSON.stringify(document), Date.now())
@@ -59,8 +59,8 @@ export function createDoclingRepository(db: Database.Database) {
     return { ...record, document, cached: true }
   }
   const exportBackup = () => ({
-    parses: db.prepare('SELECT * FROM document_parses').all(),
-    assets: (db.prepare('SELECT * FROM document_assets').all() as Array<{ id: string; paper_id: string; mime: string; bytes: Buffer }>).map(row => ({ id: row.id, paper_id: row.paper_id, data: `data:${row.mime};base64,${row.bytes.toString('base64')}` })),
+    parses: (db.prepare('SELECT * FROM document_parses').all() as Array<Record<string, unknown>>).map(({ document_id, ...row }) => ({ ...row, paper_id: document_id })),
+    assets: (db.prepare('SELECT * FROM document_assets').all() as Array<{ id: string; document_id: string; mime: string; bytes: Buffer }>).map(row => ({ id: row.id, paper_id: row.document_id, data: `data:${row.mime};base64,${row.bytes.toString('base64')}` })),
   })
   const importBackup = (value: unknown) => {
     const backup = value as { parses?: any[]; assets?: any[] } | undefined
@@ -70,11 +70,11 @@ export function createDoclingRepository(db: Database.Database) {
       for (const asset of assets) {
         if (typeof asset?.paper_id !== 'string' || typeof asset?.data !== 'string' || asset.id !== imageIdentity(asset.paper_id, asset.data)) throw new Error('备份中的 Docling 素材身份无效')
         const { mime, bytes } = decodeImage(asset.data)
-        db.prepare('INSERT INTO document_assets (id, paper_id, mime, bytes) VALUES (?, ?, ?, ?)').run(asset.id, asset.paper_id, mime, bytes)
+        db.prepare('INSERT INTO document_assets (id, document_id, mime, bytes) VALUES (?, ?, ?, ?)').run(asset.id, asset.paper_id, mime, bytes)
       }
       for (const row of parses) {
         if (!ASSET_ID_PATTERN.test(row?.source_hash ?? '') || !ASSET_ID_PATTERN.test(row?.config_hash ?? '') || !isParsedDocument(JSON.parse(row.document_json))) throw new Error('备份中的 Docling 解析缓存无效')
-        db.prepare('INSERT INTO document_parses (paper_id, source_hash, config_hash, document_json, created_at) VALUES (?, ?, ?, ?, ?)').run(row.paper_id, row.source_hash, row.config_hash, row.document_json, row.created_at ?? Date.now())
+        db.prepare('INSERT INTO document_parses (document_id, source_hash, config_hash, document_json, created_at) VALUES (?, ?, ?, ?, ?)').run(row.paper_id, row.source_hash, row.config_hash, row.document_json, row.created_at ?? Date.now())
         if (!get(row.paper_id, row.source_hash, row.config_hash)) throw new Error('备份缺少 Docling 原文素材')
       }
     })()

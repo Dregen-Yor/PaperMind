@@ -29,7 +29,7 @@ Electron main process
   ├─ local PDF protocol and web preview controllers
   └─ official Docling HTTPS client
                 │
-                ├─ SQLite + userData/papers
+                ├─ SQLite + userData/documents
                 └─ Docling and captured web resources
 ```
 
@@ -57,10 +57,10 @@ visualSummary store
 
 ### 本地数据
 
-- 论文文件由主进程管理在 `userData/papers/`，renderer 不接收任意文件路径。
+- 论文文件由主进程管理在 `userData/documents/<id>/source.pdf`，renderer 不接收任意文件路径。
 - 元数据、会话、索引、批注和摘要记录保存在 SQLite。
 - 阅读位置保存在 renderer `localStorage`，不在 SQLite。
-- `paperFileTransactions.ts` 为部分文件/数据库组合操作提供暂存、回滚和启动恢复，但不构成跨资源 ACID 事务。
+- `documentFiles.ts` 为部分文件/数据库组合操作提供暂存、回滚和启动恢复，但不构成跨资源 ACID 事务。
 - 默认备份会移除明文 API key，且不导出 `abstract_checkpoints`。
 
 ## 4. 仓库结构

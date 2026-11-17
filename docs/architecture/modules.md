@@ -91,18 +91,21 @@ PDF 阅读位置由 `PdfViewer.vue` 维护在 `localStorage`。批注的共享�
 
 ### `electron/db/`
 
-SQLite schema 包含 19 张表，覆盖：
+SQLite 当前文档 schema 包含 21 张表，覆盖：
 
-- knowledge base、paper、highlight；
+- knowledge base、document、highlight；
 - conversation、message 和 settings 中的 profile 配置；
 - index、tree 与 E-k5 状态；
 - web snapshot、网页问答；
-- paper abstract 与统一 document summary；
+- document abstract 与统一 document summary；
+- document resource 与 schema version；
 - legacy parse/asset/checkpoint compatibility data。
 
 `electron/db/index.ts` 组装公开 API、初始化 schema 和恢复流程；各 repository 负责具体领域。数据库 API 改动需同步检查 schema、repository、IPC contract、preload、全局类型和测试 mock。
 
-文件与数据库组合操作通过 `paperFileTransactions.ts` 暂存并在失败时回滚，启动时也会清理/恢复已知中断状态。这是可恢复性机制，不是通用分布式事务。
+文档源文件由 `electron/documentFiles.ts` 按 ID 和类型解析到受管目录；PDF API 名称暂时保留，但仓库 SQL 使用文档表和 `document_id`。`electron/db/documentMigration.ts` 保存文件阶段日志，协调旧 PDF 复制、SQL 准备、目录切换、源文件验证和 schema 最终提交。旧 `paperFileTransactions.ts` 仅用于迁移前恢复旧文件事务。
+
+文件与数据库组合操作通过 `documentFiles.ts` 暂存并在失败时回滚，启动时也会清理/恢复已知中断状态。这是可恢复性机制，不是通用分布式事务。
 
 ## IPC Surface
 

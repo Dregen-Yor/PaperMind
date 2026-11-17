@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSy
 import { join } from 'path'
 import { tmpdir } from 'os'
 import Database from 'better-sqlite3'
+import { LEGACY_PAPER_SCHEMA } from '../../electron/db/schema'
 
 const environment = vi.hoisted(() => ({
   userData: '',
@@ -11,6 +12,7 @@ const environment = vi.hoisted(() => ({
   writes: 0,
   failMoveAt: 0,
   moves: 0,
+  observeRemove: undefined as ((path: string) => void) | undefined,
   recoveryFailureStage: 'idle' as 'idle' | 'install' | 'rollback',
 }))
 
@@ -18,7 +20,7 @@ vi.mock('electron', () => ({ app: { getPath: () => environment.userData } }))
 vi.mock('fs', async () => {
   const actual = await vi.importActual<typeof import('fs')>('fs')
   const beforeMove = (source: unknown) => {
-    if (!environment.failMoveAt || !/[/\\]papers[/\\]original-[ab]\.pdf$/.test(String(source))) return
+    if (!environment.failMoveAt || !/[/\\]documents[/\\]original-[ab]$/.test(String(source))) return
     environment.moves++
     if (environment.moves === environment.failMoveAt) {
       environment.failMoveAt = 0
@@ -31,7 +33,8 @@ vi.mock('fs', async () => {
       if (environment.failWriteAt && String(args[1]).includes('replacement PDF')) {
         environment.writes++
         if (environment.writes === environment.failWriteAt) {
-          environment.failWriteAt = 0
+          environment.observeRemove = undefined
+  environment.failWriteAt = 0
           throw new Error('injected PDF write failure')
         }
       }
@@ -39,16 +42,20 @@ vi.mock('fs', async () => {
     },
     renameSync: (...args: Parameters<typeof actual.renameSync>) => {
       const source = String(args[0])
-      if (environment.recoveryFailureStage === 'install' && /[/\\]new[/\\]original-a\.pdf$/.test(source)) {
+      if (environment.recoveryFailureStage === 'install' && /[/\\]new[/\\]original-a$/.test(source)) {
         environment.recoveryFailureStage = 'rollback'
         throw new Error('injected replacement install failure')
       }
-      if (environment.recoveryFailureStage === 'rollback' && /[/\\]old[/\\]original-a\.pdf$/.test(source)) {
+      if (environment.recoveryFailureStage === 'rollback' && /[/\\]old[/\\]original-a$/.test(source)) {
         environment.recoveryFailureStage = 'idle'
         throw new Error('injected original restore failure')
       }
       beforeMove(args[0])
       return actual.renameSync(...args)
+    },
+    rmSync: (...args: Parameters<typeof actual.rmSync>) => {
+      environment.observeRemove?.(String(args[0]))
+      return actual.rmSync(...args)
     },
     unlinkSync: (...args: Parameters<typeof actual.unlinkSync>) => {
       beforeMove(args[0])
@@ -65,7 +72,7 @@ let direct: Database.Database
 let before: ReturnType<typeof exportAll>
 
 const pdfData = (text: string) => Buffer.from(`%PDF-1.7\n${text}`).toString('base64')
-const paperPath = (id: string) => join(environment.userData, 'papers', `${id}.pdf`)
+const paperPath = (id: string) => join(environment.userData, 'documents', id, 'source.pdf')
 
 function paper(id: string, text = 'replacement PDF') {
   return {
@@ -99,12 +106,13 @@ function assertOriginalState() {
   expect(exportAll({ includeApiKey: true }).settings).toEqual(before.settings)
 }
 
-function rejectDeletes(table: 'papers' | 'knowledge_bases' | 'settings', condition = '1') {
+function rejectDeletes(table: 'documents' | 'knowledge_bases' | 'settings', condition = '1') {
   direct.exec(`CREATE TRIGGER reject_delete BEFORE DELETE ON ${table}
     WHEN ${condition} BEGIN SELECT RAISE(ABORT, 'injected SQL failure'); END`)
 }
 
 beforeEach(() => {
+  environment.observeRemove = undefined
   environment.failWriteAt = 0
   environment.writes = 0
   environment.failMoveAt = 0
@@ -123,6 +131,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  environment.observeRemove = undefined
   environment.failWriteAt = 0
   environment.failMoveAt = 0
   environment.recoveryFailureStage = 'idle'
@@ -132,6 +141,31 @@ afterEach(() => {
 afterAll(() => rmSync(taskRoot, { recursive: true, force: true }))
 
 describe('database and PDF recovery consistency', () => {
+  it('upgrades old columns and recovers legacy files before preparing the document schema', () => {
+    direct.close()
+    environment.userData = mkdtempSync(join(taskRoot, 'old-install-'))
+    const legacyRoot = join(environment.userData, 'papers')
+    mkdirSync(legacyRoot)
+    direct = new Database(join(environment.userData, 'papermind.db'))
+    direct.exec(LEGACY_PAPER_SCHEMA)
+    direct.prepare('INSERT INTO knowledge_bases(id,name,created_at) VALUES (?,?,?)').run('kb', 'Old', 1)
+    direct.prepare('INSERT INTO papers(id,knowledge_base_id,file_name,file_path,added_at) VALUES (?,?,?,?,?)')
+      .run('legacy', 'kb', 'old.pdf', join(legacyRoot, 'legacy.pdf'), 1)
+    writeFileSync(join(legacyRoot, 'legacy.pdf'), '%PDF-1.7\nold')
+    direct.exec('ALTER TABLE papers DROP COLUMN file_hash; ALTER TABLE highlights DROP COLUMN start_offset; ALTER TABLE highlights DROP COLUMN end_offset; ALTER TABLE paper_trees DROP COLUMN build_config_hash; ALTER TABLE paper_abstracts DROP COLUMN pipeline_version; DROP TABLE abstract_checkpoints')
+    initDb()
+    expect(paperApi.readFile('legacy')).toBe(Buffer.from('%PDF-1.7\nold').toString('base64'))
+    expect(direct.prepare("SELECT version FROM papermind_schema_versions WHERE domain='document-domain'").pluck().get()).toBe(1)
+    expect(direct.prepare('SELECT source_size FROM documents WHERE id=?').pluck().get('legacy')).toBe(12)
+    expect(existsSync(join(legacyRoot, 'legacy.pdf'))).toBe(false)
+  })
+
+  it('marks stranded chat runs interrupted on current-schema startup', () => {
+    direct.prepare("UPDATE messages SET run_id='active',run_status='streaming' WHERE id='original-message'").run()
+    initDb()
+    expect(chatApi.listConversations()[0].messages[0].runStatus).toBe('interrupted')
+  })
+
   it.each([1, 2])('preserves the original library, PDFs, chat and settings when imported PDF write %s fails', writeNumber => {
     environment.failWriteAt = writeNumber
     expect(() => importAll(replacementBackup())).toThrow('injected PDF write failure')
@@ -140,7 +174,7 @@ describe('database and PDF recovery consistency', () => {
 
   it('restores the first original PDF if moving the second PDF during import fails', () => {
     environment.failMoveAt = 2
-    expect(() => importAll(replacementBackup())).toThrow('injected PDF move failure')
+    expect(() => importAll({ ...replacementBackup(), papers: [paper('original-a'), paper('original-b')] })).toThrow('injected PDF move failure')
     assertOriginalState()
   })
 
@@ -160,10 +194,10 @@ describe('database and PDF recovery consistency', () => {
     expect(chatApi.listConversations()).toEqual(before.conversations)
     expect(settingsApi.get('huggingface_token')).toBe('original-token')
     expect(existsSync(paperPath('original-a'))).toBe(false)
-    const journalRoot = join(environment.userData, '.paper-file-transactions')
+    const journalRoot = join(environment.userData, '.document-file-transactions')
     const journals = readdirSync(journalRoot)
     expect(journals).toHaveLength(1)
-    expect(readFileSync(join(journalRoot, journals[0], 'old', 'original-a.pdf'), 'utf8')).toBe('%PDF-1.7\noriginal PDF A')
+    expect(readFileSync(join(journalRoot, journals[0], 'old', 'original-a', 'source.pdf'), 'utf8')).toBe('%PDF-1.7\noriginal PDF A')
 
     environment.recoveryFailureStage = 'idle'
     clearAll()
@@ -187,25 +221,26 @@ describe('database and PDF recovery consistency', () => {
     expect(backup.papers.find(row => row.id === 'original-b')?.fileData).toBe(pdfData('original PDF B'))
     expect(backup.conversations).toEqual(before.conversations)
     expect(backup.settings).toEqual(before.settings)
-    expect(readdirSync(join(environment.userData, '.paper-file-transactions'))).toEqual([])
+    expect(readdirSync(join(environment.userData, '.document-file-transactions'))).toEqual([])
   })
 
   it.each([false, true])('recovers a persisted file journal on initDb with SQL commit marker %s', committed => {
     const transactionId = '12345678-1234-4234-8234-123456789abc'
-    const journalRoot = join(environment.userData, '.paper-file-transactions')
+    const journalRoot = join(environment.userData, '.document-file-transactions')
     const transactionDir = join(journalRoot, transactionId)
     mkdirSync(join(transactionDir, 'old'), { recursive: true })
     mkdirSync(join(transactionDir, 'new'))
-    renameSync(paperPath('original-a'), join(transactionDir, 'old', 'original-a.pdf'))
+    renameSync(join(environment.userData, 'documents', 'original-a'), join(transactionDir, 'old', 'original-a'))
+    mkdirSync(join(environment.userData, 'documents', 'original-a'))
     writeFileSync(paperPath('original-a'), '%PDF-1.7\ncommitted replacement PDF')
     writeFileSync(join(transactionDir, 'manifest.json'), JSON.stringify({
       version: 1,
       id: transactionId,
-      entries: [{ id: 'original-a', hadOriginal: true, hasReplacement: true }],
+      entries: [{ id: 'original-a', type: 'pdf', hadOriginal: true, hasReplacement: true }],
     }))
     if (committed) {
       direct.transaction(() => {
-        direct.prepare('UPDATE papers SET title = ? WHERE id = ?').run('Committed title', 'original-a')
+        direct.prepare('UPDATE documents SET title = ? WHERE id = ?').run('Committed title', 'original-a')
         direct.prepare('INSERT INTO paper_file_transactions (id) VALUES (?)').run(transactionId)
       })()
     }
@@ -252,16 +287,30 @@ describe('database and PDF recovery consistency', () => {
     assertOriginalState()
   })
 
-  it.each(['knowledge base', 'all data'])('restores every PDF and row if deleting %s fails on its second file', operation => {
-    environment.failMoveAt = 2
-    expect(() => operation === 'knowledge base' ? kbApi.remove('library') : clearAll()).toThrow('injected PDF move failure')
-    assertOriginalState()
+  it('keeps the managed source directory present until the SQL delete commits', () => {
+    direct.close()
+    // A failed delete proves no source or directory is removed before commit.
+    direct = new Database(join(environment.userData, 'papermind.db'))
+    const visibleRowCounts: number[] = []
+    environment.observeRemove = path => {
+      if (path === join(environment.userData, 'documents', 'original-a')) {
+        visibleRowCounts.push(direct.prepare('SELECT COUNT(*) FROM documents WHERE id=?').pluck().get('original-a') as number)
+      }
+    }
+    rejectDeletes('documents', "OLD.id = 'original-a'")
+    expect(() => paperApi.remove('original-a')).toThrow('injected SQL failure')
+    expect(readFileSync(paperPath('original-a'), 'utf8')).toBe('%PDF-1.7\noriginal PDF A')
+    expect(visibleRowCounts).toEqual([])
+    direct.exec('DROP TRIGGER reject_delete')
+    paperApi.remove('original-a')
+    expect(visibleRowCounts).toEqual([0])
+    expect(existsSync(join(environment.userData, 'documents', 'original-a'))).toBe(false)
   })
 
   it.each(['paper', 'knowledge base', 'all data'])('restores PDFs and dependent rows if deleting %s fails in SQLite', operation => {
     if (operation === 'knowledge base') rejectDeletes('knowledge_bases', "OLD.id = 'library'")
     else if (operation === 'all data') rejectDeletes('settings')
-    else rejectDeletes('papers', "OLD.id = 'original-a'")
+    else rejectDeletes('documents', "OLD.id = 'original-a'")
     expect(() => {
       if (operation === 'knowledge base') kbApi.remove('library')
       else if (operation === 'all data') clearAll()
@@ -271,6 +320,7 @@ describe('database and PDF recovery consistency', () => {
   })
 
   it('restores backup bytes, chat and settings successfully and removes obsolete and orphan PDFs', () => {
+    mkdirSync(join(environment.userData, 'documents', 'orphan'))
     writeFileSync(paperPath('orphan'), '%PDF-1.7\norphan')
     const backup = replacementBackup()
     importAll(backup)

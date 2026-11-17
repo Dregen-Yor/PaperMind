@@ -4,6 +4,7 @@ type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B 
 type Assert<T extends true> = T
 
 type PaperCreateArgs = Assert<Equal<IpcArgs<'paper:create'>, Parameters<DbApi['paper']['create']>>>
+type PaperCreateHasNoPath = Assert<Equal<'filePath' extends keyof IpcResult<'paper:create'> ? true : false, false>>
 type PaperListResult = Assert<Equal<IpcResult<'paper:list'>, Awaited<ReturnType<DbApi['paper']['list']>>>>
 
 declare const invoke: TypedInvoke
@@ -19,4 +20,5 @@ function compileOnly() {
 
 void (null as unknown as PaperCreateArgs)
 void (null as unknown as PaperListResult)
+void (null as unknown as PaperCreateHasNoPath)
 void compileOnly

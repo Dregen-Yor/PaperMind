@@ -56,7 +56,7 @@ export interface DbApi {
   paper: {
     list: () => Promise<Paper[]>
     get: (id: string) => Promise<Paper | null>
-    create: (paper: PaperCreateInput) => Promise<PaperCreateInput & { filePath: string }>
+    create: (paper: PaperCreateInput) => Promise<PaperCreateInput>
     update: (id: string, patch: Partial<Paper>) => Promise<void>
     remove: (id: string) => Promise<void>
     readFile: (id: string) => Promise<string | null>

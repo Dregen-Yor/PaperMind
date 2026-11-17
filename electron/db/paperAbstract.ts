@@ -18,15 +18,15 @@ export function createPaperAbstractRepository(db: Database.Database) {
 
   return {
     get(paperId: string): PaperAbstractReport | null {
-      const row = db.prepare('SELECT * FROM paper_abstracts WHERE paper_id = ?').get(paperId) as {
-        paper_id: string; content: string; sources_json: string; truncated: number; updated_at: number; pipeline_version: number
+      const row = db.prepare('SELECT * FROM document_abstracts WHERE document_id = ?').get(paperId) as {
+        document_id: string; content: string; sources_json: string; truncated: number; updated_at: number; pipeline_version: number
       } | undefined
       if (!row) {
-        if (!db.prepare('SELECT 1 FROM papers WHERE id = ?').get(paperId)) return null
+        if (!db.prepare('SELECT 1 FROM documents WHERE id = ?').get(paperId)) return null
         for (const answer of historicalAnswers.all() as Array<{ content: string; sources: string; truncated: number; timestamp: number }>) {
           let sources: ReturnType<typeof normalizeSourceList>
           try { sources = normalizeSourceList(JSON.parse(answer.sources)) } catch { continue }
-          if (!sources.length || !sources.every(source => source.paperId === paperId)) continue
+          if (!sources.length || !sources.every(source => (source.documentId ?? source.paperId) === paperId)) continue
           return { paperId, content: answer.content, sources, truncated: !!answer.truncated, updatedAt: answer.timestamp }
         }
         return null
@@ -34,7 +34,7 @@ export function createPaperAbstractRepository(db: Database.Database) {
       if (row.pipeline_version !== PAPER_ABSTRACT_PIPELINE_VERSION) return null
       let sources: unknown
       try { sources = JSON.parse(row.sources_json) } catch { sources = [] }
-      return { paperId: row.paper_id, content: row.content, sources: normalizeSourceList(sources),
+      return { paperId: row.document_id, content: row.content, sources: normalizeSourceList(sources),
         truncated: !!row.truncated, updatedAt: row.updated_at }
     },
     save(report: Omit<PaperAbstractReport, 'updatedAt'>, pipelineVersion = PAPER_ABSTRACT_PIPELINE_VERSION): PaperAbstractReport {
@@ -44,8 +44,8 @@ export function createPaperAbstractRepository(db: Database.Database) {
         || ![0, PAPER_ABSTRACT_PIPELINE_VERSION].includes(pipelineVersion)) throw new Error('论文摘要内容无效')
       const sources = normalizeSourceList(report.sources)
       const updatedAt = Date.now()
-      db.prepare(`INSERT INTO paper_abstracts (paper_id, content, sources_json, truncated, updated_at, pipeline_version)
-        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(paper_id) DO UPDATE SET
+      db.prepare(`INSERT INTO document_abstracts (document_id, content, sources_json, truncated, updated_at, pipeline_version)
+        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(document_id) DO UPDATE SET
         content=excluded.content, sources_json=excluded.sources_json,
         truncated=excluded.truncated, updated_at=excluded.updated_at, pipeline_version=excluded.pipeline_version`)
         .run(report.paperId, report.content, JSON.stringify(sources), report.truncated ? 1 : 0, updatedAt, pipelineVersion)

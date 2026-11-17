@@ -2,7 +2,7 @@
 import Database from 'better-sqlite3'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { SCHEMA } from '../../electron/db/schema'
+import { DOCUMENT_SCHEMA } from '../../electron/db/schema'
 import { createDocumentSummaryRepository, validateDocumentSummaryBackup } from '../../electron/db/documentSummary'
 import { createSummaryParser } from '../../electron/summaryParsing'
 import { parseHtmlSummary } from '../../electron/htmlSummary'
@@ -15,9 +15,9 @@ afterEach(() => { window.db = originalDb; vi.unstubAllGlobals() })
 
 it.each(['paper', 'web'] as const)('parses %s, generates once, persists source-owned originals, and reloads after store recreation', async kind => {
   const db = new Database(':memory:')
-  db.pragma('foreign_keys = ON'); db.exec(SCHEMA)
+  db.pragma('foreign_keys = ON'); db.exec(DOCUMENT_SCHEMA)
   db.prepare('INSERT INTO knowledge_bases(id,name,created_at) VALUES (?,?,?)').run('kb', 'Library', 0)
-  db.prepare('INSERT INTO papers(id,knowledge_base_id,file_name,file_path,added_at) VALUES (?,?,?,?,?)').run('source', 'kb', 'paper.pdf', '/tmp/paper.pdf', 0)
+  db.prepare("INSERT INTO documents(id,knowledge_base_id,source_name,source_hash,added_at,type,source_size,updated_at) VALUES (?,?,?,?,?,'pdf',0,0)").run('source', 'kb', 'paper.pdf', 'a'.repeat(64), 0)
   db.prepare('INSERT INTO web_pages(id,canonical_url,title,created_at,last_opened_at) VALUES (?,?,?,?,?)').run('web', 'https://example.org/', 'Page', 0, 0)
   db.prepare('INSERT INTO web_snapshots(id,page_id,final_url,title,html,captured_at,content_hash,byte_length,last_seen_at) VALUES (?,?,?,?,?,?,?,?,?)')
     .run('source', 'web', 'https://example.org/', 'Page', '<p>Archived</p>', 1, 'web-hash', 12, 1)

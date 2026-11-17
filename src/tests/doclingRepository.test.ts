@@ -1,15 +1,15 @@
 // @vitest-environment node
 import Database from 'better-sqlite3'
 import { describe, expect, it } from 'vitest'
-import { SCHEMA } from '../../electron/db/schema'
+import { DOCUMENT_SCHEMA } from '../../electron/db/schema'
 import { createDoclingRepository } from '../../electron/db/docling'
 import { normalizeDoclingDocument } from '../utils/doclingDocument'
 const fixture = () => {
   const db = new Database(':memory:')
   db.pragma('foreign_keys = ON')
-  db.exec(SCHEMA)
+  db.exec(DOCUMENT_SCHEMA)
   db.prepare('INSERT INTO knowledge_bases (id,name,created_at) VALUES (?,?,?)').run('kb', 'KB', 0)
-  db.prepare('INSERT INTO papers (id,knowledge_base_id,file_name,file_path,added_at) VALUES (?,?,?,?,?)').run('paper', 'kb', 'p.pdf', '/p.pdf', 0)
+  db.prepare("INSERT INTO documents (id,knowledge_base_id,source_name,source_hash,added_at,type,source_size,updated_at) VALUES (?,?,?,?,?,'pdf',0,0)").run('paper', 'kb', 'p.pdf', 'a'.repeat(64), 0)
   const repo = createDoclingRepository(db)
   const record = { document: normalizeDoclingDocument({
     body: { children: [{ $ref: '#/texts/0' }, { $ref: '#/pictures/0' }] },
@@ -43,7 +43,7 @@ describe('native Docling cache and asset persistence', () => {
       repo.importBackup(backup)
       expect(repo.readAsset(id)).toBe('data:image/png;base64,aGVsbG8=')
       expect(repo.get('paper', record.sourceHash, record.configHash)?.document.items[0].text).toBe('Evidence')
-      db.prepare('DELETE FROM papers WHERE id = ?').run('paper')
+      db.prepare('DELETE FROM documents WHERE id = ?').run('paper')
       expect(repo.readAsset(id)).toBeNull()
     } finally { db.close() }
   })
@@ -66,7 +66,7 @@ describe('native Docling cache and asset persistence', () => {
       const saved = repo.save('paper', record)
       const legacy = structuredClone(saved.document)
       legacy.items.forEach((item, index) => { item.id = `item-${index}` })
-      db.prepare('UPDATE document_parses SET document_json = ? WHERE paper_id = ?').run(JSON.stringify(legacy), 'paper')
+      db.prepare('UPDATE document_parses SET document_json = ? WHERE document_id = ?').run(JSON.stringify(legacy), 'paper')
       expect(repo.get('paper', record.sourceHash, record.configHash)?.document.items.map(item => item.id)).toEqual(['text-1', 'picture-1'])
     } finally { db.close() }
   })

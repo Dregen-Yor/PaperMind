@@ -26,7 +26,7 @@ const paper = {
   abstract: 'Keep abstract', year: 2026, tags: ['keep'], status: 'done', fileName: 'original.pdf', addedAt: 5, fileHash,
 }
 let direct: Database.Database
-const filePath = () => join(environment.userData, 'papers', 'saved-paper.pdf')
+const filePath = () => join(environment.userData, 'documents', 'saved-paper', 'source.pdf')
 
 beforeEach(() => {
   environment.userData = mkdtempSync(join(root, 'user-data-'))
@@ -50,7 +50,8 @@ describe('repairing a restored paper PDF', () => {
     const originalData = original.toString('base64')
     const originalHash = createHash('sha256').update(original).digest('hex')
     const imported = { ...paper, id: 'leading-paper', fileHash: originalHash }
-    paperApi.create({ ...imported, status: 'done', fileData: originalData })
+    const created = paperApi.create({ ...imported, status: 'done', fileData: originalData })
+    expect(created).not.toHaveProperty('filePath')
     const destination = paperApi.filePath('leading-paper')!
     unlinkSync(destination)
 
@@ -63,7 +64,7 @@ describe('repairing a restored paper PDF', () => {
   it('repairs a PDF larger than 5 MB without recursive base64 validation', () => {
     const largePdf = Buffer.alloc(6 * 1024 * 1024, 32)
     largePdf.write('%PDF-1.7\n')
-    direct.prepare('UPDATE papers SET file_hash = ? WHERE id = ?').run(createHash('sha256').update(largePdf).digest('hex'), 'saved-paper')
+    direct.prepare('UPDATE documents SET source_hash = ? WHERE id = ?').run(createHash('sha256').update(largePdf).digest('hex'), 'saved-paper')
     paperApi.restoreFile('saved-paper', largePdf.toString('base64'))
     expect(readFileSync(filePath()).equals(largePdf)).toBe(true)
   })
@@ -77,7 +78,7 @@ describe('repairing a restored paper PDF', () => {
     expect(paperApi.list()).toEqual([paper])
     expect(highlightApi.listByPaper('saved-paper')).toEqual(notes)
     expect(chatApi.listConversations()).toEqual(conversations)
-    expect(readdirSync(join(environment.userData, '.paper-file-transactions'))).toEqual([])
+    expect(readdirSync(join(environment.userData, '.document-file-transactions'))).toEqual([])
   })
 
   it('computes the actual file hash and rejects different PDF bytes without creating a file', () => {
@@ -97,7 +98,7 @@ describe('repairing a restored paper PDF', () => {
   })
 
   it('rejects legacy records without a trusted hash instead of guessing by filename', () => {
-    direct.prepare('UPDATE papers SET file_hash = ? WHERE id = ?').run('', 'saved-paper')
+    direct.prepare('UPDATE documents SET source_hash = ? WHERE id = ?').run('', 'saved-paper')
     expect(() => paperApi.restoreFile('saved-paper', fileData)).toThrow('哈希')
     expect(existsSync(filePath())).toBe(false)
   })
@@ -109,15 +110,24 @@ describe('repairing a restored paper PDF', () => {
   })
 
   it.each(['directory', 'dangling symlink'])('refuses an occupied %s destination', kind => {
+    mkdirSync(join(environment.userData, 'documents', 'saved-paper'), { recursive: true })
     if (kind === 'directory') mkdirSync(filePath())
     else symlinkSync(join(environment.userData, 'does-not-exist'), filePath())
     expect(() => paperApi.restoreFile('saved-paper', fileData)).toThrow()
   })
 
-  it('rejects an unsafe stored path instead of repairing a stale row into another location', () => {
-    direct.prepare('UPDATE papers SET file_path = ? WHERE id = ?').run(join(environment.userData, 'outside.pdf'), 'saved-paper')
+  it('rejects repair through the PDF façade for a different source type', () => {
+    direct.prepare('UPDATE documents SET type = ? WHERE id = ?').run('docx', 'saved-paper')
     expect(() => paperApi.restoreFile('saved-paper', fileData)).toThrow()
     expect(existsSync(filePath())).toBe(false)
+  })
+
+  it('does not expose or modify a non-PDF document through the paper façade', () => {
+    direct.prepare("UPDATE documents SET type='markdown' WHERE id='saved-paper'").run()
+    expect(paperApi.get('saved-paper')).toBeNull()
+    paperApi.update('saved-paper', { title: 'Wrong title' })
+    paperApi.remove('saved-paper')
+    expect(direct.prepare('SELECT title FROM documents WHERE id=?').pluck().get('saved-paper')).toBe('Edited title')
   })
 
   it('rolls back the installed PDF if SQLite fails after the file switch and allows retry', () => {
@@ -125,7 +135,7 @@ describe('repairing a restored paper PDF', () => {
     expect(() => paperApi.restoreFile('saved-paper', fileData)).toThrow('injected SQL failure')
     expect(existsSync(filePath())).toBe(false)
     expect(paperApi.get('saved-paper')).toEqual(paper)
-    expect(readdirSync(join(environment.userData, '.paper-file-transactions'))).toEqual([])
+    expect(readdirSync(join(environment.userData, '.document-file-transactions'))).toEqual([])
     direct.exec('DROP TRIGGER reject_marker')
     paperApi.restoreFile('saved-paper', fileData)
     expect(readFileSync(filePath())).toEqual(bytes)
@@ -133,16 +143,17 @@ describe('repairing a restored paper PDF', () => {
 
   it('recovers an interrupted uncommitted repair before checking whether a PDF already exists', () => {
     const transactionId = '12345678-1234-4234-8234-123456789abc'
-    const dir = join(environment.userData, '.paper-file-transactions', transactionId)
+    const dir = join(environment.userData, '.document-file-transactions', transactionId)
     mkdirSync(join(dir, 'old'), { recursive: true })
     mkdirSync(join(dir, 'new'))
+    mkdirSync(join(environment.userData, 'documents', 'saved-paper'), { recursive: true })
     writeFileSync(filePath(), bytes)
     writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ version: 1, id: transactionId,
-      entries: [{ id: 'saved-paper', hadOriginal: false, hasReplacement: true }],
+      entries: [{ id: 'saved-paper', type: 'pdf', hadOriginal: false, hasReplacement: true }],
     }))
     paperApi.restoreFile('saved-paper', fileData)
     expect(readFileSync(filePath())).toEqual(bytes)
-    expect(readdirSync(join(environment.userData, '.paper-file-transactions'))).toEqual([])
+    expect(readdirSync(join(environment.userData, '.document-file-transactions'))).toEqual([])
   })
 
   it('validates untrusted runtime inputs at the registered repair IPC boundary', () => {

@@ -2,13 +2,13 @@
 import Database from 'better-sqlite3'
 import { describe, it, expect } from 'vitest'
 import { createHash } from 'node:crypto'
-import { SCHEMA } from '../../electron/db/schema'
+import { DOCUMENT_SCHEMA } from '../../electron/db/schema'
 import { createWebQaRepository } from '../../electron/db/webQa'
 
 describe('immutable original webpage visuals', () => {
   it('stores a live visual PDF without MHTML and roundtrips it with the exact snapshot version', () => {
     const db = new Database(':memory:')
-    db.pragma('foreign_keys=ON'); db.exec(SCHEMA)
+    db.pragma('foreign_keys=ON'); db.exec(DOCUMENT_SCHEMA)
     const repo = createWebQaRepository(db)
     const html = '<h1>Original page</h1>'
     const visualPdf = Buffer.from('%PDF-1.7\noriginal visual').toString('base64')
@@ -31,7 +31,7 @@ describe('immutable original webpage visuals', () => {
   })
 
   it('includes archived original bytes in the stored snapshot returned for offline capture', () => {
-    const db = new Database(':memory:'); db.exec(SCHEMA)
+    const db = new Database(':memory:'); db.exec(DOCUMENT_SCHEMA)
     try {
       const repo = createWebQaRepository(db), html = '<p>Legacy archive</p>'
       const archiveMhtml = Buffer.from('MIME-Version: 1.0\nOriginal archive').toString('base64')

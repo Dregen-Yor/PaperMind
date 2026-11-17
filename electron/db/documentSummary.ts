@@ -94,9 +94,12 @@ export function validateDocumentSummaryBackup(value: unknown, paperIds?: Set<str
 }
 
 export function createDocumentSummaryRepository(db: Database.Database) {
+  // Temporary PDF API façade; persisted ownership uses the document domain.
+  const storedKind = (kind: SummarySourceKind) => kind === 'paper' ? 'document' : kind
+  const publicKind = (kind: string): SummarySourceKind => kind === 'document' ? 'paper' : kind as SummarySourceKind
   const checkOwner = (kind: SummarySourceKind, sourceId: string) => {
     source(kind, sourceId)
-    const table = kind === 'paper' ? 'papers' : 'web_snapshots'
+    const table = kind === 'paper' ? 'documents' : 'web_snapshots'
     if (!db.prepare(`SELECT 1 FROM ${table} WHERE id=?`).get(sourceId)) throw new Error('摘要来源已不存在')
   }
   const get = (kind: SummarySourceKind, sourceId: string, slot: SummaryRecordSlot): DocumentSummaryRecord | null => {
@@ -104,17 +107,17 @@ export function createDocumentSummaryRepository(db: Database.Database) {
     if (!slots.includes(slot)) throw new Error('摘要缓存类型无效')
     const row = db.prepare(`SELECT kind, source_id AS sourceId, slot, source_hash AS sourceHash,
       payload, updated_at AS updatedAt FROM document_summary_records WHERE kind=? AND source_id=? AND slot=?`)
-      .get(kind, sourceId, slot) as DocumentSummaryRecord | undefined
-    return row ?? null
+      .get(storedKind(kind), sourceId, slot) as DocumentSummaryRecord | undefined
+    return row ? { ...row, kind: publicKind(row.kind) } : null
   }
   const save = (record: DocumentSummaryWrite): DocumentSummaryRecord => {
     validateRecord(record)
     checkOwner(record.kind, record.sourceId)
     const updatedAt = Date.now()
-    db.prepare(`INSERT INTO document_summary_records(kind,source_id,slot,source_hash,payload,updated_at,paper_id,snapshot_id)
+    db.prepare(`INSERT INTO document_summary_records(kind,source_id,slot,source_hash,payload,updated_at,document_id,snapshot_id)
       VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(kind,source_id,slot) DO UPDATE SET
       source_hash=excluded.source_hash,payload=excluded.payload,updated_at=excluded.updated_at`)
-      .run(record.kind, record.sourceId, record.slot, record.sourceHash, record.payload, updatedAt,
+      .run(storedKind(record.kind), record.sourceId, record.slot, record.sourceHash, record.payload, updatedAt,
         record.kind === 'paper' ? record.sourceId : null, record.kind === 'web' ? record.sourceId : null)
     return { ...record, updatedAt }
   }
@@ -122,8 +125,8 @@ export function createDocumentSummaryRepository(db: Database.Database) {
     checkOwner(kind, sourceId)
     const { mime, bytes } = decodeImage(data)
     const id = assetIdentity(kind, sourceId, data)
-    db.prepare(`INSERT OR IGNORE INTO document_summary_assets(id,kind,source_id,mime,bytes,paper_id,snapshot_id)
-      VALUES (?,?,?,?,?,?,?)`).run(id, kind, sourceId, mime, bytes, kind === 'paper' ? sourceId : null, kind === 'web' ? sourceId : null)
+    db.prepare(`INSERT OR IGNORE INTO document_summary_assets(id,kind,source_id,mime,bytes,document_id,snapshot_id)
+      VALUES (?,?,?,?,?,?,?)`).run(id, storedKind(kind), sourceId, mime, bytes, kind === 'paper' ? sourceId : null, kind === 'web' ? sourceId : null)
     return id
   }
   const readAsset = (id: string): string | null => {
@@ -133,11 +136,11 @@ export function createDocumentSummaryRepository(db: Database.Database) {
     return `data:${row.mime};base64,${row.bytes.toString('base64')}`
   }
   const exportBackup = (): DocumentSummaryBackup => ({
-    records: db.prepare(`SELECT kind,source_id AS sourceId,slot,source_hash AS sourceHash,payload,updated_at AS updatedAt
-      FROM document_summary_records`).all() as DocumentSummaryRecord[],
+    records: (db.prepare(`SELECT kind,source_id AS sourceId,slot,source_hash AS sourceHash,payload,updated_at AS updatedAt
+      FROM document_summary_records`).all() as DocumentSummaryRecord[]).map(row => ({ ...row, kind: publicKind(row.kind) })),
     assets: (db.prepare('SELECT id,kind,source_id AS sourceId,mime,bytes FROM document_summary_assets').all() as
       Array<{ id: string; kind: SummarySourceKind; sourceId: string; mime: string; bytes: Buffer }>).map(({ id, kind, sourceId, mime, bytes }) =>
-      ({ id, kind, sourceId, data: `data:${mime};base64,${bytes.toString('base64')}` })),
+      ({ id, kind: publicKind(kind), sourceId, data: `data:${mime};base64,${bytes.toString('base64')}` })),
   })
   const importBackup = (value: unknown) => {
     validateDocumentSummaryBackup(value)
@@ -147,7 +150,7 @@ export function createDocumentSummaryRepository(db: Database.Database) {
       for (const record of value.records) {
         save(record)
         db.prepare('UPDATE document_summary_records SET updated_at=? WHERE kind=? AND source_id=? AND slot=?')
-          .run(record.updatedAt, record.kind, record.sourceId, record.slot)
+          .run(record.updatedAt, storedKind(record.kind), record.sourceId, record.slot)
       }
     })()
   }
