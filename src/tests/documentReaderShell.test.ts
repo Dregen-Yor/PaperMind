@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent, h, onUnmounted, ref } from 'vue'
+import { defineComponent, h, onUnmounted, reactive, ref } from 'vue'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import DocumentReaderShell from '../components/document/DocumentReaderShell.vue'
 import {
@@ -35,8 +35,10 @@ function renderer(options: {
   position?: DocumentPosition
   renderError?: boolean
   restore?: () => Promise<void>
+  outline?: DocumentRendererExpose['outline']
 } = {}) {
   const log: string[] = []
+  const liveCapabilities = reactive({ ...baseCapabilities, ...options.capabilities })
   let emitPosition: () => void = () => {}
   let emitError: (error: unknown) => void = () => {}
   const restore = vi.fn(async (_position: DocumentPosition) => { await options.restore?.() })
@@ -57,13 +59,13 @@ function renderer(options: {
       emitPosition = () => emit('position-change')
       emitError = error => emit('error', error)
       const api: DocumentRendererExpose = {
-        capabilities: { ...baseCapabilities, ...options.capabilities },
+        capabilities: liveCapabilities,
         async load(document) {
           log.push(`load:${document.id}`)
           await options.load?.()
           text.value = `content:${document.id}`
         },
-        async outline() { return [{ id: 'heading', title: 'Heading', level: 1, location: { position: { mode: 'flow', anchor: 'heading', scrollRatio: 0.2 } } }] },
+        outline: options.outline ?? (async () => [{ id: 'heading', title: 'Heading', level: 1, location: { position: { mode: 'flow', anchor: 'heading', scrollRatio: 0.2 } } }]),
         search: options.search ?? (async () => [{ id: 'result', text: '<b>plain result</b>', location: { position: { mode: 'flow', scrollRatio: 0.4 } } }]),
         navigate,
         getPosition: () => options.position ?? { mode: 'flow', scrollRatio: 0.6 },
@@ -80,7 +82,7 @@ function renderer(options: {
       }
     },
   })
-  return { component, log, restore, navigate, zoom, typography, dispose, emitPosition: () => emitPosition(), emitError: (error: unknown) => emitError(error) }
+  return { component, capabilities: liveCapabilities, log, restore, navigate, zoom, typography, dispose, emitPosition: () => emitPosition(), emitError: (error: unknown) => emitError(error) }
 }
 function registry(component: ReturnType<typeof renderer>['component'], extra: Partial<Record<DocumentDescriptor['type'], () => Promise<unknown>>> = {}) {
   return createDocumentRendererRegistry(['pdf', 'docx', 'markdown'].map(type => ({
@@ -444,6 +446,120 @@ describe('capability-driven reader shell', () => {
     await flushPromises()
     expect(events).toEqual(['event', 'mutation'])
     expect(localStorage.length).toBe(0)
+  })
+
+  it.each(['restore', 'outline'] as const)('keeps readable text and reaches ready after RESOURCE_MISSING from %s', async stage => {
+    localStorage.setItem(`document-position:doc-a:${'a'.repeat(64)}`, JSON.stringify({ mode: 'flow', scrollRatio: 0.3 }))
+    const missingResource = async () => { throw { code: 'RESOURCE_MISSING', message: '/private/image.png' } }
+    const adapter = renderer({ capabilities: { outline: true }, [stage]: missingResource })
+    const wrapper = shell({ document: source(), registry: registry(adapter.component) })
+    await flushPromises()
+    expect(wrapper.attributes('data-state')).toBe('ready')
+    expect(wrapper.text()).toContain('content:doc-a')
+    expect(wrapper.get('[role="status"]').text()).not.toContain('/private')
+    expect(adapter.dispose).not.toHaveBeenCalled()
+  })
+
+  it('keeps the initializing content laid out when an extension is requested before ready', async () => {
+    const loading = deferred()
+    const adapter = renderer({ load: () => loading.promise, capabilities: { qa: true } })
+    const wrapper = shell({ document: source(), registry: registry(adapter.component) }, { qa: '<button>Ask</button>' })
+    await flushPromises()
+    await wrapper.get('[data-action="show-extensions"]').trigger('click')
+    expect(wrapper.get('[data-reader-content]').classes()).toContain('mobile-active')
+    expect(wrapper.get('.reader-mode-switch').attributes('inert')).toBeDefined()
+    loading.resolve()
+    await flushPromises()
+    await wrapper.get('[data-action="show-extensions"]').trigger('click')
+    expect(wrapper.get('[data-reader-extensions]').classes()).toContain('mobile-active')
+  })
+
+  it.each(['search', 'outline', 'typography'] as const)('returns from the mobile extension to content when opening %s', async action => {
+    const adapter = renderer({ capabilities: { qa: true, search: true, outline: true, typography: true } })
+    const wrapper = shell({ document: source(), registry: registry(adapter.component) }, { qa: '<button>Ask</button>' })
+    await flushPromises()
+    await wrapper.get('[data-action="show-extensions"]').trigger('click')
+    expect(wrapper.get('[data-reader-extensions]').classes()).toContain('mobile-active')
+    await wrapper.get(`[data-action="${action}"]`).trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-reader-content]').classes()).toContain('mobile-active')
+    expect(wrapper.get('[data-reader-extensions]').classes()).not.toContain('mobile-active')
+    const target = action === 'search' ? 'input[type="search"]' : action === 'outline' ? '[data-outline-item]' : 'input[aria-label="正文字号"]'
+    expect(document.activeElement).toBe(wrapper.get(target).element)
+  })
+
+  it('updates capability controls after ready and closes revoked search while rejecting late results', async () => {
+    const pendingSearch = deferred<Awaited<ReturnType<DocumentRendererExpose['search']>>>()
+    const adapter = renderer({ capabilities: { search: true }, search: () => pendingSearch.promise })
+    const wrapper = shell({ document: source(), registry: registry(adapter.component) })
+    await flushPromises()
+    await wrapper.get('[data-action="search"]').trigger('click')
+    await wrapper.get('input[type="search"]').setValue('pending')
+    await wrapper.get('form').trigger('submit')
+    adapter.capabilities.search = false
+    adapter.capabilities.outline = true
+    adapter.capabilities.zoom = true
+    await flushPromises()
+    expect(wrapper.find('[data-action="search"]').exists()).toBe(false)
+    expect(wrapper.find('form').exists()).toBe(false)
+    expect(document.activeElement).toBe(wrapper.get('[data-reader-content]').element)
+    expect(wrapper.find('[data-action="zoom-in"]').exists()).toBe(true)
+    await wrapper.get('[data-action="zoom-in"]').trigger('click')
+    expect(adapter.zoom).toHaveBeenCalledWith(1.1)
+    await wrapper.get('[data-action="outline"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-outline-item]').text()).toBe('Heading')
+    adapter.capabilities.search = true
+    await flushPromises()
+    pendingSearch.resolve([{ id: 'stale', text: 'revoked search result', location: { position: { mode: 'page', page: 1 } } }])
+    await wrapper.get('[data-action="search"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('revoked search result')
+  })
+
+  it('revokes focused display controls and extensions using the current reactive capabilities', async () => {
+    const adapter = renderer({ capabilities: { typography: true, qa: true } })
+    const wrapper = shell({ document: source(), registry: registry(adapter.component) }, { qa: '<button>Ask</button>', notes: '<button>Notes</button>' })
+    await flushPromises()
+    await wrapper.get('[data-action="typography"]').trigger('click')
+    adapter.capabilities.typography = false
+    await flushPromises()
+    expect(wrapper.find('input[aria-label="正文字号"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(wrapper.get('[data-reader-content]').element)
+    await wrapper.get('[data-action="show-extensions"]').trigger('click')
+    const ask = wrapper.get('[data-slot="qa"] button').element as HTMLElement
+    ask.focus()
+    adapter.capabilities.notes = true
+    adapter.capabilities.qa = false
+    await flushPromises()
+    expect(wrapper.find('[data-slot="qa"]').exists()).toBe(false)
+    expect(wrapper.find('[data-slot="notes"]').exists()).toBe(true)
+    expect(document.activeElement).toBe(wrapper.get('[data-reader-extensions]').element)
+    adapter.capabilities.notes = false
+    await flushPromises()
+    expect(wrapper.find('[data-reader-extensions]').exists()).toBe(false)
+    expect(document.activeElement).toBe(wrapper.get('[data-reader-content]').element)
+  })
+
+  it.each(['pdf-b', 'doc-a'])('ignores retained extension navigation after switching to %s with new source bytes', async nextId => {
+    const first = renderer({ capabilities: { qa: true } })
+    const second = renderer({ capabilities: { qa: true } })
+    const callbacks = new Map<string, (location: { position: { mode: 'page'; page: number } }) => Promise<void>>()
+    const wrapper = shell({ document: source(), registry: registry(first.component, { pdf: async () => second.component }) }, {
+      qa: (scope: { document: DocumentDescriptor; navigate: (location: { position: { mode: 'page'; page: number } }) => Promise<void> }) => {
+        callbacks.set(scope.document.id, scope.navigate)
+        return h('p', scope.document.title)
+      },
+    })
+    await flushPromises()
+    const oldNavigate = callbacks.get('doc-a')!
+    await wrapper.setProps({ document: source(nextId, 'pdf', 'b') })
+    await flushPromises()
+    await oldNavigate({ position: { mode: 'page', page: 8 } })
+    expect(second.navigate).not.toHaveBeenCalled()
+    expect(first.navigate).not.toHaveBeenCalled()
+    await callbacks.get(nextId)!({ position: { mode: 'page', page: 2 } })
+    expect(second.navigate).toHaveBeenCalledWith({ position: { mode: 'page', page: 2 } })
   })
 
   it('retries with a new generation, restores focus and supports ready -> reloading -> ready', async () => {

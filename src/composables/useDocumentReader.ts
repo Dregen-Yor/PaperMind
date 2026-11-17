@@ -33,6 +33,7 @@ export interface DocumentRendererContext {
  * including resources created by work that finishes after cancellation.
  */
 export interface DocumentRendererExpose {
+  /** Expose a reactive object (or reactive getter) when capabilities can change. */
   readonly capabilities: DocumentCapabilities
   load(source: DocumentDescriptor, generation: number, context: DocumentRendererContext): Promise<void>
   outline(): Promise<DocumentOutlineItem[]>
@@ -121,13 +122,16 @@ export function useDocumentReader(options: {
   const state = shallowRef<DocumentReaderState>({ phase: 'idle', generation: 0 })
   const component = shallowRef<Component | null>(null)
   const activeDocument = shallowRef<DocumentDescriptor | null>(null)
-  const capabilities = shallowRef<DocumentCapabilities | null>(null)
+  const activeRenderer = shallowRef<DocumentRendererExpose | null>(null)
+  const capabilities = computed<DocumentCapabilities | null>(() => activeRenderer.value
+    ? { ...activeRenderer.value.capabilities } : null)
   const outline = shallowRef<DocumentOutlineItem[]>([])
   const results = shallowRef<DocumentSearchResult[]>([])
   const warning = shallowRef<DocumentError | null>(null)
   const searching = shallowRef(false)
   let generation = 0
   let searchGeneration = 0
+  let outlineGeneration = 0
   let session: ReaderSession | undefined
   let disposeBarrier: Promise<void> = Promise.resolve()
   let cleanupFailed = false
@@ -151,6 +155,7 @@ export function useDocumentReader(options: {
     savePosition(candidate)
     candidate.disposed = true
     candidate.abort.abort()
+    if (activeRenderer.value === candidate.adapter) activeRenderer.value = null
     if (candidate.adapter) disposeAdapter(candidate.adapter)
   }
 
@@ -172,7 +177,7 @@ export function useDocumentReader(options: {
     dispose(session)
     session = undefined
     component.value = null
-    capabilities.value = null
+    activeRenderer.value = null
     outline.value = []
     results.value = []
     warning.value = null
@@ -211,30 +216,64 @@ export function useDocumentReader(options: {
       return
     }
     candidate.adapter = adapter
+    activeRenderer.value = adapter
     try {
-      try {
-        await adapter.load(candidate.source, candidate.generation, { signal: candidate.abort.signal, isCurrent: () => current(candidate) })
-      } catch (error) {
-        if (safeError(error).code !== 'RESOURCE_MISSING') throw error
-        reportError(error, candidate.generation)
-      }
+      // Publish capability chrome before any adapter measurement or position restoration.
+      await nextTick()
+      if (!current(candidate)) return
+      await initializeStep(candidate, () => adapter.load(candidate.source, candidate.generation, { signal: candidate.abort.signal, isCurrent: () => current(candidate) }), undefined)
+      if (!current(candidate)) return
+      await refreshOutline(candidate)
+      await nextTick()
       if (!current(candidate)) return
       let position: unknown
       try { position = JSON.parse(localStorage.getItem(documentPositionKey(candidate.source.id, candidate.source.sourceHash)) ?? 'null') } catch { /* Ignore invalid or unavailable storage. */ }
-      if (validPosition(position)) await adapter.restorePosition(position)
-      if (!current(candidate)) return
-      if (adapter.capabilities.outline) {
-        const items = await adapter.outline()
-        if (!current(candidate)) return
-        outline.value = items
+      if (validPosition(position)) {
+        const savedPosition = position
+        await initializeStep(candidate, () => adapter.restorePosition(savedPosition), undefined)
       }
-      capabilities.value = { ...adapter.capabilities }
+      if (!current(candidate)) return
       candidate.ready = true
       transition({ type: 'READY', generation: candidate.generation })
     } catch (error) {
       reportError(error, candidate.generation)
     }
   }
+
+  async function initializeStep<T>(candidate: ReaderSession, operation: () => Promise<T>, fallback: T): Promise<T> {
+    try {
+      return await operation()
+    } catch (error) {
+      if (safeError(error).code !== 'RESOURCE_MISSING') throw error
+      reportError(error, candidate.generation)
+      return fallback
+    }
+  }
+
+  async function refreshOutline(candidate: ReaderSession) {
+    if (!current(candidate) || !candidate.adapter || !capabilities.value?.outline) return
+    const request = ++outlineGeneration
+    const adapter = candidate.adapter
+    try {
+      const items = await initializeStep(candidate, () => adapter.outline(), [])
+      if (current(candidate) && request === outlineGeneration && capabilities.value?.outline) outline.value = items
+    } catch (error) {
+      if (request === outlineGeneration) reportError(error, candidate.generation)
+    }
+  }
+
+  watch(() => capabilities.value?.search, enabled => {
+    if (!enabled) {
+      searchGeneration++
+      results.value = []
+      searching.value = false
+    }
+  }, { flush: 'sync' })
+  watch(() => capabilities.value?.outline, enabled => {
+    outlineGeneration++
+    outline.value = []
+    if (enabled && session?.ready) void refreshOutline(session)
+  }, { flush: 'sync' })
 
   function reportError(error: unknown, eventGeneration: number) {
     if (!session || !current(session) || session.generation !== eventGeneration) return
@@ -245,7 +284,7 @@ export function useDocumentReader(options: {
     }
     if (state.value.phase === 'ready') transition({ type: 'RELOADING', generation: eventGeneration })
     transition({ type: 'FAILED', generation: eventGeneration, error: safe })
-    capabilities.value = null
+    activeRenderer.value = null
     component.value = null
     dispose(session)
   }
@@ -254,14 +293,14 @@ export function useDocumentReader(options: {
     const candidate = session
     const request = ++searchGeneration
     results.value = []
-    if (!candidate?.ready || !current(candidate) || !candidate.adapter?.capabilities.search || !query.trim()) {
+    if (!candidate?.ready || !current(candidate) || !candidate.adapter || !capabilities.value?.search || !query.trim()) {
       searching.value = false
       return
     }
     searching.value = true
     try {
       const found = await candidate.adapter.search(query)
-      if (current(candidate) && request === searchGeneration) results.value = found
+      if (current(candidate) && request === searchGeneration && capabilities.value?.search) results.value = found
     } catch (error) {
       if (request === searchGeneration) reportError(error, candidate.generation)
     } finally {
@@ -269,12 +308,12 @@ export function useDocumentReader(options: {
     }
   }
 
-  async function run(operation: (adapter: DocumentRendererExpose) => Promise<void> | void): Promise<boolean> {
+  async function run(operation: (adapter: DocumentRendererExpose) => Promise<void> | void, capability?: keyof DocumentCapabilities): Promise<boolean> {
     const candidate = session
-    if (!candidate?.ready || !current(candidate) || !candidate.adapter) return false
+    if (!candidate?.ready || !current(candidate) || !candidate.adapter || (capability && !capabilities.value?.[capability])) return false
     try {
       await operation(candidate.adapter)
-      if (!current(candidate)) return false
+      if (!current(candidate) || (capability && !capabilities.value?.[capability])) return false
       savePosition(candidate)
       return true
     } catch (error) {
@@ -312,11 +351,10 @@ export function useDocumentReader(options: {
     attach, reportError, search, persist, reload,
     navigate: (location: DocumentLocation) => run(adapter => adapter.navigate(location)),
     turnPage: (delta: number) => run(adapter => {
-      if (!adapter.capabilities.paginated) return
       const position = adapter.getPosition()
       if (position.mode === 'page') return adapter.navigate({ position: { mode: 'page', page: Math.max(1, position.page + delta) } })
-    }),
-    setZoom: (scale: number) => run(adapter => adapter.capabilities.zoom ? adapter.setZoom?.(scale) : undefined),
-    setTypography: (settings: DocumentTypography) => run(adapter => adapter.capabilities.typography ? adapter.setTypography?.(settings) : undefined),
+    }, 'paginated'),
+    setZoom: (scale: number) => run(adapter => adapter.setZoom?.(scale), 'zoom'),
+    setTypography: (settings: DocumentTypography) => run(adapter => adapter.setTypography?.(settings), 'typography'),
   }
 }

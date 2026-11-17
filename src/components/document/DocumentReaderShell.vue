@@ -9,7 +9,7 @@
       <button v-if="document && state.phase === 'ready'" type="button" data-action="open-external" @click="recover('open-external')">外部打开</button>
     </header>
 
-    <div v-if="capabilities && hasTools" class="reader-toolbar" role="group" aria-label="文档阅读工具">
+    <div v-if="capabilities && hasTools" class="reader-toolbar" :inert="busy" role="group" aria-label="文档阅读工具">
       <button v-if="capabilities.outline" ref="outlineButton" type="button" data-action="outline" :aria-expanded="panel === 'outline'" @click="togglePanel('outline')">目录</button>
       <button v-if="capabilities.search" ref="searchButton" type="button" data-action="search" :aria-expanded="panel === 'search'" @click="togglePanel('search')">搜索</button>
       <template v-if="capabilities.paginated">
@@ -24,14 +24,14 @@
       <button v-if="capabilities.typography" ref="typographyButton" type="button" data-action="typography" :aria-expanded="panel === 'typography'" @click="togglePanel('typography')">阅读样式</button>
     </div>
 
-    <div v-if="extensions.length" class="reader-mode-switch" role="group" aria-label="阅读视图">
+    <div v-if="extensions.length" class="reader-mode-switch" :inert="busy" role="group" aria-label="阅读视图">
       <button type="button" data-action="show-content" :aria-pressed="mobilePane === 'content'" @click="switchPane('content')">文档原文</button>
       <button type="button" data-action="show-extensions" :aria-pressed="mobilePane === 'extensions'" @click="switchPane('extensions')">问答与笔记</button>
     </div>
 
     <div class="reader-split" :class="{ 'has-extensions': extensions.length }">
       <section ref="contentPane" class="reader-content" :class="{ 'mobile-active': mobilePane === 'content' }" data-reader-content tabindex="-1" aria-label="文档原文" :aria-busy="busy">
-        <div v-if="panel" class="reader-navigation" @keydown.esc.prevent="closePanel">
+        <div v-if="panel" ref="navigationPane" class="reader-navigation" @keydown.esc.prevent="closePanel">
           <button type="button" class="close-panel" aria-label="关闭阅读面板" @click="closePanel">关闭</button>
           <nav v-if="panel === 'outline'" aria-label="文档目录">
             <p v-if="!outline.length">此文档没有目录。</p>
@@ -51,7 +51,7 @@
           </div>
         </div>
         <div v-if="warning" class="reader-warning" role="status" aria-live="polite">{{ warning.message }}</div>
-        <div v-if="busy" class="reader-placeholder" role="status" aria-live="polite">{{ state.phase === 'reloading' ? '正在重新打开文档…' : '正在打开文档…' }}</div>
+        <div v-if="busy" class="reader-placeholder reader-loading" role="status" aria-live="polite">{{ state.phase === 'reloading' ? '正在重新打开文档…' : '正在打开文档…' }}</div>
         <div v-else-if="state.phase === 'error'" ref="errorPanel" class="reader-placeholder" role="alert" tabindex="-1">
           <p>{{ state.error.message }}</p>
           <div class="recovery-actions">
@@ -61,7 +61,9 @@
         <p v-else-if="state.phase === 'idle'" class="reader-placeholder" role="status">选择一份文档开始阅读。</p>
         <RendererHost
           v-if="component && activeDocument"
-          v-show="state.phase === 'ready'"
+          :class="{ 'is-initializing': busy }"
+          :inert="busy"
+          :aria-hidden="busy ? true : undefined"
           :key="state.generation"
           :component="component"
           :source="activeDocument"
@@ -72,12 +74,12 @@
           @select="onSelection"
         />
       </section>
-      <section v-if="extensions.length" ref="extensionPane" class="reader-extensions" :class="{ 'mobile-active': mobilePane === 'extensions' }" data-reader-extensions tabindex="-1" aria-label="文档问答与笔记">
+      <section v-if="extensions.length" ref="extensionPane" class="reader-extensions" :class="{ 'mobile-active': mobilePane === 'extensions' }" data-reader-extensions :inert="busy" tabindex="-1" aria-label="文档问答与笔记">
         <div class="extension-tabs" role="group" aria-label="文档扩展">
-          <button v-for="name in extensions" :key="name" type="button" :aria-pressed="activeExtension === name" @click="activeExtension = name">{{ extensionLabels[name] }}</button>
+          <button v-for="name in extensions" :key="name" :data-extension="name" type="button" :aria-pressed="activeExtension === name" @click="activeExtension = name">{{ extensionLabels[name] }}</button>
         </div>
         <template v-for="name in extensions" :key="name">
-          <div v-if="activeExtension === name" class="extension-content" :data-slot="name"><slot :name="name" :document="document" :navigate="go" :generation="state.generation" /></div>
+          <div v-if="activeExtension === name" class="extension-content" :data-slot="name"><slot :name="name" :document="document" :navigate="slotNavigate" :generation="state.generation" /></div>
         </template>
       </section>
     </div>
@@ -102,6 +104,7 @@ const {
 } = useDocumentReader({ document: () => props.document, registry: () => props.registry })
 const shell = ref<HTMLElement>()
 const contentPane = ref<HTMLElement>()
+const navigationPane = ref<HTMLElement>()
 const extensionPane = ref<HTMLElement>()
 const errorPanel = ref<HTMLElement>()
 const searchButton = ref<HTMLButtonElement>()
@@ -131,6 +134,33 @@ const toolbarCapabilities = ['outline', 'search', 'paginated', 'zoom', 'typograp
 const hasTools = computed(() => toolbarCapabilities.some(name => capabilities.value?.[name]))
 const activeExtension = ref<Extension>('qa')
 let focusAfterLoad = false
+const slotNavigate = computed(() => {
+  const generation = state.value.generation
+  const documentId = props.document?.id
+  return async (location: DocumentLocation) => {
+    if (generation !== state.value.generation || documentId !== props.document?.id) return
+    await go(location)
+  }
+})
+
+watch(capabilities, next => {
+  if (!next || state.value.phase !== 'ready') return
+  const focused = window.document.activeElement as HTMLElement | null
+  const revokedPanel = panel.value && !next[panel.value]
+  let restoreContentFocus = !!revokedPanel && !!navigationPane.value?.contains(focused)
+  if (revokedPanel) panel.value = null
+  const actionCapability = {
+    search: 'search', outline: 'outline', typography: 'typography',
+    'zoom-in': 'zoom', 'zoom-out': 'zoom', 'previous-page': 'paginated', 'next-page': 'paginated',
+  } as const
+  const focusedAction = focused?.dataset.action as keyof typeof actionCapability | undefined
+  if (focusedAction && Object.hasOwn(actionCapability, focusedAction) && !next[actionCapability[focusedAction]]) restoreContentFocus = true
+  if (restoreContentFocus) void switchPane('content')
+  const focusedExtension = focused?.closest<HTMLElement>('[data-slot]')?.dataset.slot ?? focused?.dataset.extension
+  if (extensionPane.value?.contains(focused) && focusedExtension && !next[focusedExtension as Extension]) {
+    void switchPane(extensions.value.length ? 'extensions' : 'content')
+  }
+}, { flush: 'sync' })
 
 watch(extensions, names => {
   if (!names.includes(activeExtension.value)) activeExtension.value = names[0] ?? 'qa'
@@ -163,7 +193,10 @@ watch(() => state.value.phase, async phase => {
 })
 
 async function togglePanel(name: NonNullable<typeof panel.value>) {
-  if (panel.value === name) return closePanel()
+  if (state.value.phase !== 'ready' || !capabilities.value?.[name]) return
+  const wasContent = mobilePane.value === 'content'
+  mobilePane.value = 'content'
+  if (panel.value === name && wasContent) return closePanel()
   panel.value = name
   const generation = state.value.generation
   await nextTick()
@@ -182,6 +215,7 @@ async function closePanel() {
   button?.focus()
 }
 async function switchPane(pane: 'content' | 'extensions') {
+  if (pane === 'extensions' && busy.value) return
   mobilePane.value = pane
   const generation = state.value.generation
   await nextTick()
@@ -225,9 +259,11 @@ button:hover, button[aria-pressed='true'], button[aria-expanded='true'] { color:
 button:focus-visible, input:focus-visible, [tabindex='-1']:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .reader-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 6px 18px; border-bottom: 1px solid var(--border); background: var(--bg-surface); font-size: 12px; }
 .reader-split { display: flex; flex: 1; min-height: 0; overflow: hidden; }
-.reader-content { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; background: var(--bg-reader); }
+.reader-content { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; background: var(--bg-reader); }
 .has-extensions .reader-content { flex: 0 1 58%; }
 .reader-content > .renderer-host { flex: 1; min-height: 0; }
+.renderer-host.is-initializing { visibility: hidden; pointer-events: none; }
+.reader-loading { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
 .reader-extensions { flex: 1; min-width: 300px; display: flex; flex-direction: column; overflow: hidden; border-left: 7px solid var(--border); background: var(--bg-surface); }
 .extension-tabs { display: flex; gap: clamp(10px, 2vw, 22px); padding: 0 20px; min-height: 51px; border-bottom: 1px solid var(--border); }
 .extension-tabs button { padding: 15px 1px 13px; border-radius: 0; border-bottom: 2px solid transparent; white-space: nowrap; }
