@@ -10,6 +10,7 @@ const environment = vi.hoisted(() => ({ userData: '' }))
 vi.mock('electron', () => ({ app: { getPath: () => environment.userData } }))
 import { chatApi, exportAll, importAll, initDb, paperApi, settingsApi } from '../../electron/db'
 import { normalizeBackupToDocuments } from '../../electron/db/backupValidation'
+import { docx, documentXml } from './fixtures/docxPackage'
 
 const root = mkdtempSync(join(tmpdir(), 'papermind-document-backup-'))
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
@@ -124,6 +125,25 @@ describe('portable document backups', () => {
     badRef.conversations[0].messages[0].sources = []
     badRef.conversations[0].paperIds = ['missing']
     expect(() => normalizeBackupToDocuments(badRef)).toThrow()
+  })
+
+  it('restores a preflighted DOCX source and rejects an unsafe package before any destructive step', () => {
+    const word = (bytes: Buffer) => {
+      const backup = markdown()
+      backup.resources = []
+      backup.documents = [{ ...backup.documents[0], id: 'word', type: 'docx', sourceName: 'word.docx',
+        sourceHash: sha(bytes), sourceSize: bytes.length, sourceData: bytes.toString('base64') }]
+      return backup
+    }
+    const safe = docx()
+    expect(normalizeBackupToDocuments(word(safe)).documents[0]).toMatchObject({ type: 'docx', sourceHash: sha(safe) })
+    for (const unsafe of [Buffer.from('PK\x03\x04basic zip container'), docx({ '../escape.xml': '<x/>' }),
+      docx({ 'word/document.xml': documentXml('<w:altChunk r:id="rId1"/>') })]) {
+      expect(() => importAll(word(unsafe))).toThrow('备份文件内容无效：DOCX 源文件内容')
+    }
+    expect(paperApi.list().map(row => row.id)).toEqual(['paper-1'])
+    importAll(word(safe))
+    expect(exportAll().documents).toEqual([expect.objectContaining({ id: 'word', type: 'docx', sourceData: safe.toString('base64') })])
   })
 
   it('rejects the aggregate decoded byte budget even when each source is within its limit', () => {

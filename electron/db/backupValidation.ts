@@ -3,6 +3,7 @@ import { validateDocumentId } from '../../src/utils/documentValidation'
 import { normalizeLegacyDocumentReferences } from '../../src/utils/sourceRef'
 import { isParsedDocument, MAX_IMAGE_BYTES, ASSET_ID_PATTERN } from '../../src/utils/doclingDocument'
 import { documentResourceExtension } from '../documentFiles'
+import { preflightDocxSync } from '../docxPreflight'
 import { imageIdentity } from './docling'
 import { isSafePaperId } from '../paperProtocol'
 import { createHash } from 'crypto'
@@ -419,6 +420,10 @@ export function normalizeBackupToDocuments(input: unknown): DocumentBackupV2 {
       if (type === 'markdown' && (!Buffer.from(sourceBytes.toString('utf8')).equals(sourceBytes) || sourceBytes.includes(0))) invalid('Markdown 源文件编码')
       if (type === 'pdf' && !sourceBytes.subarray(0, 1024).includes(Buffer.from('%PDF-'))) invalid('PDF 源文件签名')
       if (type === 'docx' && !sourceBytes.subarray(0, 4).equals(Buffer.from([80, 75, 3, 4]))) invalid('DOCX 源文件签名')
+      // A restored package reaches the same renderer as an imported one.
+      if (type === 'docx') {
+        try { preflightDocxSync(sourceBytes) } catch { invalid('DOCX 源文件内容') }
+      }
     }
     if (sourceBytes) chargeBudget(sourceBytes.length)
     const status = row.status ?? (legacy ? 'unread' : undefined)

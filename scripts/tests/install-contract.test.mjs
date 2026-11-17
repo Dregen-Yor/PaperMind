@@ -37,7 +37,7 @@ test('Windows 10 x64 is best-effort instead of a hard platform failure', () => {
 const validManifest = {
   packageManager: 'npm@10.9.4',
   engines: { node: '24.22.1', npm: '10.9.4' },
-  dependencies: { sharp: '0.34.5', 'better-sqlite3': '13.0.3' },
+  dependencies: { sharp: '0.34.5', 'better-sqlite3': '13.0.3', 'docx-preview': '0.4.1', jszip: '3.10.1' },
   devDependencies: { electron: '44.11.3' },
   scripts: { postinstall: 'node scripts/prepare-install.mjs' },
 }
@@ -46,7 +46,7 @@ const validLock = {
   lockfileVersion: 3,
   packages: {
     '': {
-      dependencies: { sharp: '0.34.5', 'better-sqlite3': '13.0.3' },
+      dependencies: { sharp: '0.34.5', 'better-sqlite3': '13.0.3', 'docx-preview': '0.4.1', jszip: '3.10.1' },
       devDependencies: { electron: '44.11.3' },
     },
     'node_modules/better-sqlite3': {
@@ -60,6 +60,8 @@ const validLock = {
       funding: { url: 'https://opencollective.example/sharp' },
     },
     'node_modules/electron': { version: '44.11.3', integrity: 'sha512-fixture' },
+    'node_modules/docx-preview': { version: '0.4.1', integrity: 'sha512-fixture' },
+    'node_modules/jszip': { version: '3.10.1', integrity: 'sha512-fixture' },
     'node_modules/@img/sharp-darwin-arm64': { version: '0.34.5', integrity: 'sha512-fixture', optional: true },
     'node_modules/@img/sharp-darwin-x64': { version: '0.34.5', integrity: 'sha512-fixture', optional: true },
     'node_modules/@img/sharp-linux-x64': { version: '0.34.5', integrity: 'sha512-fixture', optional: true },
@@ -89,6 +91,35 @@ test('requires better-sqlite3 lock metadata to preserve bundled prebuild selecti
 
   const errors = manifestErrors({ manifest: validManifest, lock, nvmrc: '24.22.1', npmrc: validNpmrc })
   assert.ok(errors.some(error => error.includes('better-sqlite3') && error.includes('gypfile=false')))
+})
+
+test('requires exact, integrity-locked, script-free DOCX rendering dependencies', () => {
+  const check = (edit) => {
+    const manifest = structuredClone(validManifest)
+    const lock = structuredClone(validLock)
+    edit(manifest, lock)
+    return manifestErrors({ manifest, lock, nvmrc: '24.22.1', npmrc: validNpmrc })
+  }
+  const setBoth = (manifest, lock, name, version) => {
+    manifest.dependencies[name] = version
+    lock.packages[''].dependencies[name] = version
+  }
+  assert.ok(check((manifest, lock) => setBoth(manifest, lock, 'docx-preview', '0.4.2'))
+    .some(error => error.includes('docx-preview expected=0.4.1 actual=0.4.2')))
+  assert.ok(check((manifest, lock) => setBoth(manifest, lock, 'jszip', '^3.10.1'))
+    .some(error => error.includes('jszip expected=3.10.1')))
+  assert.ok(check((manifest, lock) => { delete manifest.dependencies.jszip; delete lock.packages[''].dependencies.jszip })
+    .some(error => error.includes('jszip expected=3.10.1 actual=missing')))
+  assert.ok(check((_manifest, lock) => { lock.packages['node_modules/jszip'].version = '3.9.0' })
+    .some(error => error.includes('lock mismatch: jszip')))
+  assert.ok(check((_manifest, lock) => { delete lock.packages['node_modules/docx-preview'].integrity })
+    .some(error => error.includes('lock mismatch: docx-preview')))
+  assert.ok(check((_manifest, lock) => { delete lock.packages['node_modules/docx-preview'] })
+    .some(error => error.includes('lock mismatch: docx-preview')))
+  assert.ok(check((_manifest, lock) => { lock.packages['node_modules/jszip'].hasInstallScript = true })
+    .some(error => error.includes('jszip must not run install or native build scripts')))
+  assert.ok(check((_manifest, lock) => { lock.packages['node_modules/docx-preview'].resolved = 'https://registry.npmjs.org/docx-preview/-/docx-preview-0.4.1.tgz' })
+    .some(error => error.includes('registry URL')))
 })
 
 test('rejects ranges, registry URLs, native rebuilds, node-gyp and missing optional targets', () => {

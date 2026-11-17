@@ -7,6 +7,7 @@ import { safeDocumentName, type DocumentRepository } from './db/document'
 import { createDocumentFiles, documentResourcePath, documentSourcePath, fileStat, sourceHash } from './documentFiles'
 import { documentResourceUrl, documentSourceUrl } from './documentProtocol'
 import { acquireMarkdownSource, inspectMarkdownSource, MarkdownSourceError } from './markdownDocument'
+import { DocxPreflightError, preflightDocx } from './docxPreflight'
 
 const sourceLimits = { pdf: 256 * 1024 * 1024, docx: 64 * 1024 * 1024, markdown: 16 * 1024 * 1024 }
 const messages: Record<DocumentErrorCode, string> = {
@@ -24,7 +25,7 @@ class BoundaryError extends Error {
   constructor(readonly code: DocumentErrorCode) { super(messages[code]) }
 }
 export function safeDocumentError(error: unknown): DocumentError {
-  const code = error instanceof BoundaryError || error instanceof MarkdownSourceError ? error.code : 'ACCESS_DENIED'
+  const code = error instanceof BoundaryError || error instanceof MarkdownSourceError || error instanceof DocxPreflightError ? error.code : 'ACCESS_DENIED'
   return { code, message: messages[code], recoverable: true }
 }
 export function normalizeDocumentExternalUrl(input: string) {
@@ -47,7 +48,7 @@ function validateBytes(bytes: Buffer, type: LocalDocumentType, limit: number) {
   if (bytes.length > limit) throw new BoundaryError('SIZE_LIMIT_EXCEEDED')
   // Latin-1 preserves all byte values; ASCII decoding masks the high bit.
   if (type === 'pdf' && !bytes.subarray(0, 1024).toString('latin1').match(/%PDF-\d\.\d/)) throw new BoundaryError('INVALID_SIGNATURE')
-  // Deep ZIP/XML preflight belongs to the DOCX renderer boundary (Task 11).
+  // Only the container signature; the importer runs the full package preflight.
   if (type === 'docx' && !bytes.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 3, 4]))) throw new BoundaryError('INVALID_SIGNATURE')
   if (type === 'markdown') {
     try {
@@ -97,13 +98,20 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
   async function importSelected(paths: string[], knowledgeBaseId: string): Promise<DocumentImportResult[]> {
     try { repository.requireKnowledgeBase(knowledgeBaseId) }
     catch (error) { throw new Error(safeDocumentError(error).message) }
-    return paths.map(path => {
+    const results: DocumentImportResult[] = []
+    for (const path of paths) results.push(await importOne(path, knowledgeBaseId))
+    return results
+  }
+  async function importOne(path: string, knowledgeBaseId: string): Promise<DocumentImportResult> {
+    {
       try {
         const type = sourceType(path)
         const limit = sourceLimit(type)
         const markdownSource = type === 'markdown' ? acquireMarkdownSource(path, limit) : undefined
         const bytes = markdownSource?.bytes ?? readSelected(path, limit)
         validateBytes(bytes, type, limit)
+        // Refuse an unsafe package before any row or managed file exists.
+        if (type === 'docx') await preflightDocx(bytes)
         const id = deps.generateId?.() ?? randomUUID()
         if (typeof id !== 'string') throw new BoundaryError('ACCESS_DENIED')
         validateDocumentId(id)
@@ -138,7 +146,7 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
         })
         return { success: true, document, ...(inspected?.warnings.length ? { warnings: inspected.warnings } : {}) }
       } catch (error) { return failure(path, error) }
-    })
+    }
   }
   return {
     importSelected,

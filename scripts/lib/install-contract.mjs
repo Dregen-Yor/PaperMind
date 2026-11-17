@@ -4,6 +4,8 @@ import os from 'node:os'
 export const EXPECTED_NODE = '24.22.1'
 export const EXPECTED_NPM = '10.9.4'
 export const EXPECTED_ELECTRON = '44.11.3'
+// Local DOCX reading: pure JavaScript, upgraded only with fixture and security tests.
+export const DOCX_DEPENDENCIES = { 'docx-preview': '0.4.1', jszip: '3.10.1' }
 export const PREBUILT_ONLY_NODE_OPTIONS = '--import=data:text/javascript,process.env.SHARP_IGNORE_GLOBAL_LIBVIPS%3D%271%27%3Bdelete%20process.env.npm_config_build_from_source'
 
 function compareVersions(actual, expected) {
@@ -160,6 +162,19 @@ export function manifestErrors({ manifest, lock, nvmrc, npmrc }) {
   }
   if (lockPackages['node_modules/better-sqlite3']?.gypfile !== false) {
     errors.push('better-sqlite3 lock metadata must set gypfile=false to use bundled prebuilds')
+  }
+
+  for (const [name, expected] of Object.entries(DOCX_DEPENDENCIES)) {
+    if (manifest?.dependencies?.[name] !== expected) {
+      errors.push(`DOCX dependency mismatch: ${name} expected=${expected} actual=${manifest?.dependencies?.[name] ?? 'missing'}`)
+    }
+    const locked = lockPackages[`node_modules/${name}`]
+    if (locked?.version !== expected || !locked?.integrity) {
+      errors.push(`DOCX dependency lock mismatch: ${name} expected=${expected} actual=${locked?.version ?? 'missing'}`)
+    }
+    if (locked?.hasInstallScript || locked?.gypfile) {
+      errors.push(`DOCX dependency ${name} must not run install or native build scripts`)
+    }
   }
 
   const scripts = manifest?.scripts ?? {}

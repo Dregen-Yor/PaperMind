@@ -8,6 +8,7 @@ import { DOCUMENT_SCHEMA } from '../../electron/db/schema'
 import { createDocumentRepository } from '../../electron/db/document'
 import { createDocumentFiles, documentResourcePath, documentSourcePath, sourceHash } from '../../electron/documentFiles'
 import { createDocumentImporter } from '../../electron/documentImport'
+import { docx, docxWithDocumentRelationship, documentXml } from './fixtures/docxPackage'
 
 let db: Database.Database
 let dir: string
@@ -202,14 +203,29 @@ it('rejects disguised, binary markdown, symlink and oversized files without leak
     selectFiles: async () => [fixture('large.pdf', pdf)], maxBytes: 4, openPath, openExternal })
   expect(await limited.selectAndImport('kb')).toMatchObject([{ error: { code: 'SIZE_LIMIT_EXCEEDED' } }])
 })
-it('imports UTF-8 Markdown and basic DOCX containers, rejects unknown knowledge bases and unsafe generated IDs', async () => {
-  selected = [fixture('note.markdown', Buffer.from('# Hello')), fixture('word.docx', Buffer.from('PK\x03\x04basic zip container'))]
+it('imports UTF-8 Markdown and preflighted DOCX packages, rejects unknown knowledge bases and unsafe generated IDs', async () => {
+  selected = [fixture('note.markdown', Buffer.from('# Hello')), fixture('word.docx', docx())]
   expect((await importer.selectAndImport('kb')).map(row => row.success)).toEqual([true, true])
   expect(repo.list().map(row => row.type).sort()).toEqual(['docx', 'markdown'])
   await expect(importer.selectAndImport('missing')).rejects.toThrow()
   const bad = createDocumentImporter({ repository: repo, files: createDocumentFiles(db, root), root,
     selectFiles: async () => [fixture('paper.pdf', pdf)], generateId: () => '../escape', openPath, openExternal })
   expect(await bad.selectAndImport('kb')).toMatchObject([{ success: false }])
+})
+it.each([
+  ['a bare ZIP signature', Buffer.from('PK\x03\x04basic zip container'), 'CORRUPT_DOCUMENT'],
+  ['a traversal entry', docx({ '../secret-entry.xml': '<x/>' }), 'CORRUPT_DOCUMENT'],
+  ['an external relationship', docxWithDocumentRelationship('Type="urn:image" Target="https://secret-host.test/x" TargetMode="External"'), 'CORRUPT_DOCUMENT'],
+  ['an altChunk', docx({ 'word/document.xml': documentXml('<w:altChunk r:id="rId1"/>') }), 'CORRUPT_DOCUMENT'],
+  ['a DTD', docx({ 'word/document.xml': '<!DOCTYPE secretdtd [<!ENTITY y "z">]><x>&y;</x>' }), 'CORRUPT_DOCUMENT'],
+  ['an over-budget expansion', docx({ 'word/media/a.bin': Buffer.alloc(1024 * 1024, 97) }), 'SIZE_LIMIT_EXCEEDED'],
+])('rejects a DOCX package with %s before any row or managed file exists', async (_name, bytes, code) => {
+  selected = [fixture('unsafe.docx', bytes), fixture('safe.docx', docx())]
+  const results = await importer.selectAndImport('kb')
+  expect(results).toMatchObject([{ success: false, sourceName: 'unsafe.docx', error: { code } }, { success: true }])
+  expect(JSON.stringify(results)).not.toMatch(/secret/)
+  expect(repo.list().map(row => row.sourceName)).toEqual(['safe.docx'])
+  expect(fs.readdirSync(root).filter(name => !name.startsWith('.'))).toEqual([repo.list()[0].id])
 })
 it('repairs only missing exact bytes of the same type and keeps resources', async () => {
   selected = [fixture('paper.pdf', pdf)]
