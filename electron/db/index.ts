@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3'
+import { createDocumentRepository } from './document'
 import { app } from 'electron'
 import { join } from 'path'
 import { mkdirSync, readdirSync, readFileSync } from 'fs'
@@ -386,6 +387,10 @@ export const treeApi = {
   },
   remove: (paperId: string) => db.prepare('DELETE FROM document_trees WHERE document_id = ?').run(paperId),
 }
+
+export const getDocumentRepository = () => createDocumentRepository(db)
+export const getDocumentFiles = () => paperFiles
+export const getDocumentsRoot = () => papersDir
 
 export const getDoclingRepository = () => createDoclingRepository(db)
 export const getDocumentSummaryRepository = () => createDocumentSummaryRepository(db)

@@ -1,3 +1,4 @@
+import type { DocumentImportResult, LocalDocument } from './document'
 import type { DoclingCredentials } from './doclingConfig'
 import type { DoclingRecord } from '../utils/doclingDocument'
 import type { PaperAbstractReport } from '../utils/paperAbstract'
@@ -13,6 +14,16 @@ export type ChatConversationWrite = Omit<Conversation, 'messages'>
 
 // One contract for renderer callers, preload wrappers, and main handlers.
 export interface DbApi {
+  document: {
+    list: () => Promise<LocalDocument[]>
+    get: (id: string) => Promise<LocalDocument | null>
+    selectAndImport: (knowledgeBaseId: string) => Promise<DocumentImportResult[]>
+    remove: (id: string) => Promise<void>
+    sourceUrl: (id: string) => Promise<string | null>
+    repair: (id: string) => Promise<DocumentImportResult | null>
+    openSource: (id: string) => Promise<void>
+    openExternalUrl: (url: string) => Promise<void>
+  }
   documentSummary: DocumentSummaryApi
   webQa: {
     listPages: () => Promise<WebPageSummary[]>

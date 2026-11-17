@@ -1,0 +1,193 @@
+// @vitest-environment node
+import Database from 'better-sqlite3'
+import fs from 'fs'
+import { join } from 'path'
+import { tmpdir } from 'os'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { DOCUMENT_SCHEMA } from '../../electron/db/schema'
+import { createDocumentRepository } from '../../electron/db/document'
+import { createDocumentFiles, documentSourcePath, sourceHash } from '../../electron/documentFiles'
+import { createDocumentImporter } from '../../electron/documentImport'
+
+let db: Database.Database
+let dir: string
+let root: string
+let repo: ReturnType<typeof createDocumentRepository>
+let importer: ReturnType<typeof createDocumentImporter>
+let selected: string[]
+const pdf = Buffer.from('%PDF-1.7\nfirst\n%%EOF')
+const openPath = vi.fn(async () => '')
+const openExternal = vi.fn(async () => {})
+function fixture(name: string, bytes: Uint8Array) {
+  const path = join(dir, name)
+  fs.mkdirSync(join(path, '..'), { recursive: true })
+  fs.writeFileSync(path, bytes)
+  return path
+}
+beforeEach(() => {
+  dir = fs.mkdtempSync(join(tmpdir(), 'document-import-'))
+  root = join(dir, 'managed')
+  db = new Database(':memory:')
+  db.pragma('foreign_keys = ON')
+  db.exec(DOCUMENT_SCHEMA)
+  db.prepare('INSERT INTO knowledge_bases(id,name,created_at) VALUES (?,?,?)').run('kb', 'Library', 1)
+  repo = createDocumentRepository(db)
+  selected = []
+  importer = createDocumentImporter({ repository: repo, files: createDocumentFiles(db, root), root,
+    selectFiles: async () => selected, openPath, openExternal })
+  vi.clearAllMocks()
+})
+afterEach(() => { db.close(); fs.rmSync(dir, { recursive: true, force: true }) })
+it('isolates mixed-batch failures and retains same-name different-byte PDFs', async () => {
+  const other = Buffer.from('%PDF-1.7\nsecond\n%%EOF')
+  selected = [fixture('a/same.pdf', pdf), fixture('legacy.doc', pdf), fixture('b/same.pdf', other)]
+  const results = await importer.selectAndImport('kb')
+  expect(results.map(result => result.success)).toEqual([true, false, true])
+  expect(repo.list().map(row => row.sourceHash)).toEqual([sourceHash(other), sourceHash(pdf)])
+  expect(results[1]).toMatchObject({ sourceName: 'legacy.doc', error: { code: 'UNSUPPORTED_FORMAT', message: expect.stringContaining('.docx') } })
+  expect(JSON.stringify(results)).not.toContain(dir)
+  for (const row of repo.list()) expect(fs.readFileSync(documentSourcePath(root, row))).toEqual(row.sourceHash === sourceHash(pdf) ? pdf : other)
+})
+it('rejects disguised, binary markdown, symlink and oversized files without leaking errors', async () => {
+  const linked = join(dir, 'linked.pdf')
+  fs.symlinkSync(fixture('secret.pdf', pdf), linked)
+  selected = [fixture('fake.pdf', Buffer.from('secret fragment')), fixture('fake.docx', pdf),
+    fixture('binary.md', Buffer.from([0, 1, 255])), linked, join(dir, 'secret-token/missing.pdf')]
+  const results = await importer.selectAndImport('kb')
+  expect(results.every(result => !result.success)).toBe(true)
+  expect(JSON.stringify(results)).not.toMatch(/secret fragment|secret-token|ENOENT|stack/)
+  const limited = createDocumentImporter({ repository: repo, files: createDocumentFiles(db, root), root,
+    selectFiles: async () => [fixture('large.pdf', pdf)], maxBytes: 4, openPath, openExternal })
+  expect(await limited.selectAndImport('kb')).toMatchObject([{ error: { code: 'SIZE_LIMIT_EXCEEDED' } }])
+})
+it('imports UTF-8 Markdown and basic DOCX containers, rejects unknown knowledge bases and unsafe generated IDs', async () => {
+  selected = [fixture('note.markdown', Buffer.from('# Hello')), fixture('word.docx', Buffer.from('PK\x03\x04basic zip container'))]
+  expect((await importer.selectAndImport('kb')).map(row => row.success)).toEqual([true, true])
+  expect(repo.list().map(row => row.type).sort()).toEqual(['docx', 'markdown'])
+  await expect(importer.selectAndImport('missing')).rejects.toThrow()
+  const bad = createDocumentImporter({ repository: repo, files: createDocumentFiles(db, root), root,
+    selectFiles: async () => [fixture('paper.pdf', pdf)], generateId: () => '../escape', openPath, openExternal })
+  expect(await bad.selectAndImport('kb')).toMatchObject([{ success: false }])
+})
+it('repairs only missing exact bytes of the same type and keeps resources', async () => {
+  selected = [fixture('paper.pdf', pdf)]
+  await importer.selectAndImport('kb')
+  const row = repo.list()[0]
+  const source = documentSourcePath(root, row)
+  expect(await importer.repair(row.id)).toMatchObject({ success: false })
+  fs.unlinkSync(source)
+  const resources = join(root, row.id, 'resources')
+  fs.mkdirSync(resources)
+  fs.writeFileSync(join(resources, 'keep.png'), 'keep')
+  selected = [fixture('different.pdf', Buffer.from('%PDF-1.7\nother'))]
+  expect(await importer.repair(row.id)).toMatchObject({ success: false })
+  expect(fs.existsSync(source)).toBe(false)
+  selected = [fixture('wrong.md', pdf)]
+  expect(await importer.repair(row.id)).toMatchObject({ success: false })
+  selected = [join(dir, 'paper.pdf')]
+  expect(await importer.repair(row.id)).toMatchObject({ success: true })
+  expect(fs.readFileSync(source)).toEqual(pdf)
+  expect(fs.readFileSync(join(resources, 'keep.png'), 'utf8')).toBe('keep')
+})
+it('separates managed source opening from normalized HTTPS URL opening', async () => {
+  selected = [fixture('paper.pdf', pdf)]
+  await importer.selectAndImport('kb')
+  const row = repo.list()[0]
+  await importer.openSource(row.id)
+  expect(openPath).toHaveBeenCalledWith(fs.realpathSync(documentSourcePath(root, row)))
+  await importer.openExternalUrl('https://EXAMPLE.com:443/a')
+  expect(openExternal).toHaveBeenCalledWith('https://example.com/a')
+  for (const value of ['file:///secret.pdf', '/secret.pdf', 'http://example.com', 'https://user:secret@example.com']) {
+    await expect(importer.openExternalUrl(value)).rejects.toThrow()
+  }
+  openPath.mockResolvedValueOnce('/secret/token error')
+  await expect(importer.openSource(row.id)).rejects.toThrow('无法打开文档')
+})
+it('checks staged bytes before metadata insertion and rolls back staging corruption', async () => {
+  selected = [fixture('paper.pdf', pdf)]
+  const original = fs.writeFileSync
+  const spy = vi.spyOn(fs, 'writeFileSync').mockImplementation((path, data, options) => {
+    const bytes = String(path).includes('.document-file-transactions') && String(path).endsWith('source.pdf')
+      ? Buffer.from('%PDF-1.7\ncorrupted') : data
+    return original(path, bytes, options)
+  })
+  try {
+    expect(await importer.selectAndImport('kb')).toMatchObject([{ success: false }])
+    expect(repo.list()).toEqual([])
+    expect(fs.readdirSync(root)).toEqual([])
+  } finally { spy.mockRestore() }
+})
+it('never overwrites a source that appears during repair publication', async () => {
+  selected = [fixture('paper.pdf', pdf)]
+  await importer.selectAndImport('kb')
+  const row = repo.list()[0]
+  const source = documentSourcePath(root, row)
+  fs.unlinkSync(source)
+  const original = fs.linkSync
+  const spy = vi.spyOn(fs, 'linkSync').mockImplementation((from, to) => {
+    fs.writeFileSync(to, 'concurrent source', { flag: 'wx' })
+    return original(from, to)
+  })
+  try {
+    expect(await importer.repair(row.id)).toMatchObject({ success: false })
+    expect(fs.readFileSync(source, 'utf8')).toBe('concurrent source')
+  } finally { spy.mockRestore() }
+})
+it('does not resurrect a document removed while the repair picker is open', async () => {
+  selected = [fixture('paper.pdf', pdf)]
+  await importer.selectAndImport('kb')
+  const row = repo.list()[0]
+  fs.unlinkSync(documentSourcePath(root, row))
+  const repairer = createDocumentImporter({ repository: repo, files: createDocumentFiles(db, root), root,
+    selectFiles: async () => { importer.remove(row.id); return selected }, openPath, openExternal })
+  expect(await repairer.repair(row.id)).toMatchObject({ success: false, error: { code: 'DOCUMENT_NOT_FOUND' } })
+  expect(repo.get(row.id)).toBeNull()
+  expect(fs.existsSync(join(root, row.id))).toBe(false)
+})
+it.each([
+  ['large.md', 16 * 1024 * 1024 + 1, '# Note'],
+  ['large.docx', 64 * 1024 * 1024 + 1, 'PK\x03\x04'],
+])('enforces the approved type-specific size limit for %s', async (name, size, signature) => {
+  const path = fixture(name, Buffer.from(signature))
+  fs.truncateSync(path, size)
+  selected = [path]
+  expect(await importer.selectAndImport('kb')).toMatchObject([{ success: false, error: { code: 'SIZE_LIMIT_EXCEEDED' } }])
+  expect(repo.list()).toEqual([])
+})
+it('accepts and repairs exact PDF bytes with a leading header prefix supported by the existing PDF boundary', async () => {
+  selected = [fixture('prefixed.pdf', Buffer.concat([Buffer.from('\ufeff'), pdf]))]
+  expect(await importer.selectAndImport('kb')).toMatchObject([{ success: true }])
+  const row = repo.list()[0]
+  fs.unlinkSync(documentSourcePath(root, row))
+  expect(await importer.repair(row.id)).toMatchObject({ success: true })
+})
+it('reclaims repair staging on recovery after interrupted cleanup', async () => {
+  selected = [fixture('paper.pdf', pdf)]
+  await importer.selectAndImport('kb')
+  const row = repo.list()[0]
+  fs.unlinkSync(documentSourcePath(root, row))
+  const unlink = fs.unlinkSync
+  const remove = fs.rmSync
+  const unlinkSpy = vi.spyOn(fs, 'unlinkSync').mockImplementation(path => {
+    if (String(path).includes('.repair-')) throw new Error('interrupted cleanup')
+    return unlink(path)
+  })
+  const removeSpy = vi.spyOn(fs, 'rmSync').mockImplementation((path, options) => {
+    if (String(path).includes('.document-file-transactions')) throw new Error('interrupted cleanup')
+    return remove(path, options)
+  })
+  try {
+    expect(await importer.repair(row.id)).toMatchObject({ success: true })
+  } finally { unlinkSpy.mockRestore(); removeSpy.mockRestore() }
+  createDocumentFiles(db, root).recover()
+  expect(fs.readdirSync(join(root, row.id))).toEqual(['source.pdf'])
+  expect(fs.readdirSync(join(dir, '.document-file-transactions'))).toEqual([])
+})
+it('isolates malformed selections and suppresses dependency preflight errors', async () => {
+  const path = fixture('paper.pdf', pdf)
+  expect((await importer.importSelected([null as unknown as string, path], 'kb')).map(row => row.success)).toEqual([false, true])
+  const hostile = createDocumentImporter({ repository: { ...repo,
+    requireKnowledgeBase: () => { throw new Error('/private/secret-token document fragment') } },
+  files: createDocumentFiles(db, root), root, selectFiles: async () => [path], openPath, openExternal })
+  await expect(hostile.importSelected([path], 'kb')).rejects.toThrow('无法访问文档')
+})

@@ -6,11 +6,12 @@
 
 ```text
 app startup
-  → declare privileged protocol / set product identity
-  → acquire single-instance lock
+  → set product identity
+  → acquire single-instance lock (losing instance quits)
+  → declare privileged papermind-paper / papermind-document protocols
   → app.whenReady()
   → initDb()
-  → register papermind-paper protocol
+  → register papermind-paper / papermind-document handlers
   → registerIpc()
   → create main BrowserWindow
   → register preview controller
@@ -20,7 +21,16 @@ app startup
 
 主窗口开启 sandbox 和 context isolation，关闭 Node integration。preload 只通过 `window.db` 和 `window.preview` 暴露白名单能力。
 
-## 2. PDF Import and Reading
+## 2. Native Document Boundary and PDF Compatibility
+
+`window.db.document` 提供 `list/get/selectAndImport/remove/sourceUrl/repair/openSource/openExternalUrl`。
+主进程原生文件选择器支持 PDF、DOCX、Markdown；逐文件检查扩展名、基础签名/UTF-8、普通文件、大小（PDF 256 MiB、DOCX 64 MiB、Markdown 16 MiB）和哈希，并在插入元数据前重新校验事务暂存字节。批次中的单个失败不会取消其他文件。同名文件使用独立 ID；`.doc` 返回转为 `.docx` 或 PDF 的说明。DTO、错误和协议 URL 不包含原始或受管绝对路径，文档字节不通过此 IPC 边界以 Base64 传输。
+
+`papermind-document://<documentId>/source` 和 `/resources/<resourceId>` 只服务注册到该文档的受管文件。协议拒绝路径越界和符号链接，通过已验证的文件描述符分块读取，固定 MIME，支持 GET/HEAD/OPTIONS、单段 Range 和 416 响应。多段 Range 被拒绝。`openSource` 只能打开文档 ID 对应的受管源文件；`openExternalUrl` 只接受无凭据的 HTTPS URL。
+
+补回源文件要求类型、SHA-256 和大小完全一致，在原生选择器返回后重新检查文档身份，并通过独占硬链接发布暂存源文件；不替换已存在的源文件，也不重建资源目录。修复不修改 SQL 元数据；未完成清理的暂存文件由同一文件事务日志在启动恢复时移除。DOCX 深层 ZIP/XML 预检及 Markdown 资源收集尚未接入这一基础导入边界。
+
+现有 PDF UI 仍通过临时 `window.db.paper` 兼容门面工作：
 
 ```text
 renderer selects PDF

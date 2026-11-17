@@ -8,12 +8,17 @@ import { createHash } from 'crypto'
 
 const appPath = vi.hoisted(() => ({
   userData: '',
+  selected: [] as string[],
+  openPath: vi.fn(async (_path: string) => ''),
+  openExternal: vi.fn(async (_url: string) => {}),
   frame: { url: 'file:///app/dist/index.html#/reader/a' },
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
   browserData: new Map<string, { cache: string[]; storage: string[]; codeCache: string[] }>(),
 }))
 vi.mock('electron', () => ({
   app: { getPath: () => appPath.userData, getAppPath: () => '/app', isPackaged: true },
+  dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: appPath.selected }) },
+  shell: { openPath: appPath.openPath, openExternal: appPath.openExternal },
   ipcMain: { handle: (channel: string, handler: (...args: unknown[]) => unknown) => appPath.handlers.set(channel, handler) },
   BrowserWindow: { getAllWindows: () => [{ webContents: trustedSender }] },
   session: {
@@ -232,5 +237,45 @@ describe('same backup import task before and after IPC boundary changes', () => 
     importAll(saved)
     expect(repo.readAsset(image)).toBe(png)
     expect(repo.get('paper', 'native-paper', 'report')?.payload).toContain(image)
+  })
+})
+
+
+describe('native document IPC boundary', () => {
+  it('imports through a native picker, returns path-free DTOs and separates opening capabilities', async () => {
+    initDb()
+    registerIpc()
+    const selected = join(taskRoot, 'native.pdf')
+    writeFileSync(selected, '%PDF-1.7\nnative source')
+    appPath.selected = [selected]
+    const invoke = (channel: string, ...args: unknown[]) => appPath.handlers.get(channel)!(trustedEvent, ...args)
+    const results = await invoke('document:selectAndImport', 'default') as import('../types/document').DocumentImportResult[]
+    expect(results).toHaveLength(1)
+    expect(results[0].success).toBe(true)
+    if (!results[0].success) throw new Error('Expected successful import')
+    const document = results[0].document
+    expect(document.type).toBe('pdf')
+    expect(JSON.stringify(results)).not.toMatch(/fileData|filePath|file:\/\//)
+    expect(JSON.stringify(results)).not.toContain(taskRoot)
+    expect(await invoke('document:get', document.id)).toEqual(document)
+    expect(await invoke('document:list')).toContainEqual(document)
+    expect(await invoke('document:sourceUrl', document.id)).toBe(`papermind-document://${document.id}/source`)
+    await invoke('document:openSource', document.id)
+    expect(appPath.openPath).toHaveBeenCalledWith(expect.stringMatching(/source\.pdf$/))
+    await invoke('document:openExternalUrl', 'https://EXAMPLE.org:443/a')
+    expect(appPath.openExternal).toHaveBeenCalledWith('https://example.org/a')
+    for (const [channel, argument] of [
+      ['document:get', { path: '/secret/token' }],
+      ['document:sourceUrl', '../secret/token'],
+      ['document:openSource', selected],
+      ['document:openExternalUrl', 'https://user:secret@example.org'],
+      ['document:openExternalUrl', selected],
+    ]) {
+      await expect(Promise.resolve().then(() => invoke(channel as string, argument))).rejects.toThrow('无法访问文档')
+    }
+    expect(() => appPath.handlers.get('document:list')!({ sender: {}, senderFrame: { url: 'https://evil.test' } })).toThrow('拒绝')
+    await invoke('document:remove', document.id)
+    expect(await invoke('document:get', document.id)).toBeNull()
+    expect(existsSync(join(appPath.userData, 'documents', document.id))).toBe(false)
   })
 })

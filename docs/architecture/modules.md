@@ -107,11 +107,20 @@ SQLite 当前文档 schema 包含 21 张表，覆盖：
 
 文件与数据库组合操作通过 `documentFiles.ts` 暂存并在失败时回滚，启动时也会清理/恢复已知中断状态。这是可恢复性机制，不是通用分布式事务。
 
+### Native document boundary
+
+- `electron/db/document.ts`：规范文档元数据仓库和归属限定的资源查询，主进程读取不返回文件路径。
+- `electron/documentImport.ts`：原生批量导入、暂存字节验证、精确补回源文件、安全错误与系统打开能力。
+- `electron/documentProtocol.ts`：`papermind-document` URL 解析、受管路径与非符号链接校验、固定 MIME 和分块/Range 响应。
+- `electron/documentFiles.ts`：可恢复目录事务；可选暂存验证回调在 SQL 元数据变更前执行。
+
+这些模块通过 `src/types/ipcContract.ts`、`electron/preload.ts`、`electron/ipc.ts` 提供 `window.db.document`。旧 `paper` API 仍保留为 PDF 兼容门面。
+
 ## IPC Surface
 
-`window.db` 暴露 13 个 namespace：
+`window.db` 暴露 14 个 namespace：
 
-`documentSummary`、`webQa`、`docling`、`abstractCheckpoint`、`paperAbstract`、`kb`、`paper`、`chat`、`highlight`、`settings`、`data`、`index`、`tree`。
+`document`、`documentSummary`、`webQa`、`docling`、`abstractCheckpoint`、`paperAbstract`、`kb`、`paper`、`chat`、`highlight`、`settings`、`data`、`index`、`tree`。
 
 `window.preview` 独立暴露实时/缓存 preview 控制和状态订阅。修改 channel 时至少检查：
 

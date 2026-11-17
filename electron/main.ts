@@ -1,15 +1,11 @@
 import { app, BrowserWindow, nativeImage, net, protocol, shell } from 'electron'
 import { join } from 'path'
-import { initDb, paperApi } from './db'
+import { initDb, paperApi, getDocumentRepository, getDocumentsRoot } from './db'
 import { registerIpc } from './ipc'
 import { configureIdentity, getIconPath } from './branding'
 import { registerPreviewWindow, unregisterPreviewWindow } from './webPreview'
 import { servePaperRequest } from './paperProtocol'
-
-protocol.registerSchemesAsPrivileged([{
-  scheme: 'papermind-paper',
-  privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true },
-}])
+import { serveDocumentRequest } from './documentProtocol'
 
 configureIdentity(app, process.platform)
 
@@ -77,6 +73,10 @@ const createWindow = () => {
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
+  protocol.registerSchemesAsPrivileged(['papermind-paper', 'papermind-document'].map(scheme => ({
+    scheme,
+    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true },
+  })))
   app.on('second-instance', () => {
     if (!mainWindow) return
     if (mainWindow.isMinimized()) mainWindow.restore()
@@ -100,6 +100,7 @@ if (!app.requestSingleInstanceLock()) {
       id => paperApi.filePath(id),
       (url, headers) => net.fetch(url, { headers }),
     ))
+    protocol.handle('papermind-document', request => serveDocumentRequest(request, getDocumentRepository(), getDocumentsRoot()))
     registerIpc()
     createWindow()
   })

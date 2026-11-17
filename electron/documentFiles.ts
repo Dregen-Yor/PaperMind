@@ -172,7 +172,7 @@ export function createDocumentFiles(db: Database.Database, root: string) {
       if (!fileStat(join(journalRoot, row.id))) db.prepare('DELETE FROM paper_file_transactions WHERE id=?').run(row.id)
     }
   }
-  function run<T>(changes: DocumentFileChange[], mutate: () => T): T {
+  function run<T>(changes: DocumentFileChange[], mutate: () => T, validateStaged?: (sources: Array<SourceDescriptor & { path: string }>) => void): T {
     recover()
     const seen = new Set<string>()
     const entries = changes.map(change => {
@@ -208,6 +208,9 @@ export function createDocumentFiles(db: Database.Database, root: string) {
           durableWrite(documentResourcePath(join(dir, 'new'), change.id, resource.id, resource.mime), resource.data)
         }
       }
+      validateStaged?.(changes.filter(change => change.data !== null).map(change => ({
+        id: change.id, type: change.type, path: documentSourcePath(join(dir, 'new'), change),
+      })))
       durableWrite(join(dir, 'manifest.tmp'), JSON.stringify(manifest))
       fs.renameSync(join(dir, 'manifest.tmp'), join(dir, 'manifest.json'))
       published = true
@@ -231,5 +234,28 @@ export function createDocumentFiles(db: Database.Database, root: string) {
     try { finish(dir, manifest, true) } catch { /* Durable marker: startup retries committed cleanup. */ }
     return result
   }
-  return { path, read, run, recover }
+  function repairSource(descriptor: SourceDescriptor, data: Uint8Array, validateStaged: (path: string) => void) {
+    recover()
+    const destination = target(descriptor)
+    if (fileStat(destination)) throw new Error('文档源文件已存在')
+    const id = randomUUID()
+    const dir = join(journalRoot, id)
+    running = true
+    try {
+      fs.mkdirSync(dir)
+      const stagedSource = join(dir, 'source')
+      durableWrite(stagedSource, data)
+      validateStaged(stagedSource)
+      const parent = checkedManagedPath(root, dirname(destination))
+      managedDirectory(parent, true)
+      checkedManagedPath(root, destination)
+      // No metadata changes: an exclusive link is the atomic commit. An
+      // unmanifested journal only owns staging; recovery can always remove it.
+      fs.linkSync(stagedSource, destination)
+    } finally {
+      running = false
+      try { if (fileStat(dir)) cleanup(dir, id) } catch { /* Startup recovers unmanifested staging. */ }
+    }
+  }
+  return { path, read, run, recover, repairSource }
 }

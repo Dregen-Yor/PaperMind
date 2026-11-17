@@ -1,11 +1,12 @@
-import { app, BrowserWindow, dialog, ipcMain } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { pathToFileURL } from 'node:url'
 import { isTrustedApplicationFrame } from './ipcSecurity'
 import { writeFileSync } from 'fs'
 import { join } from 'path'
 import { kbApi, paperApi, chatApi, highlightApi, settingsApi, indexApi, treeApi, getDoclingRepository, getAbstractCheckpointRepository, getPaperAbstractRepository, getWebQaRepository, exportAll, clearAll, importAll } from './db'
 import { createDoclingFacade } from './docling'
-import { getDocumentSummaryRepository } from './db'
+import { getDocumentSummaryRepository, getDocumentRepository, getDocumentFiles, getDocumentsRoot } from './db'
+import { createDocumentImporter, safeDocumentError } from './documentImport'
 import { captureWebSummaryPdf } from './webSummaryCapture'
 import { convertPdfForSummary, testDoclingConnection } from './doclingClient'
 import { createSummaryParser } from './summaryParsing'
@@ -19,6 +20,19 @@ import type { IpcHandlers } from '../src/types/ipcContract'
 // Register all IPC handlers. Each channel maps to a db api call.
 // Renderer invokes via window.db.* (see preload.ts).
 export function registerIpc() {
+  const documentRepository = getDocumentRepository()
+  const documents = createDocumentImporter({
+    repository: documentRepository, files: getDocumentFiles(), root: getDocumentsRoot(),
+    selectFiles: async options => {
+      const result = await dialog.showOpenDialog({
+        properties: options?.repair ? ['openFile'] : ['openFile', 'multiSelections'],
+        filters: [{ name: '文档', extensions: ['pdf', 'docx', 'md', 'markdown', 'doc'] }],
+      })
+      return result.canceled ? [] : result.filePaths
+    },
+    openPath: path => shell.openPath(path),
+    openExternal: url => shell.openExternal(url),
+  })
   const docling = createDoclingFacade({
     repository: getDoclingRepository(),
     getCredentials: () => normalizeDoclingCredentials(settingsApi.get(DOCLING_SETTINGS_KEY)),
@@ -44,6 +58,14 @@ export function registerIpc() {
     parseHtml: parseHtmlSummary,
   })
   const handlers = {
+    'document:list': () => documentRepository.list(),
+    'document:get': (_e, id) => documentRepository.get(id),
+    'document:selectAndImport': (_e, knowledgeBaseId) => documents.selectAndImport(knowledgeBaseId),
+    'document:remove': (_e, id) => documents.remove(id),
+    'document:sourceUrl': (_e, id) => documents.sourceUrl(id),
+    'document:repair': (_e, id) => documents.repair(id),
+    'document:openSource': (_e, id) => documents.openSource(id),
+    'document:openExternalUrl': (_e, url) => documents.openExternalUrl(url),
     'documentSummary:parse': (_e, kind, sourceId) => summaryParser.parse(kind, sourceId),
     'documentSummary:get': (_e, kind, sourceId, slot) => documentSummary.get(kind, sourceId, slot),
     'documentSummary:save': (_e, record) => documentSummary.save(record),
@@ -165,6 +187,13 @@ export function registerIpc() {
         : pathToFileURL(join(app.getAppPath(), 'dist/index.html')).href
       if (!isTrustedApplicationFrame(event, BrowserWindow.getAllWindows().map(window => window.webContents), expected)) {
         throw new Error('拒绝来自非应用主页面的 IPC 调用')
+      }
+      // Do not let Electron serialize arbitrary native/SQL error messages.
+      if (channel.startsWith('document:')) {
+        try {
+          return Promise.resolve((fn as (event: Electron.IpcMainInvokeEvent, ...args: unknown[]) => unknown)(event, ...args))
+            .catch(() => { throw new Error(safeDocumentError(null).message) })
+        } catch { throw new Error(safeDocumentError(null).message) }
       }
       return (fn as (event: Electron.IpcMainInvokeEvent, ...args: unknown[]) => unknown)(event, ...args)
     })

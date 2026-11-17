@@ -2,6 +2,16 @@
 import { vi } from 'vitest'
 
 const mockDb = {
+  document: {
+    list: vi.fn().mockResolvedValue([]),
+    get: vi.fn().mockResolvedValue(null),
+    selectAndImport: vi.fn().mockResolvedValue([]),
+    remove: vi.fn().mockResolvedValue(undefined),
+    sourceUrl: vi.fn().mockResolvedValue(null),
+    repair: vi.fn().mockResolvedValue(null),
+    openSource: vi.fn().mockResolvedValue(undefined),
+    openExternalUrl: vi.fn().mockResolvedValue(undefined),
+  },
   documentSummary: {
     parse: vi.fn().mockRejectedValue(new Error('未配置摘要解析结果')),
     get: vi.fn().mockResolvedValue(null),

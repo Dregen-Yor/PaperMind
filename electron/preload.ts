@@ -6,6 +6,16 @@ const invoke: TypedInvoke = (channel, ...args) => ipcRenderer.invoke(channel, ..
 
 // Typed wrapper around ipcRenderer.invoke. Each method maps to a handler in ipc.ts.
 const db: DbApi = {
+  document: {
+    list: () => invoke('document:list'),
+    get: id => invoke('document:get', id),
+    selectAndImport: knowledgeBaseId => invoke('document:selectAndImport', knowledgeBaseId),
+    remove: id => invoke('document:remove', id),
+    sourceUrl: id => invoke('document:sourceUrl', id),
+    repair: id => invoke('document:repair', id),
+    openSource: id => invoke('document:openSource', id),
+    openExternalUrl: url => invoke('document:openExternalUrl', url),
+  },
   documentSummary: {
     parse: (kind, sourceId) => invoke('documentSummary:parse', kind, sourceId),
     get: (kind, sourceId, slot) => invoke('documentSummary:get', kind, sourceId, slot),
