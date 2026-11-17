@@ -1,5 +1,5 @@
 import fs from 'fs'
-import { dirname, extname, join, relative } from 'path'
+import { dirname, extname, join, relative, resolve } from 'path'
 import type { DocumentErrorCode, DocumentResourceWarning } from '../src/types/document'
 import { createDocumentMarkdownParser, markdownImageDestination, visitDocumentImages } from '../src/utils/markdownDocumentResources'
 import { sourceHash } from './documentFiles'
@@ -29,6 +29,56 @@ export interface CollectedMarkdownResource {
   data: Buffer
 }
 function sameFile(a: fs.Stats, b: fs.Stats) { return a.dev === b.dev && a.ino === b.ino }
+function sameSource(a: fs.Stats, b: fs.Stats) {
+  return b.isFile() && !b.isSymbolicLink() && sameFile(a, b)
+    && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs
+}
+
+export interface MarkdownSourceSnapshot {
+  readonly bytes: Buffer
+  readonly root: string
+  readonly verify: () => void
+}
+
+/** Establish the resource root together with the source, before any selected bytes are read. */
+export function acquireMarkdownSource(sourcePath: string, limit = sourceLimit): MarkdownSourceSnapshot {
+  const selectedPath = resolve(sourcePath)
+  const ancestors = new Map<string, { stat: fs.Stats; canonical: string }>()
+  const captureAncestors = (directory: string) => {
+    for (let current = directory; ; current = dirname(current)) {
+      if (!ancestors.has(current)) {
+        const stat = fs.lstatSync(current)
+        if (!stat.isDirectory() && !stat.isSymbolicLink()) throw new MarkdownSourceError('ACCESS_DENIED')
+        ancestors.set(current, { stat, canonical: fs.realpathSync(current) })
+      }
+      if (dirname(current) === current) break
+    }
+  }
+  // Preserve existing native path aliases (for example macOS /var), but pin
+  // their identities and targets as well as every canonical ancestor.
+  captureAncestors(dirname(selectedPath))
+  const root = fs.realpathSync(dirname(selectedPath))
+  captureAncestors(root)
+  const source = fs.lstatSync(selectedPath)
+  if (!source.isFile() || source.isSymbolicLink()) throw new MarkdownSourceError('ACCESS_DENIED')
+  const canonicalSource = fs.realpathSync(selectedPath)
+  if (dirname(canonicalSource) !== root) throw new MarkdownSourceError('ACCESS_DENIED')
+  const verify = (opened?: fs.Stats) => {
+    try {
+      for (const [path, captured] of ancestors) {
+        const current = fs.lstatSync(path)
+        if (!sameFile(captured.stat, current) || current.isSymbolicLink() !== captured.stat.isSymbolicLink()
+          || fs.realpathSync(path) !== captured.canonical) throw new MarkdownSourceError('ACCESS_DENIED')
+      }
+      if (!sameSource(source, fs.lstatSync(selectedPath)) || !sameSource(source, fs.lstatSync(canonicalSource))
+        || fs.realpathSync(selectedPath) !== canonicalSource || opened && !sameSource(source, opened)) throw new MarkdownSourceError('ACCESS_DENIED')
+    } catch { throw new MarkdownSourceError('ACCESS_DENIED') }
+  }
+  verify()
+  const bytes = readRegular(canonicalSource, Math.min(limit, sourceLimit), verify)
+  verify()
+  return Object.freeze({ bytes, root, verify: () => verify() })
+}
 
 /** Open once, verify its identity before allocating, and never read beyond the bounded snapshot. */
 function readRegular(path: string, limit: number, verify: (stat: fs.Stats) => void = () => {}) {
@@ -89,15 +139,16 @@ function imageMime(path: string, bytes: Buffer): string {
 }
 
 /** Main-only inspection: bytes are staged directly, never reopened by the transaction copier. */
-export function inspectMarkdownSource(sourcePath: string, selectedBytes?: Buffer) {
-  const bytes = selectedBytes ?? readRegular(sourcePath, sourceLimit)
+export function inspectMarkdownSource(source: string | MarkdownSourceSnapshot) {
+  const snapshot = typeof source === 'string' ? acquireMarkdownSource(source) : source
+  snapshot.verify()
+  const { bytes, root } = snapshot
   if (bytes.length > sourceLimit) throw new MarkdownSourceError('SIZE_LIMIT_EXCEEDED')
   let content: string
   try {
     content = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
     if (content.includes('\0')) throw new Error()
   } catch { throw new MarkdownSourceError('INVALID_SIGNATURE') }
-  const root = fs.realpathSync(dirname(sourcePath))
   const parser = createDocumentMarkdownParser()
   const warnings: DocumentResourceWarning[] = []
   const resources = new Map<string, CollectedMarkdownResource>()
@@ -106,6 +157,7 @@ export function inspectMarkdownSource(sourcePath: string, selectedBytes?: Buffer
   const ambiguous = new Set<string>()
   let total = 0
   visitDocumentImages(parser.parse(content, {}), token => {
+    snapshot.verify()
     const reference = token.attrGet('src') ?? ''
     const destination = markdownImageDestination(reference)
     if (destination.kind === 'remote') return
@@ -136,7 +188,11 @@ export function inspectMarkdownSource(sourcePath: string, selectedBytes?: Buffer
         : error instanceof MarkdownSourceError && error.code === 'SIZE_LIMIT_EXCEEDED' ? 'RESOURCE_SIZE_LIMIT' : 'RESOURCE_MISSING'
       warnings.push({ code, message: warningMessages[code] })
     }
+    // Loss of the selected source/root is a required-source failure, not an
+    // optional-image warning, even if the image reader noticed it first.
+    snapshot.verify()
   })
+  snapshot.verify()
   return { bytes, resources: [...resources.values()], warnings }
 }
 

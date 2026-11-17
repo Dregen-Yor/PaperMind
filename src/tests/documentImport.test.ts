@@ -94,6 +94,92 @@ it('uses separate resource identities when importing the same image into differe
   expect(rows[0].id).not.toBe(rows[1].id)
   expect(rows[0].contentHash).toBe(rows[1].contentHash)
 })
+it.each(['source-read', 'after-acquisition', 'resource-read', 'staging'])('fails the entire Markdown import when its selected directory is replaced during %s', async phase => {
+  const content = Buffer.from('# Selected original source\n![a](image.png)')
+  const selectedDirectory = join(dir, 'selected')
+  fixture('selected/image.png', png)
+  selected = [fixture('selected/note.md', content)]
+  fixture('outside/image.png', png)
+  // The outside directory deliberately has no Markdown source. It must never
+  // become a newly trusted resource root after the selected bytes are read.
+  expect(fs.existsSync(join(dir, 'outside/note.md'))).toBe(false)
+  let swapped = false
+  const replaceDirectory = () => {
+    if (swapped) return
+    swapped = true
+    fs.renameSync(selectedDirectory, join(dir, 'moved-selected'))
+    fs.symlinkSync(join(dir, 'outside'), selectedDirectory)
+  }
+  const importing = phase === 'after-acquisition'
+    ? createDocumentImporter({ repository: repo, files: createDocumentFiles(db, root), root,
+      selectFiles: async () => selected, openPath, openExternal, generateId: () => {
+        replaceDirectory()
+        return 'document-replaced'
+      } }) : importer
+  const read = fs.readSync
+  const write = fs.writeFileSync
+  const spies = [vi.spyOn(fs, 'readSync').mockImplementation((...args: Parameters<typeof fs.readSync>) => {
+    const count = read(...args)
+    const bytes = args[1]
+    if (Buffer.isBuffer(bytes) && (phase === 'source-read' && bytes.equals(content)
+      || phase === 'resource-read' && bytes.equals(png))) replaceDirectory()
+    return count
+  }), vi.spyOn(fs, 'writeFileSync').mockImplementation((path, data, options) => {
+    const value = write(path, data, options)
+    if (phase === 'staging' && String(path).includes('.document-file-transactions') && String(path).endsWith('source.md')) replaceDirectory()
+    return value
+  })]
+  try {
+    const results = await importing.selectAndImport('kb')
+    expect(swapped).toBe(true)
+    expect(results).toMatchObject([{ success: false }])
+    expect(JSON.stringify(results)).not.toMatch(/outside|selected|ENOENT/)
+    expect(repo.list()).toEqual([])
+    expect(db.prepare('SELECT * FROM document_resources').all()).toEqual([])
+    expect(fs.readdirSync(root)).toEqual([])
+    expect(fs.readdirSync(join(dir, '.document-file-transactions'))).toEqual([])
+  } finally { spies.forEach(spy => spy.mockRestore()) }
+})
+it('rejects an ancestor replacement after source acquisition even when the source inode is preserved', async () => {
+  const path = fixture('selected/nested/note.md', Buffer.from('![a](image.png)'))
+  fixture('selected/nested/image.png', png)
+  const inode = fs.statSync(path).ino
+  const replaced = createDocumentImporter({ repository: repo, files: createDocumentFiles(db, root), root,
+    selectFiles: async () => [path], openPath, openExternal, generateId: () => {
+      fs.renameSync(join(dir, 'selected'), join(dir, 'moved-selected'))
+      fs.symlinkSync(join(dir, 'moved-selected'), join(dir, 'selected'))
+      expect(fs.statSync(path).ino).toBe(inode)
+      return 'document-replaced'
+    } })
+  expect(await replaced.selectAndImport('kb')).toMatchObject([{ success: false }])
+  expect(repo.list()).toEqual([])
+  expect(db.prepare('SELECT * FROM document_resources').all()).toEqual([])
+  expect(fs.readdirSync(root)).toEqual([])
+})
+it('accepts an existing stable native directory alias while pinning its original target', async () => {
+  fixture('selected/note.md', Buffer.from('![a](image.png)'))
+  fixture('selected/image.png', png)
+  fs.symlinkSync(join(dir, 'selected'), join(dir, 'native-alias'))
+  selected = [join(dir, 'native-alias/note.md')]
+  const [result] = await importer.selectAndImport('kb')
+  if (!result.success) throw new Error('Import failed')
+  expect(importer.resources(result.document.id)).toMatchObject([{ logicalPath: 'image.png', mime: 'image/png' }])
+})
+it('rejects replacement of the Markdown source leaf after acquisition even when its bytes are identical', async () => {
+  const content = Buffer.from('![a](image.png)')
+  const path = fixture('selected/note.md', content)
+  fixture('selected/image.png', png)
+  const replaced = createDocumentImporter({ repository: repo, files: createDocumentFiles(db, root), root,
+    selectFiles: async () => [path], openPath, openExternal, generateId: () => {
+      fs.renameSync(path, join(dir, 'original.md'))
+      fs.writeFileSync(path, content)
+      return 'document-replaced'
+    } })
+  expect(await replaced.selectAndImport('kb')).toMatchObject([{ success: false }])
+  expect(repo.list()).toEqual([])
+  expect(db.prepare('SELECT * FROM document_resources').all()).toEqual([])
+  expect(fs.readdirSync(root)).toEqual([])
+})
 it('isolates mixed-batch failures and retains same-name different-byte PDFs', async () => {
   const other = Buffer.from('%PDF-1.7\nsecond\n%%EOF')
   selected = [fixture('a/same.pdf', pdf), fixture('legacy.doc', pdf), fixture('b/same.pdf', other)]

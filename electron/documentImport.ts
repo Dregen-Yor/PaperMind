@@ -6,7 +6,7 @@ import { validateDocumentId } from '../src/utils/documentValidation'
 import { safeDocumentName, type DocumentRepository } from './db/document'
 import { createDocumentFiles, documentResourcePath, documentSourcePath, fileStat, sourceHash } from './documentFiles'
 import { documentResourceUrl, documentSourceUrl } from './documentProtocol'
-import { inspectMarkdownSource, MarkdownSourceError } from './markdownDocument'
+import { acquireMarkdownSource, inspectMarkdownSource, MarkdownSourceError } from './markdownDocument'
 
 const sourceLimits = { pdf: 256 * 1024 * 1024, docx: 64 * 1024 * 1024, markdown: 16 * 1024 * 1024 }
 const messages: Record<DocumentErrorCode, string> = {
@@ -101,7 +101,8 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
       try {
         const type = sourceType(path)
         const limit = sourceLimit(type)
-        const bytes = readSelected(path, limit)
+        const markdownSource = type === 'markdown' ? acquireMarkdownSource(path, limit) : undefined
+        const bytes = markdownSource?.bytes ?? readSelected(path, limit)
         validateBytes(bytes, type, limit)
         const id = deps.generateId?.() ?? randomUUID()
         if (typeof id !== 'string') throw new BoundaryError('ACCESS_DENIED')
@@ -113,14 +114,18 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
         const document = { id, knowledgeBaseId, type, title: sourceName.replace(/\.[^.]+$/, ''), creators: [],
           description: '', year: 0, tags: [], status: 'unread' as const, sourceName, sourceHash: sourceHash(bytes),
           sourceSize: bytes.length, addedAt: now, updatedAt: now }
-        const inspected = type === 'markdown' ? inspectMarkdownSource(path, bytes) : undefined
+        const inspected = markdownSource ? inspectMarkdownSource(markdownSource) : undefined
         const resources = (inspected?.resources ?? []).map(resource => ({ ...resource, documentId: id,
           id: sourceHash(Buffer.from(JSON.stringify([id, resource.logicalPath, resource.contentHash]))) }))
+        markdownSource?.verify()
         files.run([{ id, type, data: bytes, resources }], () => {
+          markdownSource?.verify()
           if (fileStat(dirname(target))) throw new BoundaryError('ACCESS_DENIED')
           repository.create(document)
           if (resources.length) repository.addResources(id, resources)
+          markdownSource?.verify()
         }, staged => {
+          markdownSource?.verify()
           const saved = readSelected(staged[0].path, limit)
           validateBytes(saved, type, limit)
           if (saved.length !== document.sourceSize || sourceHash(saved) !== document.sourceHash) throw new BoundaryError('CORRUPT_DOCUMENT')
@@ -129,6 +134,7 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
             const data = readSelected(resourcePath, 12 * 1024 * 1024)
             if (data.length !== resource.byteLength || sourceHash(data) !== resource.contentHash) throw new BoundaryError('CORRUPT_DOCUMENT')
           }
+          markdownSource?.verify()
         })
         return { success: true, document, ...(inspected?.warnings.length ? { warnings: inspected.warnings } : {}) }
       } catch (error) { return failure(path, error) }
