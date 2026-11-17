@@ -2,11 +2,12 @@
 
 # src/stores/ — Pinia State and Product Orchestration
 
-The current application has six stores:
+The current application has seven stores:
 
 | Store | Responsibility |
 |---|---|
-| `paper.ts` | Knowledge bases, papers, managed-file access, shared highlights |
+| `document.ts` | Knowledge bases and local documents of every type; metadata updates; `pdfDocuments` subset; `requirePdfDocument` |
+| `highlight.ts` | PDF highlights and notes cached per document |
 | `chat.ts` | Profiles, providers, conversations, run lifecycle, E-k5, `/abstract` |
 | `chatDrafts.ts` | Conversation-keyed drafts and selected external context |
 | `libraryImport.ts` | Batch-owned import queue and progress |
@@ -15,6 +16,23 @@ The current application has six stores:
 
 Components may call `window.db` for narrowly scoped domain APIs, especially
 web composables; do not claim that every IPC call passes through a store.
+
+## document.ts and highlight.ts
+
+`document.ts` is the only owner of local document and knowledge-base state.
+It loads once through `window.db.kb.list` and `window.db.document.list`,
+accepts documents returned by native import, and guards in-flight native reads
+with per-document revisions so a late read cannot undo a completed update or
+delete. `pdfDocuments` is a computed subset used by PDF-only features; there
+is no second copy of PDF metadata.
+
+`requirePdfDocument(id)` rechecks the authoritative native type before a
+renderer-initiated PDF-only operation. It exists for early, clear feedback;
+the main process enforces the same rule.
+
+`highlight.ts` keeps one list per document, shares a pending read between
+consumers, and rereads when a write lands during a read. A highlight can be
+removed only through the document it is cached under.
 
 ## chat.ts
 
@@ -83,7 +101,8 @@ This path currently requires an OpenAI-compatible API. It does not use
 
 - Drafts and selected context are keyed by conversation ID.
 - Import batches capture their target knowledge base and file list.
-- Highlight state has one store-owned copy per paper.
+- Highlight state has one store-owned copy per document.
+- Conversations reference `documentIds`; only PDF documents may be attached.
 - Route changes must not reassign in-flight work.
 - Async results require revision/generation checks before mutating state.
 

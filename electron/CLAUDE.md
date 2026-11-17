@@ -8,8 +8,10 @@
 
 - application lifecycle, single-instance behavior, and BrowserWindow creation;
 - typed IPC registration and preload wrappers;
-- SQLite and managed PDF files;
-- `papermind-paper://` local PDF delivery;
+- SQLite and managed document files (PDF, DOCX, Markdown);
+- native document selection, validation, import, and exact-hash repair;
+- `papermind-document://` source and resource delivery;
+- DOCX package preflight before any row or managed file exists;
 - official Docling HTTPS networking and cache identity;
 - isolated web preview, snapshot capture, and cached replay;
 - HTML/PDF material parsing for the unified summary pipeline.
@@ -21,10 +23,10 @@ Those imports are a current shared-code boundary, not renderer execution.
 
 `electron/main.ts` performs:
 
-1. privileged protocol declaration and product identity setup;
+1. `papermind-document` privileged protocol declaration and product identity setup;
 2. single-instance lock;
 3. after `app.whenReady()`: `initDb()`;
-4. register `papermind-paper` with the managed file lookup;
+4. register the `papermind-document` handler over the document repository;
 5. `registerIpc()`;
 6. create the main window and register its preview controller.
 
@@ -37,9 +39,9 @@ browser.
 
 `electron/preload.ts` exposes:
 
-- `window.db`: `documentSummary`, `webQa`, `docling`,
-  `abstractCheckpoint`, `paperAbstract`, `kb`, `paper`, `chat`,
-  `highlight`, `settings`, `data`, `index`, and `tree`;
+- `window.db`: `document`, `documentSummary`, `webQa`, `docling`,
+  `abstractCheckpoint`, `paperAbstract`, `kb`, `chat`, `highlight`,
+  `settings`, `data`, `index`, and `tree`;
 - `window.preview`: live/cached preview control and state subscription.
 
 All invoke channels are registered in `electron/ipc.ts`. Preview channels are
@@ -53,22 +55,39 @@ validators, and preview controllers.
 When changing a channel, synchronize `src/types/ipcContract.ts`,
 `electron/ipc.ts`, `electron/preload.ts`, global declarations, and test mocks.
 
+`document:*` handlers return fixed, path-free error messages; native and SQL
+error text never crosses that boundary.
+
+## PDF-Only Capability Gate
+
+Indexing, trees, highlights, Docling parsing, paper summaries, checkpoints,
+`document:readPdfSource`, and conversation document lists accept only PDF
+documents. `requirePdfDocument(id, feature)` in `db/index.ts` is the single
+gate; each handler calls it (directly or through the database API) before
+reading source bytes or writing a row. Writes also reject unknown IDs; reads
+of a deleted document keep their ordinary empty result. The unified summary
+applies the gate to its `paper` source kind and leaves `web` sources alone.
+
 ## Main-Process Modules
 
 | Module | Responsibility |
 |---|---|
-| `main.ts` | Lifecycle, window, single-instance lock, local PDF protocol |
+| `main.ts` | Lifecycle, window, single-instance lock, document protocol registration |
 | `ipc.ts` | Typed channel registration and trusted-frame gate |
 | `preload.ts` | Context-bridge wrappers |
 | `ipcSecurity.ts` | Application-frame identity check |
-| `paperProtocol.ts` | Safe managed-PDF URL mapping and range responses |
+| `documentProtocol.ts` | `papermind-document` URL parsing, ownership checks, fixed MIME, range responses |
+| `documentImport.ts` | Native picker import, staged-byte validation, exact-hash repair, external open |
+| `documentFiles.ts` | Managed path derivation and recoverable file/SQL transactions |
+| `markdownDocument.ts` | Markdown source acquisition and contained local-image collection |
+| `docxPreflight.ts` | ZIP central-directory and XML safety inspection for DOCX |
 | `docling.ts` | PDF parse/cache orchestration and official-config identity |
 | `doclingClient.ts` | Official Docling HTTPS requests and summary conversion |
 | `summaryParsing.ts` | Unified paper/web material parsing and cache identity |
 | `htmlSummary.ts` | Parse saved HTML/MHTML into `ParsedDocument` |
 | `webPreview.ts` | Isolated live/cached preview controller |
 | `webSummaryCapture.ts` | Snapshot-time DOM/MHTML/visual-PDF capture |
-| `db/` | SQLite, repositories, backup, and file recovery |
+| `db/` | SQLite, repositories, document migration, backup, and file recovery |
 
 `config/docling-service.json` is authoritative for the endpoint, 60-second
 deadline, and OCR/formula/table presets. Only the API key comes from SQLite
@@ -77,7 +96,7 @@ The current example domain is intentionally unavailable until deployment.
 
 ## Summary Boundary
 
-`documentSummary:parse` reads a managed paper or saved web snapshot. PDF
+`documentSummary:parse` reads a managed PDF or saved web snapshot. PDF
 conversion calls `convertPdfForSummary`; HTML conversion calls
 `parseHtmlSummary`. The result and images are stored in
 `document_summary_records` / `document_summary_assets`.
@@ -89,7 +108,19 @@ surfaces. Do not describe them as the active parsed-summary storage path.
 
 - The official service configuration must pass the strict public HTTPS parser.
 - Redirects are disabled for provider and Docling requests.
-- The renderer never receives an arbitrary filesystem path for PDF reads.
+- The renderer never receives a filesystem path. Sources are read through
+  `papermind-document://<id>/source` and `/resources/<resourceId>`, which serve
+  only files registered to that document, refuse symlinks and path escapes,
+  and send a fixed MIME type with `nosniff`.
+- Import and repair read bytes only from the native picker; the renderer
+  cannot supply bytes or paths.
+- DOCX packages are rejected before import for traversal names, external
+  relationships other than hyperlinks, altChunks, DTD/entity declarations,
+  encryption, overlapping entries, or any exceeded budget. Budgets are
+  constants in `docxPreflight.ts`; callers may tighten but never widen them.
+- Markdown images must be regular PNG/JPEG/WebP/GIF files inside the source
+  file's real directory; absolute paths, parent traversal, and symlinks are
+  skipped with a path-free warning.
 - API keys are locally stored settings; default backup export strips them.
 - Main-process synchronous database and full-backup work can block the event
   loop at scale; measure before claiming performance characteristics.

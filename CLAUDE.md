@@ -1,12 +1,13 @@
 # PaperMind
 
-> Architecture baseline: PR #14 plus the official Docling service refactor.
+> Architecture baseline: PR #14, the official Docling service refactor, and
+> the unified local document reader.
 > The authoritative architecture map is under [`docs/architecture/`](docs/architecture/overview.md).
 
 PaperMind is a local-first academic reading assistant built with Vue 3, Pinia,
-TypeScript, Electron, and SQLite. PDF files remain on disk; metadata,
-conversations, highlights, indexes, summaries, and archived web content live
-in SQLite.
+TypeScript, Electron, and SQLite. Local PDF, DOCX, and Markdown source files
+remain on disk under managed storage; metadata, conversations, highlights,
+indexes, summaries, and archived web content live in SQLite.
 
 ## Runtime Boundaries
 
@@ -19,8 +20,9 @@ Renderer (Vue + Pinia)
                │ typed contextBridge IPC
 Electron main/preload
   ├─ sender checks and IPC handlers
-  ├─ SQLite + managed PDF files
-  ├─ papermind-paper protocol
+  ├─ SQLite + managed document files
+  ├─ papermind-document protocol
+  ├─ native document import and DOCX preflight
   ├─ official Docling HTTPS client
   └─ isolated web preview and snapshot capture
 ```
@@ -30,6 +32,31 @@ Electron main/preload
 dedicated shared package yet.
 
 ## Current Product Paths
+
+### Local document reading
+
+`LibraryView` imports PDF, DOCX, and Markdown through the native picker
+(`document:selectAndImport`); the main process validates, hashes, and copies
+each file into `userData/documents/<id>/`. Binary `.doc` is rejected with
+conversion guidance.
+
+`DocumentReaderView` owns `/library/:documentId` and mounts
+`DocumentReaderShell`, which resolves one lazy adapter per document type:
+
+- `PdfDocumentRenderer` wraps `PdfViewer` (paginated, zoom, all PDF features);
+- `DocxDocumentRenderer` renders with `docx-preview` into a detached tree,
+  sanitizes it, and attaches it to its own shadow root (best-effort Word
+  layout, not pixel-identical);
+- `MarkdownDocumentRenderer` reuses the shared safe Markdown/KaTeX parser.
+
+All three share loading and typed errors, outline, search, selection,
+reading-position persistence, and display settings. The shell shows only the
+controls an adapter's capabilities declare. Display parsing is local-only: it
+makes no Docling or other remote request.
+
+QA, E-k5 indexing, summaries, highlights, and notes are PDF-only.
+`requirePdfDocument` in `electron/db/index.ts` enforces this in the main
+process for every such IPC handler. Web preview is a separate, unchanged path.
 
 ### Paper question answering
 
@@ -65,13 +92,13 @@ active unified-summary path.
 
 | Module | Responsibility |
 |---|---|
-| [`electron/`](electron/CLAUDE.md) | Main process, preload, IPC, protocols, Docling, web capture |
-| [`electron/db/`](electron/db/CLAUDE.md) | 19-table SQLite schema, repositories, backups, file recovery |
+| [`electron/`](electron/CLAUDE.md) | Main process, preload, IPC, document protocol/import, Docling, web capture |
+| [`electron/db/`](electron/db/CLAUDE.md) | 21-table SQLite schema, repositories, migration, backups, file recovery |
 | [`src/`](src/CLAUDE.md) | Renderer application plus shared contracts and pure logic |
-| [`src/stores/`](src/stores/CLAUDE.md) | Six Pinia stores and product orchestration |
+| [`src/stores/`](src/stores/CLAUDE.md) | Seven Pinia stores and product orchestration |
 | [`src/views/`](src/views/CLAUDE.md) | Six route-level screens |
-| [`src/components/`](src/components/CLAUDE.md) | Thirteen reusable UI components |
-| [`src/utils/`](src/utils/CLAUDE.md) | E-k5, RAG, parsing, Markdown, provider and security utilities |
+| [`src/components/`](src/components/CLAUDE.md) | Thirteen reusable UI components plus the `document/` reader shell and adapters |
+| [`src/utils/`](src/utils/CLAUDE.md) | E-k5, RAG, parsing, document rendering policy, Markdown, provider and security utilities |
 | [`src/router/`](src/router/CLAUDE.md) | Hash-mode route table |
 | [`bench/`](bench/CLAUDE.md) | Product evaluation and explicit baselines |
 
@@ -105,6 +132,14 @@ Database/IPC changes normally require synchronized updates to the schema or
 repository, IPC contract, handler, preload wrapper, test mock, and focused
 runtime tests.
 
+Handlers for PDF-only features must call `requirePdfDocument` before reading
+source bytes or writing rows; cover new ones with a direct-handler test.
+
+Document import budgets (PDF 256 MiB, DOCX 64 MiB, Markdown 16 MiB, and the
+DOCX package limits in `electron/docxPreflight.ts`) are security policy. The
+DOCX dependencies `docx-preview` and `jszip` are exact-pinned and verified by
+the install contract.
+
 The official Docling endpoint, 60-second limit, and OCR/formula/table presets
 come only from `config/docling-service.json`. Users configure only
 `docling_config.apiKey`; `https://docling.example.com` is a deployment
@@ -121,11 +156,16 @@ placeholder and is not expected to work yet.
   instead of emitting exact per-page pieces.
 - File recovery coordinates SQLite and disk changes but cannot provide a true
   cross-resource ACID transaction.
+- PDF-specific product concepts keep names such as `paperAbstract` and
+  `PaperAbstractPanel`; storage and IPC fields use `documentId`.
+- DOCX rendering is best effort and depends on `docx-preview`; real Word
+  documents with complex layout need fixture-based verification.
 - Real Docling + LLM end-to-end behavior and packaged Electron behavior remain
   deployment-time verification requirements.
 
-Do not describe proposed `ConversationRunService`, `ProviderClient`, or
-`ManagedPaperFiles` boundaries as implemented until those modules exist.
+Do not describe proposed `ConversationRunService` or `ProviderClient`
+boundaries as implemented until those modules exist. Do not describe DOCX or
+Markdown QA, summaries, highlights, or notes as available.
 
 ## Delivery Checks
 

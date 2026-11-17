@@ -8,10 +8,10 @@
 app startup
   → set product identity
   → acquire single-instance lock (losing instance quits)
-  → declare privileged papermind-paper / papermind-document protocols
+  → declare the privileged papermind-document protocol
   → app.whenReady()
   → initDb()
-  → register papermind-paper / papermind-document handlers
+  → register the papermind-document handler
   → registerIpc()
   → create main BrowserWindow
   → register preview controller
@@ -21,22 +21,62 @@ app startup
 
 主窗口开启 sandbox 和 context isolation，关闭 Node integration。preload 只通过 `window.db` 和 `window.preview` 暴露白名单能力。
 
-## 2. Native Document Boundary and PDF Compatibility
+## 2. Local Document Import, Storage and Reading
 
-`window.db.document` 提供 `list/get/update/selectAndImport/remove/sourceUrl/resources/repair/openSource/openExternalUrl`。
-主进程原生文件选择器支持 PDF、DOCX、Markdown；逐文件检查扩展名、基础签名/UTF-8、普通文件、大小（PDF 256 MiB、DOCX 64 MiB、Markdown 16 MiB）和哈希，并在插入元数据前重新校验事务暂存字节。批次中的单个失败不会取消其他文件。同名文件使用独立 ID；`.doc` 返回转为 `.docx` 或 PDF 的说明。DTO、错误和协议 URL 不包含原始或受管绝对路径，文档字节不通过此 IPC 边界以 Base64 传输。
+`window.db.document` 提供 `list/get/update/selectAndImport/remove/sourceUrl/readPdfSource/resources/repair/openSource/openExternalUrl`。
+主进程原生文件选择器支持 PDF、DOCX、Markdown；逐文件检查扩展名、基础签名/UTF-8、普通文件、大小（PDF 256 MiB、DOCX 64 MiB、Markdown 16 MiB）和哈希，并在插入元数据前重新校验事务暂存字节。批次中的单个失败不会取消其他文件。同名文件使用独立 ID；`.doc` 返回转为 `.docx` 或 PDF 的说明。DTO、错误和协议 URL 不包含原始或受管绝对路径。导入和补回的字节只由主进程从原生选择器读取，renderer 不能提交字节或路径；阅读器通过协议读取源文件。唯一以 Base64 过 IPC 的是 `readPdfSource`，它只给 PDF 的索引与摘要使用，其他类型会被拒绝。
 
 `papermind-document://<documentId>/source` 和 `/resources/<resourceId>` 只服务注册到该文档的受管文件。标准协议主机名使用小写，仓库仅在大小写归一化后恰好匹配一条记录时解析到原始文档 ID；未知或有歧义的主机名被拒绝，已有 ID 和资源 ID 不变。协议拒绝路径越界和符号链接，通过已验证的文件描述符分块读取，固定 MIME，支持 GET/HEAD/OPTIONS、单段 Range 和 416 响应。多段 Range 被拒绝。`openSource` 只能打开文档 ID 对应的受管源文件；`openExternalUrl` 只接受无凭据的 HTTPS URL。
 
-补回源文件要求类型、SHA-256 和大小完全一致，在原生选择器返回后重新检查文档身份，并通过独占硬链接发布暂存源文件；不替换已存在的源文件，也不重建资源目录。修复不修改 SQL 元数据；未完成清理的暂存文件由同一文件事务日志在启动恢复时移除。DOCX 深层 ZIP/XML 预检尚未接入这一基础导入边界。
+补回源文件要求类型、SHA-256 和大小完全一致，在原生选择器返回后重新检查文档身份，并通过独占硬链接发布暂存源文件；不替换已存在的源文件，也不重建资源目录。修复不修改 SQL 元数据；未完成清理的暂存文件由同一文件事务日志在启动恢复时移除。补回前会先了结尚未完成的文件事务，再判断源文件是否真的缺失。
+
+### DOCX 预检
+
+DOCX 在写入任何文档行或受管文件之前，由主进程 `electron/docxPreflight.ts` 检查暂存字节；从备份恢复的 DOCX 源字节也经过同一检查。预算固定如下，任何一项超出都返回 `SIZE_LIMIT_EXCEEDED`：
+
+| 项目 | 上限 |
+|---|---|
+| 压缩后的源文件 | 64 MiB |
+| 包内条目数 | 10,000 |
+| 单个条目解压后 | 64 MiB |
+| 全部条目解压后合计 | 512 MiB |
+| 单个条目压缩比 | 200:1 |
+| 单个 XML 部件 | 32 MiB、250,000 个元素、嵌套深度 256 |
+
+预检先只读中央目录：大小、压缩方式和名称都以它为准，不先解压。随后在声明大小的硬上限内解压每个条目并核对长度与 CRC。以下情况返回 `CORRUPT_DOCUMENT`：
+
+- 条目名是绝对路径、含反斜杠、盘符、NUL、空段、`.` 或 `..`，或者仅大小写不同的重名；
+- 加密条目、deflate/stored 以外的压缩方式、ZIP64 或分卷、条目重叠、中央目录与本地头不一致、目录前后藏有数据、注释里藏第二个结束记录；
+- 缺少 `[Content_Types].xml` 或 `word/document.xml`；
+- 任何 XML 部件含 DTD 或实体声明、不是 UTF-8/UTF-16、标签不配对；是否按 XML 检查由内容决定，不只看扩展名；
+- 关系部件里除超链接以外的 `TargetMode="External"`、未声明模式却指向 URL 或网络路径的目标、重复属性；
+- altChunk 关系、`altChunk` 元素，或 HTML/MHT/RTF 部件。
+
+错误只带错误码，不含条目名、路径或内容片段。调用方可以收紧预算，但不能放宽。预算属于安全策略，修改时需要配套的边界测试。
+
+### DOCX 渲染
+
+`DocxDocumentRenderer` 从 `papermind-document://<id>/source` 读取字节，核对 SHA-256 与大小后才渲染，因此显示的正是主进程预检过的那份内容。`docx-preview@0.4.1` 只通过公开的 `renderAsync` 调用，并固定关闭 altChunk、批注、修订和实验特性，不加载内嵌字体。
+
+渲染先写入不挂在任何文档上的游离节点。净化完成之前不会有图片加载、样式生效或处理器运行：
+
+- 样式表按解析后的规则重新序列化，只保留选择器限定在文档内容内的样式规则，丢弃 `@import`、`@font-face` 和其他 at 规则，去掉包内图片以外的 `url()`、转义和 `position: fixed/sticky`；
+- DOM 经 DOMPurify 处理并移除表单、脚本、iframe、`use`、`foreignObject`、所有 `on*` 与 `data-*` 属性；图片只接受包内生成的 `blob:` 或位图 `data:` 地址，否则替换为固定的“图片不可用”占位；
+- 链接的 `href` 在净化前取出并移除：无凭据的 HTTPS 地址变成由点击或 Enter 触发、经 `document.openExternalUrl` 打开的标记，文内书签在阅读器内滚动，其余链接保持不可用。
+
+净化后的节点和样式放进阅读器自有的 shadow root，文档样式不会影响应用界面。路由切换或卸载时终止 fetch、清空 shadow root 并撤销为图片创建的全部 object URL；渲染在适配器退役之后才完成时，结果不会写入 DOM。Word 中 HTML 无法等价表达的构造会被省略，不伪造内容。
 
 Markdown 导入通过共享 Markdown parser 的图片 token 收集引用，保留原始 UTF-8 源字节及哈希；代码、链接、禁用的原始 HTML 和图片替代文本中的嵌套图片不作为资源。只接收原文件真实父目录内的相对 PNG/JPEG/WebP/GIF，拒绝绝对路径、任意层编码的父目录段、符号链接、非普通文件及签名不匹配；单图最多 12 MiB，单文档资源总计最多 128 MiB。路径按同一规则解码并去掉 `.` 段，同逻辑路径只复制一次；大小写或 Unicode 归一化有歧义的引用一起跳过。每张图的 ID 由文档 ID、逻辑路径及内容哈希确定，受管路径仅由 ID 和 MIME 白名单扩展名生成。读取源字节前同时固定源文件、真实父目录及原路径/真实路径的祖先身份，读前和读后核对源 inode、大小、时间戳及目录身份。资源检查沿用这份快照，不会在读取源字节后重新建立信任根；资源发现、暂存校验及 SQL 写入前后继续复查，持久目录替换使整个导入失败。图片使用文件描述符限量读取及目录身份复查；这不构成对恶意本地进程的操作系统级隔离。
 
 源文件和已接受的图片在同一目录事务内暂存、校验，文档行和资源行在同一 SQL 回调内写入；任一必要写入失败会回滚，缺失或不安全的可选图片返回不含路径和原始错误的固定警告。`document:resources(id)` 只返回该文档已登记资源的 `{ id, logicalPath, mime, byteLength, contentHash, url }`，逻辑路径仅用于 token 映射，协议只按资源 ID 及归属读取。共享 `rewriteDocumentImageTokens` 用这些描述改写图片 token，正文源码和链接不变；渲染与净化由阅读器承担。HTTPS 图片保留为远程引用，不下载、不登记、不加入资源备份；原始 Markdown 中的 URL 文本照常保留。阅读器仅将同文档资源 URL 写入图片 token，禁用原始 HTML，并在渲染后净化；HTTPS 图片使用匿名 CORS 与 `no-referrer`，服务端未允许匿名跨域或加载失败时显示固定图片不可用提示。可打开的链接没有原生 `href`，由点击或 Enter 拦截后仅向主进程 `document.openExternalUrl` 传递经校验且不含凭据的 HTTPS URL。读取、资源请求和解析完成后均核对当前代次/身份，源码另以 SHA-256 和大小验证；退出时终止 fetch 并清理正文与能力。备份 v2 原样往返源字节、资源登记和资源字节。
 
-本地文献库使用 `document` store 管理全部格式、知识库、搜索、排序和元数据，原生导入队列通过 `document:selectAndImport` 导入，并在交互确认前以 `document:get` 统一核对成功项，不会自动索引或调用摘要/Docling。`document:update` 仅允许标题、创作者、描述、年份、标签、阅读状态和知识库变更，主进程验证字段及目标知识库；来源类型、ID、文件名、哈希和大小不可变。`pdfDocuments` 向临时 `paper` store 单向投影 PDF 元数据，显式索引/摘要/问答/批注入口重新检查原生文档类型。App、直接进入阅读页和临时 paper store 的初始化统一委托 document store；统一阅读页的元数据操作始终通过 document store，再由同一投影刷新 PDF 兼容状态，不重复持久化。导入结果不会在重复项确认后重新写回旧 DTO；本地 mutation generation 防止进行中的原生读取覆盖已完成的删除或修改，打开现有条目前再次核验元数据存在和受管来源可读性。批注删除从缓存中确定真实归属，再检查该归属的本地及原生 PDF 类型，未知归属直接拒绝。
+本地文献库使用 `document` store 管理全部格式、知识库、搜索、排序和元数据，原生导入队列通过 `document:selectAndImport` 导入，并在交互确认前以 `document:get` 统一核对成功项，不会自动索引或调用摘要/Docling。`document:update` 仅允许标题、创作者、描述、年份、标签、阅读状态和知识库变更，主进程验证字段及目标知识库；来源类型、ID、文件名、哈希和大小不可变。`pdfDocuments` 是同一 store 上的 PDF 子集，问答选择、侧栏“正在阅读”和阅读星图都从它取数，不存在第二份论文状态。本地 mutation generation 防止进行中的原生读取覆盖已完成的删除或修改，打开现有条目前再次核验元数据存在和受管来源可读性。
 
-PDF 阅读路径已通过 canonical 文档源与共享 shell 接入；旧 `window.db.paper` 保留给未迁移的兼容调用者：
+### PDF 专属能力的门禁
+
+问答、索引、摘要、高亮和 Docling 解析只接受 PDF。renderer 在发起这些操作前用 `requirePdfDocument` 复查原生文档类型，以便尽早给出提示；真正的约束在主进程：`electron/db/index.ts` 的 `requirePdfDocument` 位于 `index`、`tree`、`highlight`、`docling`、`paperAbstract`、`abstractCheckpoint`、`documentSummary`（paper 来源）、`document:readPdfSource` 和会话文档列表的入口处，在读取源字节或写入任何行之前拒绝非 PDF 文档。批注删除先从缓存确定真实归属，再检查该归属的本地及原生类型，未知归属直接拒绝。
+
+三种格式走同一条导入与打开路径：
 
 ```text
 renderer calls document:selectAndImport(knowledgeBaseId)
@@ -44,15 +84,17 @@ renderer calls document:selectAndImport(knowledgeBaseId)
   → main process validates source and ownership
   → stage managed file + write document metadata
   → return path-free document results
-  → document store projects PDF metadata to compatibility stores
+  → document store accepts the returned documents
   → DocumentReaderView requests document:sourceUrl(documentId)
-  → DocumentReaderShell loads PdfDocumentRenderer
-  → PdfViewer renders papermind-document://<id>/source with range support
+  → DocumentReaderShell resolves the adapter registered for the document type
+       pdf      → PdfDocumentRenderer → PdfViewer (range requests)
+       docx     → DocxDocumentRenderer → sanitized shadow root
+       markdown → MarkdownDocumentRenderer → sanitized article
 ```
 
-导入、替换、删除等选定操作使用 `documentFiles.ts` 暂存、回滚和启动恢复。文件按类型保存在 `userData/documents/<id>/source.pdf`（或 `source.docx`、`source.md`）。PDF 创建返回安全元数据，不返回绝对路径；PDF URL 仍由主进程协议服务读取同一受管路径。删除在 SQLite 提交后移除受管目录。SQLite 与文件系统并没有共享事务管理器，因此异常恢复依赖显式状态和补偿逻辑。
+导入、替换、删除等选定操作使用 `documentFiles.ts` 暂存、回滚和启动恢复。文件按类型保存在 `userData/documents/<id>/source.pdf`（或 `source.docx`、`source.md`）。导入返回不含路径的安全元数据；源文件 URL 由主进程协议服务读取同一受管路径。删除在 SQLite 提交后移除受管目录。SQLite 与文件系统并没有共享事务管理器，因此异常恢复依赖显式状态和补偿逻辑。
 
-批注经 `highlight` API 写入 SQLite，并由 `paper` store 在阅读组件之间共享。当前阅读页码/位置由共享 reader controller 按 `documentId + sourceHash` 写入 `localStorage`，不会进入数据库或备份；PDF 适配器在成功加载后消费一次旧 ID-only 位置。恢复位置完成后才处理兼容的 `?page=` / 证据参数，页面为 1-based。源文件补回调用原生 `document:repair`，路由代次隔离迟到的文件补回、源 URL 和对话结果。PDF 显示适配器不调用 Docling；问答与摘要仍由用户显式操作的扩展面板负责。
+批注经 `highlight` API 写入 SQLite，并由 `highlight` store 在阅读组件之间共享。当前阅读页码/位置由共享 reader controller 按 `documentId + sourceHash` 写入 `localStorage`，不会进入数据库或备份；PDF 适配器在成功加载后消费一次旧 ID-only 位置。恢复位置完成后才处理兼容的 `?page=` / 证据参数，页面为 1-based。源文件补回调用原生 `document:repair`，路由代次隔离迟到的文件补回、源 URL 和对话结果。三个显示适配器都不调用 Docling；问答与摘要仍由用户在 PDF 扩展面板中显式触发。
 
 ## 3. Production Paper QA
 

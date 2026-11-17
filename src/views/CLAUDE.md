@@ -6,8 +6,8 @@ The current application has six route views:
 
 | View | Route | Responsibility |
 |---|---|---|
-| `LibraryView.vue` | `/library` | Knowledge bases, filtering, metadata, batch import |
-| `DocumentReaderView.vue` | `/library/:documentId` | PDF, notes/highlights, paper chat, paper summary |
+| `LibraryView.vue` | `/library` | Knowledge bases, PDF/DOCX/Markdown import, type and status filtering, metadata |
+| `DocumentReaderView.vue` | `/library/:documentId` | Unified reader for PDF, DOCX, and Markdown; PDF notes/highlights, chat, and summary |
 | `ChatView.vue` | `/chat` | Multi-paper conversations and profile parameters |
 | `ReadingMapView.vue` | `/reading-map` | PDF/web history aggregation and navigation |
 | `WebPreviewView.vue` | `/web-preview` | Live/cached web reading, archive, QA, summary |
@@ -28,18 +28,28 @@ The current application has six route views:
 
 ### Library
 
-Batch imports capture the target knowledge base. Duplicate hashes can restore a
-missing managed PDF or open/skip the existing paper. Import success schedules
-E-k5 indexing and summary preparation independently.
+“导入文档” opens the native picker for PDF, DOCX, and Markdown; the renderer
+never reads file bytes. Batch imports capture the target knowledge base, and
+one failed file does not cancel the others. Cards show a format badge and can
+be filtered by type. Re-importing a file whose managed source is missing
+repairs the existing entry; otherwise the user chooses to open or skip the
+duplicate. Import does not start indexing, summaries, or Docling.
 
 ### Reader
 
-The reader uses `DocumentReaderShell` with `PdfDocumentRenderer` wrapping `PdfViewer`; `NotesPanel`, `PaperAbstractPanel`, and paper conversations mount through capability-gated shell slots. Source links can jump to exact paper pages. Empty
-conversation cleanup and stale async guards must remain paper-scoped.
+The reader registers one lazy adapter per document type and hands the
+resolved document to `DocumentReaderShell`: `PdfDocumentRenderer` (wrapping
+`PdfViewer`), `DocxDocumentRenderer`, and `MarkdownDocumentRenderer`.
+`NotesPanel`, `PaperAbstractPanel`, and paper conversations mount through
+capability-gated shell slots, so they appear only for PDF. DOCX and Markdown
+use the full reading area. Source links can jump to exact PDF pages. A missing
+source offers exact-hash repair through the native picker. Empty conversation
+cleanup and stale async guards must remain document-scoped; a route change
+while a document is loading disposes the old adapter and ignores its result.
 
 ### Chat
 
-The multi-paper screen selects papers and a conversation, while `ChatPanel`
+The multi-paper screen selects PDF documents and a conversation, while `ChatPanel`
 and `ParamPanel` delegate generation to `chatStore`. Displayed “indexed” state
 refers to current E-k5 readiness.
 

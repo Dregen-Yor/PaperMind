@@ -13,10 +13,10 @@ Electron and benchmark code import shared types and pure utilities from here.
 | `App.vue` | Navigation shell and initial store loading |
 | `router/` | Six hash-mode routes |
 | `views/` | Six route-level screens |
-| `components/` | Thirteen reusable UI components |
-| `stores/` | Six Pinia stores and product orchestration |
-| `composables/` | Web-history, web-QA, and web-summary orchestration |
-| `utils/` | E-k5/RAG, PDF, summary, Markdown, provider, security logic |
+| `components/` | Thirteen reusable UI components plus the `document/` reader shell and format adapters |
+| `stores/` | Seven Pinia stores and product orchestration |
+| `composables/` | Document-reader lifecycle plus web-history, web-QA, and web-summary orchestration |
+| `utils/` | E-k5/RAG, PDF, document rendering policy, summary, Markdown, provider, security logic |
 | `types/` | IPC and cross-domain contracts |
 | `styles/` | Global and Markdown styles |
 | `tests/` | Renderer, shared logic, main-process and scenario Vitest suites |
@@ -24,14 +24,16 @@ Electron and benchmark code import shared types and pure utilities from here.
 ## Renderer Entry
 
 `main.ts` creates the Vue application, registers Element Plus/icons, Pinia,
-and Router, then mounts `App.vue`. `App.vue` loads the paper and chat stores
-and renders the navigation shell plus `router-view`.
+and Router, then mounts `App.vue`. `App.vue` loads the document and chat
+stores and renders the navigation shell plus `router-view`.
 
 ## Shared Code Boundary
 
 These modules are intentionally imported outside the renderer:
 
-- `types/ipcContract.ts` and domain types;
+- `types/ipcContract.ts`, `types/document.ts`, and other domain types;
+- document ID validation (`utils/documentValidation.ts`) and the shared
+  Markdown image-token helpers used by both import and rendering;
 - Docling official configuration, credentials, summary structures, and validators;
 - URL/service security helpers;
 - source-reference and backup sanitization helpers;
@@ -44,10 +46,18 @@ clearer; it does not exist today.
 
 ## Product Paths
 
+- Local PDF, DOCX, and Markdown documents are owned by `stores/document.ts`
+  and opened by `views/DocumentReaderView.vue` through
+  `components/document/DocumentReaderShell.vue` and one adapter per format.
+  Rendering is local; no adapter calls Docling.
+- QA, indexing, summaries, highlights, and notes are PDF-only. Renderer code
+  rechecks the native type with `requirePdfDocument`; the main process
+  enforces it.
 - Paper QA is orchestrated by `stores/chat.ts` and uses E-k5.
 - Parsed paper/web summaries are orchestrated by `stores/visualSummary.ts`.
 - Web history/QA/summary use the three `composables/` modules.
-- PDF reading position is stored in renderer `localStorage`.
+- Reading position is stored in renderer `localStorage`, keyed by document ID
+  and source hash.
 - Persistent domain data is accessed through `window.db`; preview control uses
   `window.preview`.
 
@@ -67,9 +77,10 @@ must not expose deployment or parser controls.
 ## Tests
 
 `src/tests/setup.ts` installs shared mocks. Focused suites cover stores,
-components, IPC contracts/security, database recovery, PDF parsing/rendering,
-E-k5 and legacy retrieval, summaries, web archive/QA, and release/runtime
-boundaries.
+components, IPC contracts/security, database recovery and migration, document
+import/protocol/preflight, PDF/DOCX/Markdown rendering, E-k5 and legacy
+retrieval, summaries, web archive/QA, and release/runtime boundaries. The
+`*.layout.test.ts` suites build a fixture and run it in a real Electron window.
 
 Do not maintain a hand-written list of every test or test count here; both
 change frequently. Use `rg --files src/tests` and the fresh test output.
