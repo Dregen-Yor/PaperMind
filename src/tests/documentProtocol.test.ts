@@ -7,7 +7,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { DOCUMENT_SCHEMA } from '../../electron/db/schema'
 import { createDocumentRepository } from '../../electron/db/document'
 import { createDocumentFiles, sourceHash } from '../../electron/documentFiles'
-import { documentSourceUrl, serveDocumentRequest } from '../../electron/documentProtocol'
+import { documentResourceUrl, documentSourceUrl, serveDocumentRequest } from '../../electron/documentProtocol'
+import { createDocumentImporter } from '../../electron/documentImport'
 let db: Database.Database
 let dir: string
 let root: string
@@ -34,6 +35,31 @@ beforeEach(() => {
   db.prepare('INSERT INTO document_resources VALUES (?,?,?,?,?,?)').run('image', 'doc-b', 'image.png', 'image/png', sourceHash(Buffer.from('PNG')), 3)
 })
 afterEach(() => { db.close(); fs.rmSync(dir, { recursive: true, force: true }) })
+it('rejects non-string and path-like resource URL identifiers', () => {
+  for (const id of [null, undefined, {}, '../secret', 'image.png', '%2fsecret']) {
+    expect(() => documentResourceUrl('doc-a', id as string)).toThrow('文档 ID 无效')
+  }
+})
+it('serves imported Markdown resources only by their registered owner and ID while preserving the original source', async () => {
+  const png = Buffer.from('89504e470d0a1a0a0000000049454e44ae426082', 'hex')
+  fs.writeFileSync(join(dir, 'image.png'), png)
+  const sourceBytes = Buffer.from('![image](image.png)\r\n![remote](https://example.com/x.png)\r\n')
+  const selected = join(dir, 'notes.md')
+  fs.writeFileSync(selected, sourceBytes)
+  const importer = createDocumentImporter({ repository: repo, files: createDocumentFiles(db, root), root,
+    selectFiles: async () => [selected], openPath: async () => '', openExternal: async () => {} })
+  const [result] = await importer.selectAndImport('kb')
+  if (!result.success) throw new Error('Import failed')
+  const [resource] = importer.resources(result.document.id)
+  const response = await serveDocumentRequest(new Request(resource.url), repo, root)
+  expect(response.status).toBe(200)
+  expect(response.headers.get('Content-Type')).toBe('image/png')
+  expect(Buffer.from(await response.arrayBuffer())).toEqual(png)
+  expect((await serveDocumentRequest(request(`doc-a/resources/${resource.id}`), repo, root)).status).toBe(404)
+  expect((await serveDocumentRequest(request(`${result.document.id}/resources/image.png`), repo, root)).status).toBe(404)
+  const raw = await serveDocumentRequest(new Request(documentSourceUrl(result.document.id)), repo, root)
+  expect(Buffer.from(await raw.arrayBuffer())).toEqual(sourceBytes)
+})
 it('never serves an unregistered or differently-owned resource', async () => {
   expect((await serveDocumentRequest(request('doc-a/resources/image'), repo, root)).status).toBe(404)
   const response = await serveDocumentRequest(request('doc-b/resources/image'), repo, root)

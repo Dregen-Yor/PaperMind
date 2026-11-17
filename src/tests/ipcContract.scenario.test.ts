@@ -242,6 +242,34 @@ describe('same backup import task before and after IPC boundary changes', () => 
 
 
 describe('native document IPC boundary', () => {
+  it('returns safe owned Markdown resource descriptors, rejects invalid IPC inputs and round-trips resources through backup v2', async () => {
+    initDb()
+    registerIpc()
+    const selected = join(taskRoot, 'native.md')
+    const png = Buffer.from('89504e470d0a1a0a0000000049454e44ae426082', 'hex')
+    writeFileSync(join(taskRoot, 'image.png'), png)
+    writeFileSync(selected, '![image](image.png) ![remote](https://example.org/image.png) ![missing](secret-missing.png)')
+    appPath.selected = [selected]
+    const invoke = (channel: string, ...args: unknown[]) => appPath.handlers.get(channel)!(trustedEvent, ...args)
+    const [result] = await invoke('document:selectAndImport', 'default') as import('../types/document').DocumentImportResult[]
+    if (!result.success) throw new Error('Import failed')
+    const resources = await invoke('document:resources', result.document.id) as import('../types/document').DocumentResourceDescriptor[]
+    expect(resources).toHaveLength(1)
+    expect(resources[0].logicalPath).toBe('image.png')
+    expect(Object.keys(resources[0]).sort()).toEqual(['byteLength', 'contentHash', 'id', 'logicalPath', 'mime', 'url'])
+    expect(JSON.stringify({ result, resources })).not.toContain(taskRoot)
+    expect(JSON.stringify({ result, resources })).not.toMatch(/secret-missing|ENOENT|fileData|filePath/)
+    for (const id of ['../secret', '/secret', { path: '/secret' }, null]) {
+      await expect(Promise.resolve().then(() => invoke('document:resources', id))).rejects.toThrow('无法访问文档')
+    }
+    expect(() => appPath.handlers.get('document:resources')!({ sender: {}, senderFrame: { url: 'https://evil.test' } }, result.document.id)).toThrow('拒绝')
+    const saved = exportAll()
+    expect(saved.resources.filter(row => row.documentId === result.document.id)).toHaveLength(1)
+    clearAll()
+    importAll(saved)
+    expect(await invoke('document:resources', result.document.id)).toEqual(resources)
+    expect(readFileSync(join(appPath.userData, 'documents', result.document.id, 'resources', `${resources[0].id}.png`))).toEqual(png)
+  })
   it('imports through a native picker, returns path-free DTOs and separates opening capabilities', async () => {
     initDb()
     registerIpc()

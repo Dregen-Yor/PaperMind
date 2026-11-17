@@ -64,6 +64,7 @@ export function registerIpc() {
     'document:selectAndImport': (_e, knowledgeBaseId) => documents.selectAndImport(knowledgeBaseId),
     'document:remove': (_e, id) => documents.remove(id),
     'document:sourceUrl': (_e, id) => documents.sourceUrl(id),
+    'document:resources': (_e, id) => documents.resources(id),
     'document:repair': (_e, id) => documents.repair(id),
     'document:openSource': (_e, id) => documents.openSource(id),
     'document:openExternalUrl': (_e, url) => documents.openExternalUrl(url),

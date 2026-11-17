@@ -13,6 +13,7 @@ const db: DbApi = {
     selectAndImport: knowledgeBaseId => invoke('document:selectAndImport', knowledgeBaseId),
     remove: id => invoke('document:remove', id),
     sourceUrl: id => invoke('document:sourceUrl', id),
+    resources: id => invoke('document:resources', id),
     repair: id => invoke('document:repair', id),
     openSource: id => invoke('document:openSource', id),
     openExternalUrl: url => invoke('document:openExternalUrl', url),

@@ -23,12 +23,16 @@ app startup
 
 ## 2. Native Document Boundary and PDF Compatibility
 
-`window.db.document` 提供 `list/get/update/selectAndImport/remove/sourceUrl/repair/openSource/openExternalUrl`。
+`window.db.document` 提供 `list/get/update/selectAndImport/remove/sourceUrl/resources/repair/openSource/openExternalUrl`。
 主进程原生文件选择器支持 PDF、DOCX、Markdown；逐文件检查扩展名、基础签名/UTF-8、普通文件、大小（PDF 256 MiB、DOCX 64 MiB、Markdown 16 MiB）和哈希，并在插入元数据前重新校验事务暂存字节。批次中的单个失败不会取消其他文件。同名文件使用独立 ID；`.doc` 返回转为 `.docx` 或 PDF 的说明。DTO、错误和协议 URL 不包含原始或受管绝对路径，文档字节不通过此 IPC 边界以 Base64 传输。
 
 `papermind-document://<documentId>/source` 和 `/resources/<resourceId>` 只服务注册到该文档的受管文件。标准协议主机名使用小写，仓库仅在大小写归一化后恰好匹配一条记录时解析到原始文档 ID；未知或有歧义的主机名被拒绝，已有 ID 和资源 ID 不变。协议拒绝路径越界和符号链接，通过已验证的文件描述符分块读取，固定 MIME，支持 GET/HEAD/OPTIONS、单段 Range 和 416 响应。多段 Range 被拒绝。`openSource` 只能打开文档 ID 对应的受管源文件；`openExternalUrl` 只接受无凭据的 HTTPS URL。
 
-补回源文件要求类型、SHA-256 和大小完全一致，在原生选择器返回后重新检查文档身份，并通过独占硬链接发布暂存源文件；不替换已存在的源文件，也不重建资源目录。修复不修改 SQL 元数据；未完成清理的暂存文件由同一文件事务日志在启动恢复时移除。DOCX 深层 ZIP/XML 预检及 Markdown 资源收集尚未接入这一基础导入边界。
+补回源文件要求类型、SHA-256 和大小完全一致，在原生选择器返回后重新检查文档身份，并通过独占硬链接发布暂存源文件；不替换已存在的源文件，也不重建资源目录。修复不修改 SQL 元数据；未完成清理的暂存文件由同一文件事务日志在启动恢复时移除。DOCX 深层 ZIP/XML 预检尚未接入这一基础导入边界。
+
+Markdown 导入通过共享 Markdown parser 的图片 token 收集引用，保留原始 UTF-8 源字节及哈希；代码、链接、禁用的原始 HTML 和图片替代文本中的嵌套图片不作为资源。只接收原文件真实父目录内的相对 PNG/JPEG/WebP/GIF，拒绝绝对路径、任意层编码的父目录段、符号链接、非普通文件及签名不匹配；单图最多 12 MiB，单文档资源总计最多 128 MiB。路径按同一规则解码并去掉 `.` 段，同逻辑路径只复制一次；大小写或 Unicode 归一化有歧义的引用一起跳过。每张图的 ID 由文档 ID、逻辑路径及内容哈希确定，受管路径仅由 ID 和 MIME 白名单扩展名生成。通过文件描述符限量读取、比较 inode 和读前/读后目录身份来检测替换；这不构成对恶意本地进程的操作系统级隔离。
+
+源文件和已接受的图片在同一目录事务内暂存、校验，文档行和资源行在同一 SQL 回调内写入；任一必要写入失败会回滚，缺失或不安全的可选图片返回不含路径和原始错误的固定警告。`document:resources(id)` 只返回该文档已登记资源的 `{ id, logicalPath, mime, byteLength, contentHash, url }`，逻辑路径仅用于 token 映射，协议只按资源 ID 及归属读取。共享 `rewriteDocumentImageTokens` 用这些描述改写图片 token，正文源码和链接不变；渲染与净化由阅读器承担。HTTPS 图片保留为远程引用，不下载、不登记、不加入资源备份；原始 Markdown 中的 URL 文本照常保留。备份 v2 原样往返源字节、资源登记和资源字节。
 
 本地文献库使用 `document` store 管理全部格式、知识库、搜索、排序和元数据，原生导入队列通过 `document:selectAndImport` 导入，并在交互确认前以 `document:get` 统一核对成功项，不会自动索引或调用摘要/Docling。`document:update` 仅允许标题、创作者、描述、年份、标签、阅读状态和知识库变更，主进程验证字段及目标知识库；来源类型、ID、文件名、哈希和大小不可变。`pdfDocuments` 向临时 `paper` store 单向投影 PDF 元数据，显式索引/摘要/问答/批注入口重新检查原生文档类型。App、直接进入阅读页和临时 paper store 的初始化统一委托 document store；统一阅读页的元数据操作始终通过 document store，再由同一投影刷新 PDF 兼容状态，不重复持久化。导入结果不会在重复项确认后重新写回旧 DTO；本地 mutation generation 防止进行中的原生读取覆盖已完成的删除或修改，打开现有条目前再次核验元数据存在和受管来源可读性。批注删除从缓存中确定真实归属，再检查该归属的本地及原生 PDF 类型，未知归属直接拒绝。
 

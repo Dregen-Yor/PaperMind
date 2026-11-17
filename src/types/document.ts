@@ -73,8 +73,22 @@ export interface DocumentError {
   recoverable: boolean
 }
 
+export interface DocumentResourceDescriptor {
+  id: string
+  logicalPath: string
+  mime: string
+  contentHash: string
+  byteLength: number
+  url: string
+}
+
+export interface DocumentResourceWarning {
+  code: 'RESOURCE_OUTSIDE_ROOT' | 'RESOURCE_UNSUPPORTED' | 'RESOURCE_MISSING' | 'RESOURCE_SIZE_LIMIT' | 'RESOURCE_TOTAL_LIMIT' | 'RESOURCE_AMBIGUOUS'
+  message: string
+}
+
 export type DocumentImportResult =
-  | { success: true; document: LocalDocument }
+  | { success: true; document: LocalDocument; warnings?: DocumentResourceWarning[] }
   | { success: false; sourceName: string; error: DocumentError }
 
 export type DocumentMetadataPatch = Partial<Pick<LocalDocument,

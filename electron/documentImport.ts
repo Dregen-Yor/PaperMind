@@ -1,11 +1,12 @@
 import fs from 'fs'
 import { randomUUID } from 'crypto'
 import { dirname, extname } from 'path'
-import type { DocumentError, DocumentErrorCode, DocumentImportResult, LocalDocumentType } from '../src/types/document'
+import type { DocumentError, DocumentErrorCode, DocumentImportResult, DocumentResourceDescriptor, LocalDocumentType } from '../src/types/document'
 import { validateDocumentId } from '../src/utils/documentValidation'
 import { safeDocumentName, type DocumentRepository } from './db/document'
-import { createDocumentFiles, documentSourcePath, fileStat, sourceHash } from './documentFiles'
-import { documentSourceUrl } from './documentProtocol'
+import { createDocumentFiles, documentResourcePath, documentSourcePath, fileStat, sourceHash } from './documentFiles'
+import { documentResourceUrl, documentSourceUrl } from './documentProtocol'
+import { inspectMarkdownSource, MarkdownSourceError } from './markdownDocument'
 
 const sourceLimits = { pdf: 256 * 1024 * 1024, docx: 64 * 1024 * 1024, markdown: 16 * 1024 * 1024 }
 const messages: Record<DocumentErrorCode, string> = {
@@ -23,7 +24,7 @@ class BoundaryError extends Error {
   constructor(readonly code: DocumentErrorCode) { super(messages[code]) }
 }
 export function safeDocumentError(error: unknown): DocumentError {
-  const code = error instanceof BoundaryError ? error.code : 'ACCESS_DENIED'
+  const code = error instanceof BoundaryError || error instanceof MarkdownSourceError ? error.code : 'ACCESS_DENIED'
   return { code, message: messages[code], recoverable: true }
 }
 export function normalizeDocumentExternalUrl(input: string) {
@@ -112,15 +113,24 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
         const document = { id, knowledgeBaseId, type, title: sourceName.replace(/\.[^.]+$/, ''), creators: [],
           description: '', year: 0, tags: [], status: 'unread' as const, sourceName, sourceHash: sourceHash(bytes),
           sourceSize: bytes.length, addedAt: now, updatedAt: now }
-        files.run([{ id, type, data: bytes }], () => {
+        const inspected = type === 'markdown' ? inspectMarkdownSource(path, bytes) : undefined
+        const resources = (inspected?.resources ?? []).map(resource => ({ ...resource, documentId: id,
+          id: sourceHash(Buffer.from(JSON.stringify([id, resource.logicalPath, resource.contentHash]))) }))
+        files.run([{ id, type, data: bytes, resources }], () => {
           if (fileStat(dirname(target))) throw new BoundaryError('ACCESS_DENIED')
           repository.create(document)
+          if (resources.length) repository.addResources(id, resources)
         }, staged => {
           const saved = readSelected(staged[0].path, limit)
           validateBytes(saved, type, limit)
           if (saved.length !== document.sourceSize || sourceHash(saved) !== document.sourceHash) throw new BoundaryError('CORRUPT_DOCUMENT')
+          for (const resource of resources) {
+            const resourcePath = documentResourcePath(dirname(dirname(staged[0].path)), id, resource.id, resource.mime)
+            const data = readSelected(resourcePath, 12 * 1024 * 1024)
+            if (data.length !== resource.byteLength || sourceHash(data) !== resource.contentHash) throw new BoundaryError('CORRUPT_DOCUMENT')
+          }
         })
-        return { success: true, document }
+        return { success: true, document, ...(inspected?.warnings.length ? { warnings: inspected.warnings } : {}) }
       } catch (error) { return failure(path, error) }
     })
   }
@@ -135,6 +145,16 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
     sourceUrl(id: string) {
       try { return repository.get(id) && files.path(id) ? documentSourceUrl(id) : null }
       catch { throw new Error(messages.ACCESS_DENIED) }
+    },
+    resources(id: string): DocumentResourceDescriptor[] {
+      try {
+        if (repository.get(id)?.type !== 'markdown') return []
+        return repository.listResources(id).map(resource => ({
+          id: resource.id, logicalPath: resource.logicalPath, mime: resource.mime,
+          contentHash: resource.contentHash, byteLength: resource.byteLength,
+          url: documentResourceUrl(id, resource.id),
+        }))
+      } catch { throw new Error(messages.ACCESS_DENIED) }
     },
     remove(id: string) {
       try {

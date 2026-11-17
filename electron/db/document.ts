@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3'
 import type { LocalDocument, DocumentMetadataPatch } from '../../src/types/document'
 import { validateDocumentId } from '../../src/utils/documentValidation'
+import { documentResourceExtension } from '../documentFiles'
 
 const columns = `id, knowledge_base_id AS knowledgeBaseId, type, title, creators, description, year, tags, status,
   source_name AS sourceName, source_hash AS sourceHash, source_size AS sourceSize, added_at AS addedAt, updated_at AS updatedAt`
@@ -11,6 +12,18 @@ export interface DocumentResource {
   mime: string
   contentHash: string
   byteLength: number
+  logicalPath: string
+}
+function validateResource(resource: DocumentResource) {
+  identifier(resource.id)
+  identifier(resource.documentId)
+  documentResourceExtension(resource.mime)
+  const path = resource.logicalPath
+  if (typeof path !== 'string' || !path || path.length > 1024
+    || /[\\:%?#\x00-\x1f\x7f]/.test(path)
+    || path.split('/').some(part => !part || part === '.' || part === '..' || part.trim() !== part)
+    || !/^[a-f0-9]{64}$/.test(resource.contentHash)
+    || !Number.isSafeInteger(resource.byteLength) || resource.byteLength <= 0 || resource.byteLength > 12 * 1024 * 1024) throw new Error('文档资源无效')
 }
 function identifier(value: unknown): asserts value is string {
   if (typeof value !== 'string') throw new Error('文档 ID 无效')
@@ -87,10 +100,41 @@ export function createDocumentRepository(db: Database.Database) {
       identifier(id)
       db.prepare('DELETE FROM documents WHERE id=?').run(id)
     },
+    addResources(documentId: string, resources: DocumentResource[]) {
+      identifier(documentId)
+      if (!db.inTransaction || !db.prepare("SELECT 1 FROM documents WHERE id=? AND type='markdown'").get(documentId)) throw new Error('文档资源必须在导入事务中登记')
+      const existing = db.prepare('SELECT logical_path AS logicalPath,byte_length AS byteLength FROM document_resources WHERE document_id=?')
+        .all(documentId) as Array<{ logicalPath: string; byteLength: number }>
+      const paths = new Set(existing.map(row => row.logicalPath.normalize('NFC').toLowerCase()))
+      let total = existing.reduce((sum, row) => sum + row.byteLength, 0)
+      for (const resource of resources) {
+        validateResource(resource)
+        const path = resource.logicalPath.normalize('NFC').toLowerCase()
+        total += resource.byteLength
+        if (resource.documentId !== documentId || paths.has(path) || total > 128 * 1024 * 1024
+          || db.prepare('SELECT 1 FROM document_resources WHERE lower(id)=lower(?)').get(resource.id)) throw new Error('文档资源重复或无效')
+        paths.add(path)
+        db.prepare('INSERT INTO document_resources(id,document_id,logical_path,mime,content_hash,byte_length) VALUES (?,?,?,?,?,?)')
+          .run(resource.id, documentId, resource.logicalPath, resource.mime, resource.contentHash, resource.byteLength)
+      }
+    },
+    listResources(documentId: string) {
+      identifier(documentId)
+      const rows = db.prepare(`SELECT id,document_id AS documentId,logical_path AS logicalPath,mime,content_hash AS contentHash,byte_length AS byteLength
+        FROM document_resources WHERE document_id=? ORDER BY logical_path`).all(documentId) as DocumentResource[]
+      const paths = new Set<string>()
+      for (const resource of rows) {
+        validateResource(resource)
+        const path = resource.logicalPath.normalize('NFC').toLowerCase()
+        if (resource.documentId !== documentId || paths.has(path)) throw new Error('文档资源无效')
+        paths.add(path)
+      }
+      return rows
+    },
     getResource(documentId: string, resourceId: string) {
       identifier(documentId)
       identifier(resourceId)
-      return db.prepare(`SELECT id,document_id AS documentId,mime,content_hash AS contentHash,byte_length AS byteLength
+      return db.prepare(`SELECT id,document_id AS documentId,logical_path AS logicalPath,mime,content_hash AS contentHash,byte_length AS byteLength
         FROM document_resources WHERE document_id=? AND id=?`).get(documentId, resourceId) as DocumentResource | undefined ?? null
     },
   }

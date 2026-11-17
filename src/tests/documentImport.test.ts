@@ -6,7 +6,7 @@ import { tmpdir } from 'os'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { DOCUMENT_SCHEMA } from '../../electron/db/schema'
 import { createDocumentRepository } from '../../electron/db/document'
-import { createDocumentFiles, documentSourcePath, sourceHash } from '../../electron/documentFiles'
+import { createDocumentFiles, documentResourcePath, documentSourcePath, sourceHash } from '../../electron/documentFiles'
 import { createDocumentImporter } from '../../electron/documentImport'
 
 let db: Database.Database
@@ -16,6 +16,7 @@ let repo: ReturnType<typeof createDocumentRepository>
 let importer: ReturnType<typeof createDocumentImporter>
 let selected: string[]
 const pdf = Buffer.from('%PDF-1.7\nfirst\n%%EOF')
+const png = Buffer.from('89504e470d0a1a0a0000000049454e44ae426082', 'hex')
 const openPath = vi.fn(async () => '')
 const openExternal = vi.fn(async () => {})
 function fixture(name: string, bytes: Uint8Array) {
@@ -38,6 +39,61 @@ beforeEach(() => {
   vi.clearAllMocks()
 })
 afterEach(() => { db.close(); fs.rmSync(dir, { recursive: true, force: true }) })
+it('atomically imports Markdown source and resources and returns safe owned descriptors', async () => {
+  const content = Buffer.from('# Note\n![a](images/a.png) ![alias](./images/a.png) ![missing](secret-token.png)')
+  fixture('notes/images/a.png', png)
+  selected = [fixture('notes/note.md', content), fixture('other/note.md', content)]
+  const results = await importer.selectAndImport('kb')
+  expect(results).toMatchObject([{ success: true, warnings: [{ code: 'RESOURCE_MISSING' }] }, { success: true }])
+  const first = results[0]
+  if (!first.success) throw new Error('Import failed')
+  const resources = importer.resources(first.document.id)
+  expect(resources).toHaveLength(1)
+  expect(resources[0]).toEqual({ id: expect.any(String), logicalPath: 'images/a.png', mime: 'image/png',
+    byteLength: png.length, contentHash: sourceHash(png), url: expect.stringMatching(/^papermind-document:\/\/[^/]+\/resources\/[a-f0-9]{64}$/) })
+  expect(fs.readFileSync(documentResourcePath(root, first.document.id, resources[0].id, resources[0].mime))).toEqual(png)
+  expect(fs.readFileSync(documentSourcePath(root, first.document))).toEqual(content)
+  expect(first.document.sourceHash).toBe(sourceHash(content))
+  expect(JSON.stringify({ results, resources })).not.toMatch(/secret-token|ENOENT/)
+  expect(JSON.stringify({ results, resources })).not.toContain(dir)
+  expect(importer.resources('unknown')).toEqual([])
+  expect(() => importer.resources('../secret-token')).toThrow('无法访问文档')
+})
+it.each(['insert', 'stage', 'publish', 'corruption'])('rolls back the complete Markdown resource transaction on %s failure', async phase => {
+  fixture('notes/image.png', png)
+  selected = [fixture('notes/note.md', Buffer.from('![a](image.png)'))]
+  if (phase === 'insert') db.exec("CREATE TRIGGER reject_resource BEFORE INSERT ON document_resources BEGIN SELECT RAISE(ABORT, 'secret insert'); END")
+  const write = fs.writeFileSync
+  const rename = fs.renameSync
+  const spies = [vi.spyOn(fs, 'writeFileSync').mockImplementation((path, data, options) => {
+    if (String(path).includes('/resources/')) {
+      if (phase === 'stage') throw new Error('secret write')
+      if (phase === 'corruption') return write(path, Buffer.from('corrupt'), options)
+    }
+    return write(path, data, options)
+  }), vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+    if (phase === 'publish' && String(from).includes('/new/') && String(to).startsWith(root)) throw new Error('secret rename')
+    return rename(from, to)
+  })]
+  try {
+    const results = await importer.selectAndImport('kb')
+    expect(results).toMatchObject([{ success: false }])
+    expect(JSON.stringify(results)).not.toContain('secret')
+    expect(repo.list()).toEqual([])
+    expect(db.prepare('SELECT * FROM document_resources').all()).toEqual([])
+    expect(fs.readdirSync(root)).toEqual([])
+    expect(fs.readdirSync(join(dir, '.document-file-transactions'))).toEqual([])
+  } finally { spies.forEach(spy => spy.mockRestore()) }
+})
+it('uses separate resource identities when importing the same image into different documents', async () => {
+  fixture('notes/image.png', png)
+  const path = fixture('notes/note.md', Buffer.from('![a](image.png)'))
+  selected = [path, path]
+  expect((await importer.selectAndImport('kb')).every(value => value.success)).toBe(true)
+  const rows = repo.list().map(value => importer.resources(value.id)[0])
+  expect(rows[0].id).not.toBe(rows[1].id)
+  expect(rows[0].contentHash).toBe(rows[1].contentHash)
+})
 it('isolates mixed-batch failures and retains same-name different-byte PDFs', async () => {
   const other = Buffer.from('%PDF-1.7\nsecond\n%%EOF')
   selected = [fixture('a/same.pdf', pdf), fixture('legacy.doc', pdf), fixture('b/same.pdf', other)]

@@ -14,6 +14,11 @@ export function documentSourceUrl(id: string) {
   validateDocumentId(id)
   return `papermind-document://${id.toLowerCase()}/source`
 }
+export function documentResourceUrl(documentId: string, resourceId: string) {
+  if (typeof resourceId !== 'string') throw new Error('文档 ID 无效')
+  validateDocumentId(resourceId)
+  return `${documentSourceUrl(documentId).slice(0, -'/source'.length)}/resources/${resourceId}`
+}
 function parseUrl(input: string) {
   const url = new URL(input)
   if (url.protocol !== 'papermind-document:' || url.port || url.username || url.password || url.search || url.hash) return null

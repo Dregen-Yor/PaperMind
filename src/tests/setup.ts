@@ -15,6 +15,7 @@ const mockDb = {
     selectAndImport: vi.fn().mockResolvedValue([]),
     remove: vi.fn().mockResolvedValue(undefined),
     sourceUrl: vi.fn().mockResolvedValue(null),
+    resources: vi.fn().mockResolvedValue([]),
     repair: vi.fn().mockResolvedValue(null),
     openSource: vi.fn().mockResolvedValue(undefined),
     openExternalUrl: vi.fn().mockResolvedValue(undefined),

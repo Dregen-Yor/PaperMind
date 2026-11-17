@@ -1,4 +1,4 @@
-import type { DocumentImportResult, LocalDocument, DocumentMetadataPatch } from './document'
+import type { DocumentImportResult, DocumentResourceDescriptor, LocalDocument, DocumentMetadataPatch } from './document'
 import type { DoclingCredentials } from './doclingConfig'
 import type { DoclingRecord } from '../utils/doclingDocument'
 import type { PaperAbstractReport } from '../utils/paperAbstract'
@@ -21,6 +21,7 @@ export interface DbApi {
     selectAndImport: (knowledgeBaseId: string) => Promise<DocumentImportResult[]>
     remove: (id: string) => Promise<void>
     sourceUrl: (id: string) => Promise<string | null>
+    resources: (id: string) => Promise<DocumentResourceDescriptor[]>
     repair: (id: string) => Promise<DocumentImportResult | null>
     openSource: (id: string) => Promise<void>
     openExternalUrl: (url: string) => Promise<void>
