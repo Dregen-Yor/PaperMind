@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { docx } from './fixtures/docxPackage'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, reactive } from 'vue'
@@ -293,6 +294,31 @@ describe('Markdown route registration', () => {
     await vi.waitFor(() => expect(wrapper!.findComponent(PdfViewer).exists()).toBe(true))
     expect(wrapper!.find('article').exists()).toBe(false)
     expect(wrapper!.find('[data-action="typography"]').exists()).toBe(false)
+    expect(wrapper!.find('[data-reader-extensions]').exists()).toBe(true)
+  })
+})
+
+describe('DOCX route registration', () => {
+  it('opens a real DOCX package through the lazy adapter without PDF intelligence or remote parsing', async () => {
+    const bytes = docx()
+    const row = { ...documents[0], id: 'word', type: 'docx' as const, sourceName: 'report.docx', sourceHash: createHash('sha256').update(bytes).digest('hex'), sourceSize: bytes.length }
+    vi.mocked(window.db.document.list).mockResolvedValue([row, documents[1]])
+    const fetched = vi.fn(async () => new Response(new Uint8Array(bytes)))
+    vi.stubGlobal('fetch', fetched)
+    const { router, chats } = await open('/library/word', chats => { chats.loaded = false })
+    const host = () => wrapper!.find('.docx-document-host')
+    await vi.waitFor(() => expect((host().element as HTMLElement).shadowRoot?.textContent).toContain('Hello Word'))
+    expect(fetched).toHaveBeenCalledExactlyOnceWith('papermind-document://word/source', expect.anything())
+    expect(wrapper!.find('[data-action="typography"]').exists()).toBe(true)
+    expect(wrapper!.find('[data-reader-extensions]').exists()).toBe(false)
+    expect(wrapper!.findComponent(PdfViewer).exists()).toBe(false)
+    expect(window.db.docling.convert).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
+    chats.loaded = true
+    await router.push('/library/b')
+    await flushPromises()
+    await vi.waitFor(() => expect(wrapper!.findComponent(PdfViewer).exists()).toBe(true))
+    expect(host().exists()).toBe(false)
     expect(wrapper!.find('[data-reader-extensions]').exists()).toBe(true)
   })
 })

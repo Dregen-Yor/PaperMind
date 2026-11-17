@@ -73,6 +73,7 @@ const routeGeneration = ref(0)
 const registry = createDocumentRendererRegistry([
   { type: 'pdf', load: () => import('../components/document/PdfDocumentRenderer.vue') },
   { type: 'markdown', load: () => import('../components/document/MarkdownDocumentRenderer.vue') },
+  { type: 'docx', load: () => import('../components/document/DocxDocumentRenderer.vue') },
 ])
 const activeConversationId = ref('')
 const conversations = computed(() => chatStore.conversations.filter(conversation => isPdf.value && conversation.paperIds.includes(documentId.value)))

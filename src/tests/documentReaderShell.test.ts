@@ -2,6 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, onUnmounted, reactive, ref } from 'vue'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import DocumentReaderShell from '../components/document/DocumentReaderShell.vue'
+import { docx } from './fixtures/docxPackage'
+
+const docxPreview = vi.hoisted(() => ({ renderAsync: vi.fn() }))
+vi.mock('docx-preview', () => ({ renderAsync: docxPreview.renderAsync }))
+import DocxDocumentRenderer from '../components/document/DocxDocumentRenderer.vue'
 import {
   createDocumentRendererRegistry,
   type DocumentRendererExpose,
@@ -659,5 +664,76 @@ describe('reader reducer integration guards', () => {
     const idle = reduceDocumentReaderState(failed, { type: 'RESET', generation: 3 })
     expect(idle.phase).toBe('idle')
     expect(reduceDocumentReaderState(idle, { type: 'RELOADING', generation: 3 })).toBe(idle)
+  })
+})
+
+describe('real DOCX adapter in the shell', () => {
+  const bytes = docx()
+  const word = async (id: string): Promise<DocumentDescriptor> => ({
+    id, type: 'docx', title: `Word ${id}`, sourceName: `${id}.docx`, sourceSize: bytes.length,
+    sourceHash: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join(''),
+    sourceUrl: `papermind-document://${id}/source`,
+  })
+  const shadowText = (wrapper: VueWrapper) => wrapper.find('.docx-document-host').exists()
+    ? (wrapper.get('.docx-document-host').element as HTMLElement).shadowRoot?.textContent ?? '' : ''
+  beforeEach(() => {
+    docxPreview.renderAsync.mockReset()
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(new Uint8Array(bytes))))
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('disposes a DOCX adapter whose rendering resolves after the route changes and suppresses its late DOM', async () => {
+    const pending = deferred()
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    docxPreview.renderAsync.mockImplementation(async (_bytes: unknown, container: HTMLElement) => {
+      await pending.promise
+      container.innerHTML = '<section class="docx"><p>DOCX A late</p><img src="blob:papermind/late"></section>'
+    })
+    const next = renderer()
+    const registered = createDocumentRendererRegistry([
+      { type: 'docx', load: async () => DocxDocumentRenderer },
+      { type: 'pdf', load: async () => next.component },
+    ])
+    const wrapper = shell({ document: await word('docx-a'), registry: registered })
+    await vi.waitFor(() => expect(docxPreview.renderAsync).toHaveBeenCalledOnce())
+    expect(wrapper.attributes('data-state')).toBe('loading')
+    await wrapper.setProps({ document: source('pdf-b', 'pdf') })
+    await vi.waitFor(() => expect(wrapper.text()).toContain('content:pdf-b'))
+    pending.resolve()
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.find('.docx-document-host').exists()).toBe(false)
+    expect(document.body.textContent).not.toContain('DOCX A late')
+    expect(wrapper.attributes('data-state')).toBe('ready')
+    expect(wrapper.text()).toContain('content:pdf-b')
+    expect(revoke).toHaveBeenCalledWith('blob:papermind/late')
+    revoke.mockRestore()
+  })
+
+  it('shows only the flow-reading controls a DOCX declares and reaches ready with its outline', async () => {
+    docxPreview.renderAsync.mockImplementation(async (_bytes: unknown, container: HTMLElement) => {
+      container.innerHTML = '<section class="docx"><h1>Word heading</h1><p>Word body</p></section>'
+    })
+    const registered = createDocumentRendererRegistry([{ type: 'docx', load: async () => DocxDocumentRenderer }])
+    const wrapper = shell({ document: await word('docx-a'), registry: registered }, { qa: () => h('div', { 'data-slot': 'qa' }) })
+    await vi.waitFor(() => expect(wrapper.attributes('data-state')).toBe('ready'))
+    expect(shadowText(wrapper)).toContain('Word body')
+    expect(wrapper.find('[data-action="search"]').exists()).toBe(true)
+    expect(wrapper.find('[data-action="typography"]').exists()).toBe(true)
+    expect(wrapper.find('[data-action="zoom-in"]').exists()).toBe(false)
+    expect(wrapper.find('[data-slot="qa"]').exists()).toBe(false)
+    await wrapper.get('[data-action="outline"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Word heading')
+  })
+
+  it('turns a DOCX rendering failure into a contained renderer error without leaking details', async () => {
+    docxPreview.renderAsync.mockRejectedValue(new Error('/Users/private/secret.docx parser stack'))
+    const registered = createDocumentRendererRegistry([{ type: 'docx', load: async () => DocxDocumentRenderer }])
+    const wrapper = shell({ document: await word('docx-a'), registry: registered })
+    await vi.waitFor(() => expect(wrapper.attributes('data-state')).toBe('error'))
+    expect(wrapper.text()).toContain('文档未能显示')
+    expect(wrapper.text()).not.toMatch(/private|secret|stack/)
+    expect(wrapper.find('[data-action="retry"]').exists()).toBe(true)
   })
 })

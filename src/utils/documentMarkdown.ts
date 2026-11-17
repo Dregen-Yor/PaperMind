@@ -2,15 +2,11 @@ import DOMPurify from 'dompurify'
 import 'katex/dist/katex.min.css'
 import type { DocumentResourceDescriptor } from '../types/document'
 import type { DocumentOutlineItem, DocumentSearchResult } from '../composables/useDocumentReader'
+import { searchDocumentTextIndex } from './documentTextIndex'
+import { documentHttpsUrl } from './documentUrl'
 import { createDocumentMarkdownParser, rewriteDocumentImageTokens, visitDocumentImages } from './markdownDocumentResources'
 
-export function documentHttpsUrl(value: string): string | null {
-  if (!/^https:\/\//i.test(value) || /[\x00-\x20\x7f\\]/.test(value)) return null
-  try {
-    const url = new URL(value)
-    return url.protocol === 'https:' && url.hostname && !url.username && !url.password ? url.href : null
-  } catch { return null }
-}
+export { documentHttpsUrl }
 
 export function buildMarkdownDocumentModel(source: string, resources: DocumentResourceDescriptor[], documentId: string) {
   const parser = createDocumentMarkdownParser()
@@ -94,22 +90,5 @@ export function buildMarkdownDocumentModel(source: string, resources: DocumentRe
 export type MarkdownDocumentModel = ReturnType<typeof buildMarkdownDocumentModel>
 
 export function searchMarkdownDocument(model: MarkdownDocumentModel, query: string): DocumentSearchResult[] {
-  const needle = query.trim()
-  if (!needle) return []
-  const pattern = new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu')
-  const results: DocumentSearchResult[] = []
-  for (const block of model.index) {
-    // Match original text so Unicode case folding cannot shift returned offsets.
-    for (const match of block.text.matchAll(pattern)) {
-      const offset = match.index!
-      results.push({
-        id: `${block.anchor}:${offset}`,
-        text: block.text.slice(Math.max(0, offset - 60), offset + match[0].length + 100),
-        location: { position: { mode: 'flow', anchor: block.anchor, scrollRatio: 0 }, quote: match[0] },
-      })
-      if (results.length >= 500) break
-    }
-    if (results.length >= 500) break
-  }
-  return results
+  return searchDocumentTextIndex(model.index, query)
 }
