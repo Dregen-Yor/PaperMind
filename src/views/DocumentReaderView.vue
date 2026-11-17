@@ -122,10 +122,14 @@ async function onSelection(selection: DocumentSelection) {
   if (generation === routeGeneration.value) chatPanel.value?.addContext(selection.text)
 }
 async function loadSource(generation: number) {
-  const document = entry.value
-  if (!document) return
-  const url = await window.db.document.sourceUrl(document.id)
-  if (generation !== routeGeneration.value) return
+  const initial = entry.value
+  if (!initial) return
+  const { id, type, sourceHash, sourceSize } = initial
+  const url = await window.db.document.sourceUrl(id)
+  if (generation !== routeGeneration.value || documentId.value !== id) return
+  // Source identity is fixed across the request; editable metadata must be read after it.
+  const document = documentStore.getDocument(id)
+  if (!document || document.type !== type || document.sourceHash !== sourceHash || document.sourceSize !== sourceSize) return
   if (!url) {
     missingSource.value = true
     fileError.value = '找不到原文件。'
@@ -166,7 +170,7 @@ async function recover(request: { action: Exclude<DocumentRecoveryAction, 'retry
   if (request.action === 'repair') await repairSource()
   else if (request.action === 'open-external') await window.db.document.openSource(documentId.value)
 }
-watch([documentId, () => entry.value?.sourceHash, () => entry.value?.type, () => documentStore.loaded, () => isPdf.value ? chatStore.loaded : true], async () => {
+watch([documentId, () => entry.value?.sourceHash, () => entry.value?.sourceSize, () => entry.value?.type, () => documentStore.loaded, () => isPdf.value ? chatStore.loaded : true], async () => {
   const generation = ++routeGeneration.value
   source.value = null
   repairing.value = false

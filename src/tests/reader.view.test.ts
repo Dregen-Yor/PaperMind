@@ -66,6 +66,39 @@ describe('unified PDF reader route', () => {
     expect(window.db.paper.contentUrl).not.toHaveBeenCalled()
     expect(window.db.paper.readFile).not.toHaveBeenCalled()
   })
+  it('uses current metadata after a delayed source URL and preserves a user status change', async () => {
+    let saved = { ...documents[0], status: 'unread' as LocalDocument['status'] }
+    vi.mocked(window.db.document.list).mockResolvedValue([saved])
+    vi.mocked(window.db.document.update).mockImplementation(async (_id, patch) => {
+      saved = { ...saved, ...patch }
+      return saved
+    })
+    let finish!: (url: string) => void
+    vi.mocked(window.db.document.sourceUrl).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const { store } = await open()
+    await store.updateDocument('a', { title: 'Current title', status: 'done' })
+    finish('papermind-document://a/source')
+    await flushPromises()
+    expect.soft(wrapper!.findComponent(DocumentReaderShell).props('document')).toMatchObject({ id: 'a', title: 'Current title', sourceHash: 'a'.repeat(64) })
+    expect.soft(store.getDocument('a')?.status).toBe('done')
+    expect(window.db.document.update).toHaveBeenCalledExactlyOnceWith('a', { title: 'Current title', status: 'done' })
+  })
+  it('never publishes a pending source URL after the same document source hash is replaced', async () => {
+    const pending: Array<(url: string) => void> = []
+    vi.mocked(window.db.document.sourceUrl).mockImplementation(() => new Promise(resolve => { pending.push(resolve) }))
+    const { store } = await open()
+    store.acceptDocument({ ...documents[0], title: 'Replacement', sourceHash: 'c'.repeat(64), sourceSize: 200 })
+    await flushPromises()
+    expect(pending).toHaveLength(2)
+    pending[0]('papermind-document://a/source?revision=old')
+    await flushPromises()
+    expect(wrapper!.findComponent(DocumentReaderShell).props('document')).toBeNull()
+    expect(wrapper!.findComponent(PdfViewer).exists()).toBe(false)
+    pending[1]('papermind-document://a/source?revision=current')
+    await flushPromises()
+    expect(wrapper!.findComponent(DocumentReaderShell).props('document')).toMatchObject({ title: 'Replacement', sourceHash: 'c'.repeat(64), sourceSize: 200, sourceUrl: 'papermind-document://a/source?revision=current' })
+    expect(wrapper!.findComponent(PdfViewer).props('src')).toBe('papermind-document://a/source?revision=current')
+  })
   it('waits for the conversation store before enabling PDF selection', async () => {
     const { chats } = await open('/library/a', chats => { chats.loaded = false })
     expect(wrapper!.findComponent(PdfViewer).exists()).toBe(false)

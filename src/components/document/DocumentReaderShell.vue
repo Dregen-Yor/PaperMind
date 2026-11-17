@@ -239,11 +239,13 @@ async function switchPane(pane: 'content' | 'extensions') {
   if (state.value.generation === generation) (pane === 'content' ? contentPane.value : extensionPane.value)?.focus({ preventScroll: true })
 }
 async function go(location: DocumentLocation) {
+  if (state.value.phase !== 'ready') return
   const generation = state.value.generation
-  if (await navigate(location) && generation === state.value.generation) {
-    panel.value = null
-    await switchPane('content')
-  }
+  panel.value = null
+  // PDF scroll coordinates require the mobile content pane to have layout first.
+  await switchPane('content')
+  if (generation !== state.value.generation) return
+  await navigate(location)
 }
 async function changeZoom(delta: number) {
   const generation = state.value.generation

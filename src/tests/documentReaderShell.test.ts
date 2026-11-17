@@ -481,6 +481,19 @@ describe('capability-driven reader shell', () => {
     expect(adapter.dispose).not.toHaveBeenCalled()
   })
 
+  it('does not navigate a replacement generation while revealing the content pane', async () => {
+    const adapter = renderer({ capabilities: { qa: true } })
+    const wrapper = shell({ document: source('old'), registry: registry(adapter.component) }, { qa: '<button>Ask</button>' })
+    await flushPromises()
+    await wrapper.get('[data-action="show-extensions"]').trigger('click')
+    const pending = wrapper.vm.navigate({ position: { mode: 'flow', scrollRatio: 0.8 } })
+    await wrapper.setProps({ document: source('new') })
+    await pending
+    await flushPromises()
+    expect(adapter.navigate).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('content:new')
+  })
+
   it('keeps the initializing content laid out when an extension is requested before ready', async () => {
     const loading = deferred()
     const adapter = renderer({ load: () => loading.promise, capabilities: { qa: true } })
