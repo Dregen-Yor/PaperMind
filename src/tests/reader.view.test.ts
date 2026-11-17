@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, reactive } from 'vue'
@@ -36,7 +37,7 @@ beforeEach(() => {
   vi.mocked(window.db.document.sourceUrl).mockImplementation(async id => `papermind-document://${id}/source`)
   vi.mocked(window.db.document.get).mockImplementation(async id => documents.find(row => row.id === id) ?? null)
 })
-afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.restoreAllMocks() })
+afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.restoreAllMocks(); vi.unstubAllGlobals() })
 async function open(path = '/library/a', configure?: (chats: ReturnType<typeof useChatStore>, store: ReturnType<typeof useDocumentStore>) => void) {
   const pinia = createPinia()
   const chats = useChatStore(pinia), store = useDocumentStore(pinia)
@@ -268,5 +269,30 @@ describe('unified PDF reader route', () => {
     await wrapper!.get('[aria-label="适合宽度"]').trigger('click'); await flushPromises()
     expect(pdf.fitToWidth).toHaveBeenCalled()
     expect(wrapper!.findAll('[aria-label="文档阅读工具"]')).toHaveLength(1)
+  })
+})
+
+
+describe('Markdown route registration', () => {
+  it('opens Markdown without PDF intelligence and retires it when navigating to PDF', async () => {
+    const text = '# Local document\n\nReadable without a provider.'
+    const row = { ...documents[0], id: 'md', type: 'markdown' as const, sourceName: 'note.md', sourceHash: createHash('sha256').update(text).digest('hex'), sourceSize: Buffer.byteLength(text) }
+    vi.mocked(window.db.document.list).mockResolvedValue([row, documents[1]])
+    vi.mocked(window.db.document.resources).mockResolvedValue([])
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(text)))
+    const { router, chats } = await open('/library/md', chats => { chats.loaded = false })
+    await vi.waitFor(() => expect(wrapper!.find('article h1').text()).toBe('Local document'))
+    expect(wrapper!.find('[data-action="typography"]').exists()).toBe(true)
+    expect(wrapper!.find('[data-reader-extensions]').exists()).toBe(false)
+    expect(wrapper!.findComponent(PdfViewer).exists()).toBe(false)
+    expect(window.db.docling.convert).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
+    chats.loaded = true
+    await router.push('/library/b')
+    await flushPromises()
+    await vi.waitFor(() => expect(wrapper!.findComponent(PdfViewer).exists()).toBe(true))
+    expect(wrapper!.find('article').exists()).toBe(false)
+    expect(wrapper!.find('[data-action="typography"]').exists()).toBe(false)
+    expect(wrapper!.find('[data-reader-extensions]').exists()).toBe(true)
   })
 })

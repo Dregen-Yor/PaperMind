@@ -54,6 +54,7 @@
           </template>
           <div v-if="panel === 'typography'" class="typography-controls">
             <label>正文字号<input ref="fontInput" v-model.number="fontSize" type="range" min="12" max="28" aria-label="正文字号" @input="applyTypography" /></label>
+            <label>正文宽度<input v-model.number="contentWidth" type="range" min="52" max="92" step="2" aria-label="正文宽度" @input="applyTypography" /></label>
             <label>正文行距<input v-model.number="lineHeight" type="range" min="1.2" max="2.4" step="0.1" aria-label="正文行距" @input="applyTypography" /></label>
           </div>
         </div>
@@ -129,6 +130,7 @@ const pageInput = ref('1')
 const pageInputError = ref('')
 const fontSize = ref(16)
 const lineHeight = ref(1.7)
+const contentWidth = ref(76)
 const mobilePane = ref<'content' | 'extensions'>('content')
 const extensionLabels = computed(() => ({ qa: props.document?.type === 'pdf' ? '论文问答' : '文档问答', summary: props.document?.type === 'pdf' ? '论文摘要' : '文档摘要', notes: '阅读笔记' }))
 const formatLabels = { pdf: 'PDF', docx: 'DOCX', markdown: 'Markdown' }
@@ -193,6 +195,7 @@ watch(() => state.value.generation, () => {
   pageInputError.value = ''
   fontSize.value = 16
   lineHeight.value = 1.7
+  contentWidth.value = 76
   mobilePane.value = 'content'
 }, { flush: 'sync' })
 watch(() => state.value.phase, async phase => {
@@ -253,7 +256,7 @@ async function changeZoom(delta: number) {
   if (await setZoom(next) && generation === state.value.generation) zoom.value = next
 }
 function applyTypography() {
-  void setTypography({ fontSize: fontSize.value, lineHeight: lineHeight.value })
+  void setTypography({ fontSize: fontSize.value, lineHeight: lineHeight.value, contentWidth: contentWidth.value })
 }
 function recover(action: DocumentRecoveryAction) {
   if (action === 'retry') {

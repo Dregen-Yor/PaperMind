@@ -21,6 +21,8 @@ export interface DocumentSearchResult {
 export interface DocumentTypography {
   fontSize: number
   lineHeight: number
+  /** Maximum readable width in ch; flow renderers may support this optional setting. */
+  contentWidth?: number
 }
 
 export interface DocumentRendererContext {

@@ -70,7 +70,10 @@ const repairing = ref(false)
 const fileError = ref('')
 const canRepair = computed(() => /^[a-f0-9]{64}$/i.test(entry.value?.sourceHash ?? ''))
 const routeGeneration = ref(0)
-const registry = createDocumentRendererRegistry([{ type: 'pdf', load: () => import('../components/document/PdfDocumentRenderer.vue') }])
+const registry = createDocumentRendererRegistry([
+  { type: 'pdf', load: () => import('../components/document/PdfDocumentRenderer.vue') },
+  { type: 'markdown', load: () => import('../components/document/MarkdownDocumentRenderer.vue') },
+])
 const activeConversationId = ref('')
 const conversations = computed(() => chatStore.conversations.filter(conversation => isPdf.value && conversation.paperIds.includes(documentId.value)))
 const activeConversation = computed(() => conversations.value.find(conversation => conversation.id === activeConversationId.value) ?? null)
