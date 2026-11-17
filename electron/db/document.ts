@@ -36,6 +36,14 @@ export function createDocumentRepository(db: Database.Database) {
       const row = db.prepare(`SELECT ${columns} FROM documents WHERE id=?`).get(id) as StoredDocument | undefined
       return row ? decode(row) : null
     },
+    getByProtocolHost(host: string) {
+      identifier(host)
+      // Standard protocol hosts are lowercase; retain the original DB/file ID.
+      // Refuse ambiguous legacy/corrupt rows instead of preferring an exact alias.
+      const rows = db.prepare(`SELECT ${columns} FROM documents WHERE lower(id)=? LIMIT 2`)
+        .all(host.toLowerCase()) as StoredDocument[]
+      return rows.length === 1 ? decode(rows[0]) : null
+    },
     create(document: LocalDocument) {
       identifier(document.id)
       requireKnowledgeBase(document.knowledgeBaseId)

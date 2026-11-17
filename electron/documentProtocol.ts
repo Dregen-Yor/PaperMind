@@ -12,15 +12,15 @@ const sourceMime: Record<LocalDocumentType, string> = {
 export function documentSourceUrl(id: string) {
   if (typeof id !== 'string') throw new Error('文档 ID 无效')
   validateDocumentId(id)
-  return `papermind-document://${id}/source`
+  return `papermind-document://${id.toLowerCase()}/source`
 }
 function parseUrl(input: string) {
   const url = new URL(input)
   if (url.protocol !== 'papermind-document:' || url.port || url.username || url.password || url.search || url.hash) return null
   validateDocumentId(url.hostname)
-  if (url.pathname === '/source') return { id: url.hostname }
+  if (url.pathname === '/source') return { host: url.hostname.toLowerCase() }
   const match = /^\/resources\/([A-Za-z0-9_-]{1,200})$/.exec(url.pathname)
-  return match ? { id: url.hostname, resourceId: match[1] } : null
+  return match ? { host: url.hostname.toLowerCase(), resourceId: match[1] } : null
 }
 function byteRange(value: string | null, size: number): { start: number; end: number } | null | false {
   if (value === null) return null
@@ -60,14 +60,14 @@ export async function serveDocumentRequest(request: Request, repository: Documen
       headers.set('Allow', 'GET, HEAD, OPTIONS')
       return new Response(null, { status: 405, headers })
     }
-    const document = repository.get(target.id)
-    if (!document || document.id !== target.id) return new Response('Document not found', { status: 404, headers })
+    const document = repository.getByProtocolHost(target.host)
+    if (!document || document.id.toLowerCase() !== target.host) return new Response('Document not found', { status: 404, headers })
     let path: string
     let mime: string
     if (target.resourceId) {
-      const resource = repository.getResource(target.id, target.resourceId)
-      if (!resource || resource.documentId !== target.id || resource.id !== target.resourceId) return new Response('Resource not found', { status: 404, headers })
-      path = documentResourcePath(root, target.id, resource.id, resource.mime)
+      const resource = repository.getResource(document.id, target.resourceId)
+      if (!resource || resource.documentId !== document.id || resource.id !== target.resourceId) return new Response('Resource not found', { status: 404, headers })
+      path = documentResourcePath(root, document.id, resource.id, resource.mime)
       mime = resource.mime
     } else {
       path = documentSourcePath(root, document)

@@ -191,3 +191,22 @@ it('isolates malformed selections and suppresses dependency preflight errors', a
   files: createDocumentFiles(db, root), root, selectFiles: async () => [path], openPath, openExternal })
   await expect(hostile.importSelected([path], 'kb')).rejects.toThrow('无法访问文档')
 })
+it('rejects high-bit bytes that ASCII decoding disguises as a PDF signature', async () => {
+  selected = [fixture('disguised.pdf', Buffer.from([0xa5, 0xd0, 0xc4, 0xc6, 0xad, 0xb1, 0xae, 0xb7]))]
+  expect(await importer.selectAndImport('kb')).toMatchObject([{ success: false, error: { code: 'INVALID_SIGNATURE' } }])
+  expect(repo.list()).toEqual([])
+})
+it('rejects high-bit PDF signature corruption when validating staged bytes', async () => {
+  selected = [fixture('paper.pdf', pdf)]
+  const original = fs.writeFileSync
+  const spy = vi.spyOn(fs, 'writeFileSync').mockImplementation((path, data, options) => {
+    const bytes = String(path).includes('.document-file-transactions') && String(path).endsWith('source.pdf')
+      ? Buffer.from([0xa5, 0xd0, 0xc4, 0xc6, 0xad, 0xb1, 0xae, 0xb7]) : data
+    return original(path, bytes, options)
+  })
+  try {
+    expect(await importer.selectAndImport('kb')).toMatchObject([{ success: false, error: { code: 'INVALID_SIGNATURE' } }])
+    expect(repo.list()).toEqual([])
+    expect(fs.readdirSync(root)).toEqual([])
+  } finally { spy.mockRestore() }
+})

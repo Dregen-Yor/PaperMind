@@ -44,7 +44,8 @@ function sourceType(name: string): LocalDocumentType {
 }
 function validateBytes(bytes: Buffer, type: LocalDocumentType, limit: number) {
   if (bytes.length > limit) throw new BoundaryError('SIZE_LIMIT_EXCEEDED')
-  if (type === 'pdf' && !bytes.subarray(0, 1024).toString('ascii').match(/%PDF-\d\.\d/)) throw new BoundaryError('INVALID_SIGNATURE')
+  // Latin-1 preserves all byte values; ASCII decoding masks the high bit.
+  if (type === 'pdf' && !bytes.subarray(0, 1024).toString('latin1').match(/%PDF-\d\.\d/)) throw new BoundaryError('INVALID_SIGNATURE')
   // Deep ZIP/XML preflight belongs to the DOCX renderer boundary (Task 11).
   if (type === 'docx' && !bytes.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 3, 4]))) throw new BoundaryError('INVALID_SIGNATURE')
   if (type === 'markdown') {

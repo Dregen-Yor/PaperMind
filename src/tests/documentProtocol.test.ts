@@ -7,16 +7,14 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { DOCUMENT_SCHEMA } from '../../electron/db/schema'
 import { createDocumentRepository } from '../../electron/db/document'
 import { createDocumentFiles, sourceHash } from '../../electron/documentFiles'
-import { serveDocumentRequest } from '../../electron/documentProtocol'
+import { documentSourceUrl, serveDocumentRequest } from '../../electron/documentProtocol'
 let db: Database.Database
 let dir: string
 let root: string
 let repo: ReturnType<typeof createDocumentRepository>
 const source = Buffer.from('%PDF-1.7\nHello world')
 const request = (path = 'doc-a/source', headers?: HeadersInit, method = 'GET') => {
-  const value = new Request('papermind-document://doc-a/source', { headers, method })
-  Object.defineProperty(value, 'url', { value: `papermind-document://${path}` })
-  return value
+  return new Request(`papermind-document://${path}`, { headers, method })
 }
 beforeEach(() => {
   dir = fs.mkdtempSync(join(tmpdir(), 'document-protocol-'))
@@ -68,7 +66,7 @@ it('serves HEAD without a body, rejects writes and supports CORS range preflight
   expect((await serveDocumentRequest(request('doc-a/source', undefined, 'POST'), repo, root)).status).toBe(405)
   expect((await serveDocumentRequest(request('doc-a/source', undefined, 'OPTIONS'), repo, root)).status).toBe(204)
 })
-it.each(['doc-a/source?path=/secret', 'user:password@doc-a/source', 'doc-a:90/source', 'doc-a/resources/%2e%2e%2fsource', 'doc-a/source/extra', 'doc-a/source#secret'])('rejects noncanonical URLs %s', async path => {
+it.each(['doc-a/source?path=/secret', 'doc-a:90/source', 'doc-a/resources/%2e%2e%2fsource', 'doc-a/source/extra', 'doc-a/source#secret'])('rejects noncanonical URLs %s', async path => {
   expect((await serveDocumentRequest(request(path), repo, root)).status).toBe(404)
 })
 it('rejects file and ancestor symlinks and returns safe errors from hostile repositories', async () => {
@@ -79,7 +77,7 @@ it('rejects file and ancestor symlinks and returns safe errors from hostile repo
   fs.rmSync(join(root, 'doc-a'), { recursive: true })
   fs.symlinkSync(join(root, 'doc-b'), join(root, 'doc-a'))
   expect((await serveDocumentRequest(request(), repo, root)).status).toBe(404)
-  const hostile = { ...repo, get: () => { throw new Error('/secret/token PDF fragment') } }
+  const hostile = { ...repo, getByProtocolHost: () => { throw new Error('/secret/token PDF fragment') } }
   const response = await serveDocumentRequest(request(), hostile, root)
   expect(response.status).toBe(404)
   expect(await response.text()).not.toMatch(/secret|token|fragment|Error/)
@@ -108,4 +106,54 @@ it('rejects unsafe resource MIME and returns fixed MIME for every source type', 
     expect(response.headers.get('Content-Type')).toBe(mime)
     await response.body?.cancel()
   }
+})
+
+// Node does not register Electron custom schemes as standard. Parse the
+// authority with a standard WHATWG URL to model Electron host canonicalization,
+// then pass an actual custom-scheme Request without overriding its url property.
+function canonicalRequest(id: string, path: string) {
+  const standard = new URL(`https://${id}${path}`)
+  expect(standard.hostname).toBe(id.toLowerCase())
+  return new Request(`papermind-document://${standard.host}${standard.pathname}`)
+}
+function addLegacyDocument() {
+  const id = 'Legacy-Doc_7'
+  const files = createDocumentFiles(db, root)
+  files.run([{ id, type: 'pdf', data: source,
+    resources: [{ id: 'Image-A', mime: 'image/png', data: Buffer.from('legacy image') }] }], () => {
+    repo.create({ ...repo.get('doc-a')!, id })
+    db.prepare('INSERT INTO document_resources VALUES (?,?,?,?,?,?)')
+      .run('Image-A', id, 'image.png', 'image/png', sourceHash(Buffer.from('legacy image')), 12)
+  })
+  return id
+}
+it('serves uppercase legacy source and resource IDs through genuinely canonicalized hosts', async () => {
+  const id = addLegacyDocument()
+  const sourceResponse = await serveDocumentRequest(canonicalRequest(id, '/source'), repo, root)
+  expect(sourceResponse.status).toBe(200)
+  expect(await sourceResponse.text()).toBe(source.toString())
+  const resourceResponse = await serveDocumentRequest(canonicalRequest(id, '/resources/Image-A'), repo, root)
+  expect(resourceResponse.status).toBe(200)
+  expect(await resourceResponse.text()).toBe('legacy image')
+  expect(repo.get(id)?.id).toBe(id)
+  expect(repo.get(id.toLowerCase())).toBeNull()
+  expect(documentSourceUrl(id)).toBe('papermind-document://legacy-doc_7/source')
+  const generated = await serveDocumentRequest(new Request(documentSourceUrl(id)), repo, root)
+  expect(generated.status).toBe(200)
+  await generated.body?.cancel()
+})
+it('rejects attempted aliases and refuses both ambiguous and unknown protocol hosts', async () => {
+  const id = addLegacyDocument()
+  expect(() => repo.create({ ...repo.get(id)!, id: id.toLowerCase() })).toThrow('文档 ID 已存在')
+  db.prepare(`INSERT INTO documents SELECT lower(id), knowledge_base_id, type, title, creators,
+    description, year, tags, status, source_name, source_hash, source_size, added_at, updated_at
+    FROM documents WHERE id=?`).run(id)
+  for (const path of ['/source', '/resources/Image-A']) {
+    expect((await serveDocumentRequest(canonicalRequest(id, path), repo, root)).status).toBe(404)
+    expect((await serveDocumentRequest(canonicalRequest('Unknown-Doc', path), repo, root)).status).toBe(404)
+  }
+  expect((await serveDocumentRequest(new Request(`papermind-document://${id}/source`), repo, root)).status).toBe(404)
+})
+it('rejects credential-bearing source URLs at the native Request boundary', () => {
+  expect(() => new Request('papermind-document://user:password@doc-a/source')).toThrow()
 })

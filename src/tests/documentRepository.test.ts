@@ -43,3 +43,17 @@ it('scopes registered resources to their owning document', () => {
   expect(repo.getResource('doc-a', 'image')).toBeNull()
   expect(repo.getResource('doc-b', 'image')?.mime).toBe('image/png')
 })
+it('resolves a canonical protocol host to its unique original ID without weakening exact-ID lookups', () => {
+  const repo = createDocumentRepository(db)
+  repo.create(document('Legacy-Doc'))
+  expect(repo.getByProtocolHost('legacy-doc')?.id).toBe('Legacy-Doc')
+  expect(repo.get('legacy-doc')).toBeNull()
+  expect(repo.getByProtocolHost('missing')).toBeNull()
+  expect(() => repo.getByProtocolHost('../legacy-doc')).toThrow()
+  expect(() => repo.create(document('legacy-doc'))).toThrow('文档 ID 已存在')
+  db.prepare(`INSERT INTO documents SELECT 'legacy-doc', knowledge_base_id, type, title, creators,
+    description, year, tags, status, source_name, source_hash, source_size, added_at, updated_at
+    FROM documents WHERE id='Legacy-Doc'`).run()
+  expect(repo.getByProtocolHost('legacy-doc')).toBeNull()
+  expect(repo.getByProtocolHost('Legacy-Doc')).toBeNull()
+})
