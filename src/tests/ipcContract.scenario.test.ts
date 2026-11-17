@@ -77,7 +77,7 @@ describe('same backup import task before and after IPC boundary changes', () => 
       runStatusPreserved: importedMessage?.runStatus === 'cancelled',
       malformedRejected,
       outsideWrite: existsSync(join(appPath.userData, 'escape.pdf')),
-      previousPaperRetained: second.papers.some((paper: { id: string }) => paper.id === 'paper-1'),
+      previousPaperRetained: second.documents.some((paper: { id: string }) => paper.id === 'paper-1'),
     }
     console.log(`IPC_CONTRACT_RESULT=${JSON.stringify(result)}`)
     expect(result).toEqual({
@@ -97,7 +97,10 @@ describe('same backup import task before and after IPC boundary changes', () => 
         capturedAt: 9, byteLength: Buffer.byteLength(html, 'utf8'),
         contentHash: createHash('sha256').update(html).digest('hex') },
     })
+    const snapshotId = getWebQaRepository().exportBackup().snapshots[0].id
+    expect(getWebQaRepository().getPreview(snapshotId)?.preview.blocks.length).toBeGreaterThan(0)
     const saved = exportAll()
+    expect(saved.webQa).toEqual(getWebQaRepository().exportBackup())
     expect(saved.webQa.pages).toHaveLength(1)
     expect(saved.webQa.snapshots[0].pageId).toBe(saved.webQa.pages[0].id)
     clearAll()
@@ -123,7 +126,7 @@ describe('same backup import task before and after IPC boundary changes', () => 
     } }
     expect(() => importAll(bad)).toThrow()
     expect(existsSync(join(appPath.userData, 'papers', 'docling-paper.pdf'))).toBe(false)
-    expect(exportAll().papers.some((paper: { id: string }) => paper.id === 'paper-1')).toBe(true)
+    expect(exportAll().documents.some((paper: { id: string }) => paper.id === 'paper-1')).toBe(true)
   })
 
   it('rejects an incomplete paper before writing its PDF', () => {
@@ -194,7 +197,7 @@ describe('same backup import task before and after IPC boundary changes', () => 
   })
 
   it('rejects a blocked PDF destination before replacing database rows', () => {
-    const before = exportAll().papers.map((paper: { id: string }) => paper.id)
+    const before = exportAll().documents.map((paper: { id: string }) => paper.id)
     mkdirSync(join(appPath.userData, 'documents', 'blocked-paper', 'source.pdf'), { recursive: true })
     expect(() => importAll(backup('blocked-paper'))).toThrow()
     const direct = new Database(join(appPath.userData, 'papermind.db'))

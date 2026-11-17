@@ -60,6 +60,17 @@ describe('backup recovery consent and unsaved settings', () => {
     expect(wrapper!.get('[data-test="restore-preview"]').text()).toContain('1 篇缺少 PDF')
     expect(window.db.data.import).not.toHaveBeenCalled()
   })
+  it('previews and submits v2 document backups through the same restore flow', async () => {
+    await setup()
+    const v2 = { version: 2, knowledgeBases: [], documents: [{ id: 'notes', type: 'markdown', sourceData: 'Iw==' }],
+      resources: [], conversations: [], highlights: [], settings: [] }
+    await choose(v2)
+    expect(wrapper!.find('[data-test="restore-preview"]').exists()).toBe(true)
+    expect(window.db.data.import).not.toHaveBeenCalled()
+    await wrapper!.get('[data-test="restore-confirm"]').trigger('click')
+    await flushPromises()
+    expect(window.db.data.import).toHaveBeenCalledWith(v2)
+  })
   it('does not replace data when the user cancels exporting a safety copy', async () => {
     await setup()
     vi.mocked(window.db.data.exportFile).mockResolvedValueOnce({ canceled: true })

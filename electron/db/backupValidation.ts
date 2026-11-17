@@ -1,3 +1,9 @@
+import type { BackupDocument, BackupRow, DocumentBackupV2 } from '../../src/types/backup'
+import { validateDocumentId } from '../../src/utils/documentValidation'
+import { normalizeLegacyDocumentReferences } from '../../src/utils/sourceRef'
+import { isParsedDocument, MAX_IMAGE_BYTES, ASSET_ID_PATTERN } from '../../src/utils/doclingDocument'
+import { documentResourceExtension } from '../documentFiles'
+import { imageIdentity } from './docling'
 import { isSafePaperId } from '../paperProtocol'
 import { createHash } from 'crypto'
 import type { PaperCreateInput } from '../../src/types/ipcContract'
@@ -42,10 +48,6 @@ function optionalString(value: unknown, detail: string) {
 function paperId(value: unknown, detail: string): string {
   if (!isSafePaperId(value)) invalid(detail)
   return value
-}
-
-function alias(row: Record<string, unknown>, snake: string, camel: string): unknown {
-  return row[snake] ?? row[camel]
 }
 
 function uniqueId(value: string, seen: Set<string>, detail: string) {
@@ -276,89 +278,285 @@ export function validateChatMessagePatch(value: unknown): asserts value is ChatM
   if (patch.runStatus !== undefined && !runStatuses.has(patch.runStatus as string)) invalid('运行状态')
 }
 
-/** Check the untrusted version-1 backup before importAll writes files or rows. */
-export function validateBackupInput(value: unknown): void {
-  const data = object(value, '顶层对象')
-  if (data.version !== 1) throw new Error('不支持的备份文件格式（version 必须为 1）')
-  if (data.webQa !== undefined) validateWebQaBackup(data.webQa)
+// The aggregate budget includes decoded sources/resources plus other UTF-8 payloads.
+// Bound the envelope before allocating decoded buffers or touching managed storage.
+export const MAX_BACKUP_BYTES = 1024 * 1024 * 1024
+const sourceLimits = { pdf: 256 * 1024 * 1024, docx: 64 * 1024 * 1024, markdown: 16 * 1024 * 1024 }
 
-  const bases = entries(data.knowledgeBases, 'knowledgeBases')
+function checkBudget(input: unknown) {
+  let total = 0
+  let nodes = 0
+  const charge = (amount: number) => {
+    if (!Number.isSafeInteger(amount) || amount < 0 || amount > MAX_BACKUP_BYTES - total) invalid('总大小超过 1 GiB')
+    total += amount
+  }
+  const decodedSize = (encoded: string) => Math.floor(encoded.length * 3 / 4) - (encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0)
+  const pending: Array<{ value: unknown; key: string; depth: number }> = [{ value: input, key: '', depth: 0 }]
+  while (pending.length) {
+    const { value, key, depth } = pending.pop()!
+    if (++nodes > 1_000_000 || depth > 128) invalid('备份结构超过限制')
+    if (typeof value === 'string') {
+      if (['sourceData', 'fileData', 'archiveMhtml', 'visualPdf'].includes(key)) charge(decodedSize(value))
+      else if (key === 'data') {
+        const header = /^data:[a-zA-Z0-9/+.-]+;base64,/.exec(value)
+        charge(decodedSize(header ? value.slice(header[0].length) : value))
+      } else charge(Buffer.byteLength(value))
+    } else if (value && typeof value === 'object') {
+      for (const [key, child] of Object.entries(value)) {
+        charge(Buffer.byteLength(key))
+        pending.push({ value: child, key, depth: depth + 1 })
+      }
+    }
+  }
+}
+function id(value: unknown, detail: string): string {
+  const result = string(value, detail)
+  try { validateDocumentId(result) } catch { invalid(detail) }
+  return result
+}
+function integer(value: unknown, detail: string, fallback?: number): number {
+  if (value === undefined && fallback !== undefined) return fallback
+  if (!Number.isSafeInteger(value) || Number(value) < 0) invalid(detail)
+  return Number(value)
+}
+function strings(value: unknown, detail: string): string[] {
+  if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) invalid(detail)
+  return value
+}
+function hash(value: unknown, detail: string): string {
+  if (typeof value !== 'string' || !/^[a-fA-F0-9]{64}$/.test(value)) invalid(detail)
+  return value.toLowerCase()
+}
+function bytes(value: unknown, detail: string, limit: number): Buffer {
+  const encoded = text(value, detail)
+  if (encoded.length > Math.ceil(limit / 3) * 4 || encoded.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) invalid(detail)
+  const decoded = Buffer.from(encoded, 'base64')
+  if (decoded.length > limit || decoded.toString('base64') !== encoded) invalid(detail)
+  return decoded
+}
+function displayName(value: unknown): string {
+  // Legacy source names could accidentally contain an absolute local path.
+  return text(value, '文档源文件名').split(/[\\/]/).pop()!
+}
+function relationId(row: BackupRow, detail: string): string {
+  const values = [row.document_id, row.documentId, row.paper_id, row.paperId].filter(value => value !== undefined)
+  const first = id(values[0], detail)
+  for (const value of values) if (id(value, detail) !== first) invalid(`${detail} 冲突`)
+  return first
+}
+function json(value: unknown, detail: string): unknown {
+  try { return JSON.parse(text(value, detail)) } catch { invalid(detail) }
+}
+function references(value: unknown, documentIds: Set<string>) {
+  if (Array.isArray(value)) { for (const child of value) references(child, documentIds); return }
+  if (!value || typeof value !== 'object') return
+  for (const [key, child] of Object.entries(value)) {
+    if (key === 'documentId') {
+      if (!documentIds.has(id(child, '文档引用 ID'))) invalid('文档引用不存在')
+    } else if (key === 'documentIds') {
+      for (const item of strings(child, '文档引用列表')) if (!documentIds.has(id(item, '文档引用 ID'))) invalid('文档引用不存在')
+    } else references(child, documentIds)
+  }
+}
+
+/** Validate and copy into one canonical, portable envelope before any restore write. */
+export function normalizeBackupToDocuments(input: unknown): DocumentBackupV2 {
+  const data = object(input, '顶层对象')
+  if (data.version !== 1 && data.version !== 2) throw new Error('不支持的备份文件格式（version 必须为 1 或 2）')
+  checkBudget(data)
+  const legacy = data.version === 1
+  if (!legacy) {
+    for (const field of ['knowledgeBases', 'documents', 'resources']) if (!Array.isArray(data[field])) invalid(field)
+  }
+  const now = Date.now()
   const baseIds = new Set<string>()
-  for (const base of bases) {
-    uniqueId(string(base.id, '知识库 ID'), baseIds, '知识库 ID')
-    text(base.name, '知识库名称')
-  }
-
-  const papers = entries(data.papers, 'papers')
-  const paperIds = new Set<string>()
-  for (const paper of papers) {
-    uniqueId(paperId(paper.id, '论文 ID'), paperIds, '论文 ID')
-    const baseId = string(paper.knowledgeBaseId, '论文知识库 ID')
-    if (!baseIds.has(baseId)) invalid('论文引用了不存在的知识库')
-    optionalString(paper.title, '论文标题')
-    optionalString(paper.fileName, '论文文件名')
-    if (paper.fileData !== undefined && paper.fileData !== null) {
-      const fileData = string(paper.fileData, 'PDF 内容')
-      if (fileData.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(fileData)) invalid('PDF 内容不是有效的 base64')
+  const knowledgeBases = entries(data.knowledgeBases, 'knowledgeBases').map(row => {
+    const baseId = id(row.id, '知识库 ID')
+    uniqueId(baseId, baseIds, '知识库 ID')
+    return { id: baseId, name: text(row.name, '知识库名称'), description: text(row.description ?? '', '知识库说明'),
+      color: text(row.color ?? '#3db8a0', '知识库颜色'), createdAt: integer(row.createdAt ?? row.created_at, '知识库时间', now) }
+  })
+  const documentIds = new Set<string>()
+  const fileIds = new Set<string>()
+  const documents: BackupDocument[] = entries(legacy ? data.papers : data.documents, 'documents').map(row => {
+    const documentId = id(row.id, '文档 ID')
+    uniqueId(documentId, documentIds, '文档 ID')
+    uniqueId(documentId.toLowerCase(), fileIds, '文档路径')
+    const type = legacy ? 'pdf' : row.type
+    if (type !== 'pdf' && type !== 'docx' && type !== 'markdown') invalid('文档类型')
+    const knowledgeBaseId = id(row.knowledgeBaseId, '文档知识库 ID')
+    if (!baseIds.has(knowledgeBaseId)) invalid('文档引用了不存在的知识库')
+    const sourceData = legacy ? row.fileData ?? null : row.sourceData
+    const sourceBytes = sourceData === null ? null : bytes(sourceData, '文档源文件内容', sourceLimits[type])
+    const givenHash = legacy ? row.fileHash : row.sourceHash
+    const computed = sourceBytes ? createHash('sha256').update(sourceBytes).digest('hex') : ''
+    const sourceHash = givenHash === undefined || givenHash === '' ? computed : hash(givenHash, '文档源文件哈希')
+    if ((!legacy && (givenHash === undefined || (givenHash === '' && sourceBytes !== null))) || (sourceBytes && sourceHash !== computed)) invalid('文档源文件哈希不匹配')
+    const sourceSize = legacy ? sourceBytes?.length ?? 0 : integer(row.sourceSize, '文档源文件大小')
+    if (sourceSize > sourceLimits[type] || sourceBytes && sourceBytes.length !== sourceSize || !sourceHash && sourceSize !== 0) invalid('文档源文件大小')
+    if (sourceBytes) {
+      if (type === 'markdown' && (!Buffer.from(sourceBytes.toString('utf8')).equals(sourceBytes) || sourceBytes.includes(0))) invalid('Markdown 源文件编码')
+      if (type === 'pdf' && !sourceBytes.subarray(0, 1024).includes(Buffer.from('%PDF-'))) invalid('PDF 源文件签名')
+      if (type === 'docx' && !sourceBytes.subarray(0, 4).equals(Buffer.from([80, 75, 3, 4]))) invalid('DOCX 源文件签名')
     }
-    for (const key of ['authors', 'tags']) {
-      if (paper[key] !== undefined && (!Array.isArray(paper[key]) || !(paper[key] as unknown[]).every(item => typeof item === 'string'))) invalid(`论文 ${key}`)
-    }
-  }
-
-  const conversations = entries(data.conversations, 'conversations')
-  const snapshots = data.webQa === undefined ? [] : normalizeWebQaBackup(data.webQa).snapshots
-  validateDocumentSummaryBackup(data.documentSummary, paperIds, new Set(snapshots.map(row => row.id)))
+    const status = row.status ?? (legacy ? 'unread' : undefined)
+    if (status !== 'unread' && status !== 'reading' && status !== 'done') invalid('文档状态')
+    const addedAt = integer(row.addedAt, '文档添加时间', legacy ? now : undefined)
+    return { id: documentId, knowledgeBaseId, type, title: text(row.title ?? '', '文档标题'),
+      creators: strings((legacy ? row.authors : row.creators) ?? [], '文档作者'),
+      description: text((legacy ? row.abstract : row.description) ?? '', '文档说明'), year: integer(row.year, '文档年份', 0),
+      tags: strings(row.tags ?? [], '文档标签'), status,
+      sourceName: displayName((legacy ? row.fileName : row.sourceName) ?? ''), sourceHash, sourceSize,
+      sourceData: sourceBytes ? sourceBytes.toString('base64') : null, addedAt, updatedAt: integer(row.updatedAt, '文档更新时间', addedAt) }
+  })
+  const byId = new Map(documents.map(row => [row.id, row]))
+  const resourceIds = new Set<string>()
+  const resourcePaths = new Set<string>()
+  const resourceTotals = new Map<string, number>()
+  const resources = entries(legacy ? undefined : data.resources, 'resources').map(row => {
+    const resourceId = id(row.id, '资源 ID')
+    uniqueId(resourceId.toLowerCase(), resourceIds, '资源 ID')
+    const documentId = id(row.documentId, '资源文档 ID')
+    const owner = byId.get(documentId)
+    if (owner?.type !== 'markdown' || owner.sourceData === null) invalid('资源引用的 Markdown 文档不存在或源文件缺失')
+    const logicalPath = string(row.logicalPath, '资源逻辑路径')
+    if (logicalPath.length > 1024 || /[\\:%?#\u0000-\u001f\u007f]/.test(logicalPath)
+      || logicalPath.split('/').some(part => !part || part === '.' || part === '..' || part.trim() !== part)) invalid('资源逻辑路径')
+    uniqueId(`${documentId.toLowerCase()}/${logicalPath.normalize('NFC').toLowerCase()}`, resourcePaths, '资源逻辑路径')
+    const mime = string(row.mime, '资源 MIME')
+    // The same allowlist also controls the managed filename extension.
+    documentResourceExtension(mime)
+    const decoded = bytes(row.data, '资源内容', MAX_IMAGE_BYTES)
+    const contentHash = hash(row.contentHash, '资源哈希')
+    const byteLength = integer(row.byteLength, '资源大小')
+    if (!decoded.length || decoded.length !== byteLength || createHash('sha256').update(decoded).digest('hex') !== contentHash) invalid('资源哈希或大小不匹配')
+    const signature = mime === 'image/png' ? decoded.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+      : mime === 'image/jpeg' ? decoded[0] === 255 && decoded[1] === 216 && decoded[2] === 255
+        : mime === 'image/gif' ? /^GIF8[79]a$/.test(decoded.toString('ascii', 0, 6))
+          : decoded.toString('ascii', 0, 4) === 'RIFF' && decoded.toString('ascii', 8, 12) === 'WEBP'
+    if (!signature) invalid('资源内容与图片格式不匹配')
+    const total = (resourceTotals.get(documentId) ?? 0) + byteLength
+    if (total > 128 * 1024 * 1024) invalid('Markdown 资源总大小超过 128 MiB')
+    resourceTotals.set(documentId, total)
+    return { id: resourceId, documentId, logicalPath, mime, contentHash, byteLength, data: decoded.toString('base64') }
+  })
   const conversationIds = new Set<string>()
   const messageIds = new Set<string>()
-  for (const conversation of conversations) {
-    uniqueId(string(conversation.id, '会话 ID'), conversationIds, '会话 ID')
-    text(conversation.title, '会话标题')
-    if (conversation.paperIds !== undefined && (!Array.isArray(conversation.paperIds) || !(conversation.paperIds as unknown[]).every(id => typeof id === 'string'))) invalid('会话论文列表')
-    for (const message of entries(conversation.messages, 'messages')) {
-      uniqueId(string(message.id, '消息 ID'), messageIds, '消息 ID')
+  const conversations = entries(data.conversations, 'conversations').map(row => {
+    const conversationId = id(row.id, '会话 ID')
+    uniqueId(conversationId, conversationIds, '会话 ID')
+    const documentList = strings((legacy ? row.paperIds : row.documentIds) ?? [], '会话文档列表')
+    for (const documentId of documentList) if (!documentIds.has(id(documentId, '会话文档 ID'))) invalid('会话文档不存在')
+    const messages = entries(row.messages, 'messages').map(message => {
+      uniqueId(id(message.id, '消息 ID'), messageIds, '消息 ID')
       if (message.role !== 'user' && message.role !== 'assistant') invalid('消息角色')
-      if (typeof message.content !== 'string') invalid('消息内容')
-      if (message.sources !== undefined && !Array.isArray(message.sources)) invalid('消息来源')
       optionalString(message.runId, '运行 ID')
+      if (message.runId) id(message.runId, '运行 ID')
+      if (message.truncated !== undefined && typeof message.truncated !== 'boolean') invalid('消息截断标记')
       if (message.runStatus !== undefined && message.runStatus !== '' && !runStatuses.has(message.runStatus as string)) invalid('运行状态')
-    }
+      const sources = normalizeLegacyDocumentReferences(message.sources ?? [])
+      if (!Array.isArray(sources) || sources.some(item => typeof item !== 'string' && (!item || typeof item !== 'object' || Array.isArray(item)))) invalid('消息来源')
+      references(sources, documentIds)
+      return { id: String(message.id), role: message.role, content: text(message.content, '消息内容'), sources,
+        error: text(message.error ?? '', '消息错误'), truncated: !!message.truncated, context: text(message.context ?? '', '消息上下文'),
+        ...(message.runId ? { runId: String(message.runId) } : {}), ...(message.runStatus ? { runStatus: message.runStatus } : {}),
+        timestamp: integer(message.timestamp, '消息时间', now) }
+    })
+    return { id: conversationId, title: text(row.title, '会话标题'), documentIds: documentList,
+      createdAt: integer(row.createdAt, '会话时间', now), messages }
+  })
+  const relationRows = (value: unknown, detail: string, jsonFields: string[] = []) => {
+    const ids = new Set<string>()
+    return entries(value, detail).map(row => {
+      const documentId = relationId(row, `${detail} 文档 ID`)
+      if (!documentIds.has(documentId)) invalid(`${detail} 引用了不存在的文档`)
+      const { paper_id: _paperId, paperId: _camelPaperId, documentId: _camelDocumentId, ...rest } = row
+      const result: BackupRow = { ...rest, document_id: documentId }
+      uniqueId(detail === 'highlights' ? id(row.id, '批注 ID') : documentId, ids, `${detail} ID`)
+      for (const field of jsonFields) {
+        const camel = field.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase())
+        const value = normalizeLegacyDocumentReferences(json(result[field] ?? result[camel], `${detail}.${field}`))
+        if (!value || typeof value !== 'object' || (['pages_json', 'blocks_json'].includes(field) && !Array.isArray(value))) invalid(`${detail}.${field}`)
+        references(value, documentIds)
+        result[field] = JSON.stringify(value)
+        delete result[camel]
+      }
+      // All SQLite-bound scalar metadata must be validated before staging files.
+      for (const [key, value] of Object.entries(result)) {
+        if (key.endsWith('_at') || key.endsWith('At') || ['page_num', 'pageNum', 'start_offset', 'startOffset', 'end_offset', 'endOffset', 'schema_version', 'schemaVersion', 'pipeline_version', 'pipelineVersion', 'input_tokens', 'inputTokens', 'output_tokens', 'outputTokens', 'build_latency_ms', 'buildLatencyMs'].includes(key)) integer(value, `${detail}.${key}`)
+        else if (key === 'sources') { if (!Array.isArray(value)) invalid(`${detail}.sources`); references(normalizeLegacyDocumentReferences(value), documentIds) }
+        else if (key === 'truncated') { if (value !== 0 && value !== 1 && typeof value !== 'boolean') invalid(`${detail}.truncated`) }
+        else if (typeof value !== 'string') invalid(`${detail}.${key}`)
+      }
+      if (detail === 'highlights') text(row.text, '批注内容')
+      if (detail === 'documentAbstracts') {
+        const content = text(row.content, '摘要内容')
+        if (!content.trim() || content.length > 2_000_000) invalid('摘要内容')
+      }
+      return result
+    })
   }
+  const highlights = relationRows(data.highlights, 'highlights')
+  const documentIndexes = relationRows(legacy ? data.paperIndexes : data.documentIndexes, 'documentIndexes', ['index_json', 'pages_json'])
+  const documentTrees = relationRows(legacy ? data.paperTrees : data.documentTrees, 'documentTrees', ['tree_json', 'blocks_json'])
+  const documentAbstracts = relationRows(legacy ? data.paperAbstracts : data.documentAbstracts, 'documentAbstracts')
+  for (const row of documentAbstracts) {
+    const sources = normalizeLegacyDocumentReferences(row.sources_json === undefined ? row.sources ?? [] : json(row.sources_json, '摘要来源'))
+    if (!Array.isArray(sources)) invalid('摘要来源')
+    references(sources, documentIds)
+    row.sources_json = JSON.stringify(sources)
+    delete row.sources
+  }
+  const settingsIds = new Set<string>()
+  const settings = entries(data.settings, 'settings').map(row => {
+    const key = string(row.key, '设置名称')
+    uniqueId(key, settingsIds, '设置名称')
+    validateSetting(key, row.value)
+    return normalizeSettingForImport({ key, value: String(row.value) })
+  })
+  const webQa = data.webQa === undefined ? { pages: [], snapshots: [], sessions: [], messages: [] } : normalizeWebQaBackup(data.webQa)
+  const summary = data.documentSummary === undefined ? { records: [], assets: [] } : object(data.documentSummary, 'documentSummary')
+  const legacySummary = {
+    records: entries(summary.records, '摘要记录').map(row => ({ ...row, kind: row.kind === 'document' ? 'paper' : row.kind })),
+    assets: entries(summary.assets, '摘要素材').map(row => ({ ...row, kind: row.kind === 'document' ? 'paper' : row.kind })),
+  }
+  validateDocumentSummaryBackup(legacySummary, documentIds, new Set(webQa.snapshots.map(row => row.id)))
+  const documentSummary = {
+    records: legacySummary.records.map(row => ({ ...row, kind: row.kind === 'paper' ? 'document' : row.kind })),
+    assets: legacySummary.assets.map(row => ({ ...row, kind: row.kind === 'paper' ? 'document' : row.kind })),
+  }
+  for (const record of documentSummary.records) if (record.kind === 'document') {
+    const payload = normalizeLegacyDocumentReferences(json(record.payload, '摘要内容'))
+    references(payload, documentIds)
+    record.payload = JSON.stringify(payload)
+  }
+  const doclingInput = data.docling == null ? {} : object(data.docling, 'docling')
+  const assetIds = new Map<string, string>()
+  const docling = { parses: [] as BackupRow[], assets: [] as BackupRow[] }
+  for (const row of entries(doclingInput.assets, 'Docling 素材')) {
+    const documentId = relationId(row, 'Docling 文档 ID')
+    if (!documentIds.has(documentId) || typeof row.data !== 'string' || row.id !== imageIdentity(documentId, row.data)
+      || assetIds.has(String(row.id))) invalid('Docling 素材身份无效')
+    bytes(row.data.slice(row.data.indexOf(',') + 1), 'Docling 素材内容', MAX_IMAGE_BYTES)
+    assetIds.set(String(row.id), documentId)
+    docling.assets.push({ id: row.id, document_id: documentId, data: row.data })
+  }
+  const parseIds = new Set<string>()
+  for (const row of entries(doclingInput.parses, 'Docling 解析')) {
+    const documentId = relationId(row, 'Docling 文档 ID')
+    if (!documentIds.has(documentId)) invalid('Docling 文档不存在')
+    uniqueId(documentId, parseIds, 'Docling 解析')
+    const document = normalizeLegacyDocumentReferences(json(row.document_json, 'Docling 解析内容'))
+    if (!ASSET_ID_PATTERN.test(String(row.source_hash)) || !ASSET_ID_PATTERN.test(String(row.config_hash)) || !isParsedDocument(document)) invalid('Docling 解析内容')
+    for (const item of document.items) for (const image of item.images) if (image.data || !image.assetId || assetIds.get(image.assetId) !== documentId) invalid('Docling 缺少原文素材')
+    references(document, documentIds)
+    docling.parses.push({ document_id: documentId, source_hash: row.source_hash, config_hash: row.config_hash,
+      document_json: JSON.stringify(document), created_at: integer(row.created_at, 'Docling 时间', now) })
+  }
+  return { version: 2, exportedAt: integer(data.exportedAt, '导出时间', now), knowledgeBases, documents, resources,
+    conversations, highlights, documentIndexes, documentTrees, documentAbstracts, docling, documentSummary, webQa, settings } as DocumentBackupV2
+}
 
-  for (const highlight of entries(data.highlights, 'highlights')) {
-    string(highlight.id, '批注 ID')
-    const id = paperId(alias(highlight, 'paper_id', 'paperId'), '批注论文 ID')
-    if (!paperIds.has(id)) invalid('批注引用了不存在的论文')
-    if (typeof highlight.text !== 'string') invalid('批注内容')
-  }
-  for (const index of entries(data.paperIndexes, 'paperIndexes')) {
-    const id = paperId(alias(index, 'paper_id', 'paperId'), '索引论文 ID')
-    if (!paperIds.has(id)) invalid('索引引用了不存在的论文')
-    string(alias(index, 'index_json', 'indexJson'), '索引内容')
-    string(alias(index, 'pages_json', 'pagesJson'), '索引页面内容')
-  }
-  for (const tree of entries(data.paperTrees, 'paperTrees')) {
-    const id = paperId(alias(tree, 'paper_id', 'paperId'), '语义树论文 ID')
-    if (!paperIds.has(id)) invalid('语义树引用了不存在的论文')
-    string(alias(tree, 'tree_json', 'treeJson'), '语义树内容')
-    string(alias(tree, 'blocks_json', 'blocksJson'), '语义树原文块')
-  }
-  for (const report of entries(data.paperAbstracts, 'paperAbstracts')) {
-    const id = paperId(alias(report, 'paper_id', 'paperId'), '摘要论文 ID')
-    if (!paperIds.has(id)) invalid('摘要引用了不存在的论文')
-    string(report.content, '摘要内容')
-  }
-  for (const setting of entries(data.settings, 'settings')) {
-    validateSetting(string(setting.key, '设置项名称'), setting.value)
-  }
-
-  if (data.docling !== undefined && data.docling !== null) {
-    const docling = object(data.docling, 'docling')
-    for (const row of entries(docling.parses, 'docling.parses')) {
-      if (!paperIds.has(paperId(row.paper_id, 'Docling 论文 ID'))) invalid('Docling 缓存引用了不存在的论文')
-    }
-    for (const row of entries(docling.assets, 'docling.assets')) {
-      if (!paperIds.has(paperId(row.paper_id, 'Docling 素材论文 ID'))) invalid('Docling 素材引用了不存在的论文')
-    }
-  }
+export function validateBackupInput(value: unknown): void {
+  normalizeBackupToDocuments(value)
 }

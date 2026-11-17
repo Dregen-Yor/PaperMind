@@ -6,7 +6,33 @@ import type { LocalDocumentType } from '../src/types/document'
 import { validateDocumentId } from '../src/utils/documentValidation'
 
 export type SourceDescriptor = { id: string; type: LocalDocumentType }
-export type DocumentFileChange = SourceDescriptor & { data: Uint8Array | null }
+export type DocumentFileChange = SourceDescriptor & {
+  data: Uint8Array | null
+  resources?: Array<{ id: string; mime: string; data: Uint8Array }>
+}
+
+const RESOURCE_EXTENSIONS: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+}
+
+export function documentResourceExtension(mime: string) {
+  const extension = Object.hasOwn(RESOURCE_EXTENSIONS, mime) ? RESOURCE_EXTENSIONS[mime] : undefined
+  if (!extension) throw new Error('文档资源类型无效')
+  return extension
+}
+
+/** Logical paths never determine a managed filename. */
+export function documentResourcePath(root: string, documentId: string, resourceId: string, mime: string) {
+  validateDocumentId(documentId)
+  validateDocumentId(resourceId)
+  const extension = documentResourceExtension(mime)
+  const path = join(resolve(root), documentId, 'resources', `${resourceId}.${extension}`)
+  if (fileStat(root)) checkedManagedPath(root, path)
+  return path
+}
 
 export function fileStat(path: string) {
   try { return fs.lstatSync(path) } catch (error) {
@@ -154,6 +180,12 @@ export function createDocumentFiles(db: Database.Database, root: string) {
       if (seen.has(change.id.toLowerCase())) throw new Error('文档 ID 重复或路径别名')
       seen.add(change.id.toLowerCase())
       if (change.data !== null && !(change.data instanceof Uint8Array)) throw new Error('文档文件数据无效')
+      const resourceIds = new Set<string>()
+      for (const resource of change.resources ?? []) {
+        documentResourcePath(root, change.id, resource.id, resource.mime)
+        if (change.data === null || !(resource.data instanceof Uint8Array) || resourceIds.has(resource.id.toLowerCase())) throw new Error('文档资源数据无效或重复')
+        resourceIds.add(resource.id.toLowerCase())
+      }
       const dest = directory(change)
       if (fileStat(dest)) assertSafeTree(dest)
       return { id: change.id, type: change.type, hadOriginal: !!fileStat(dest), hasReplacement: change.data !== null }
@@ -171,6 +203,10 @@ export function createDocumentFiles(db: Database.Database, root: string) {
       for (const change of changes) if (change.data !== null) {
         fs.mkdirSync(staged(dir, 'new', change))
         durableWrite(documentSourcePath(join(dir, 'new'), change), change.data)
+        if (change.resources?.length) fs.mkdirSync(join(staged(dir, 'new', change), 'resources'))
+        for (const resource of change.resources ?? []) {
+          durableWrite(documentResourcePath(join(dir, 'new'), change.id, resource.id, resource.mime), resource.data)
+        }
       }
       durableWrite(join(dir, 'manifest.tmp'), JSON.stringify(manifest))
       fs.renameSync(join(dir, 'manifest.tmp'), join(dir, 'manifest.json'))

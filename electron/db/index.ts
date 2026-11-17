@@ -1,23 +1,25 @@
 import Database from 'better-sqlite3'
 import { app } from 'electron'
 import { join } from 'path'
-import { mkdirSync, readdirSync, lstatSync } from 'fs'
+import { mkdirSync, readdirSync, readFileSync } from 'fs'
 import { DOCUMENT_SCHEMA, LEGACY_PAPER_SCHEMA } from './schema'
 import { migrateLocalDocuments, recoverDocumentMigration } from './documentMigration'
-import { createDocumentFiles, documentSourcePath, sourceHash, fileStat } from '../documentFiles'
+import { createDocumentFiles, documentSourcePath, documentResourcePath, checkedManagedPath, assertSafeTree, sourceHash, fileStat, type DocumentFileChange } from '../documentFiles'
 import { createDoclingRepository } from './docling'
 import { createDocumentSummaryRepository } from './documentSummary'
 import { createAbstractCheckpointRepository } from './abstractCheckpoint'
 import { createPaperAbstractRepository, PAPER_ABSTRACT_PIPELINE_VERSION } from './paperAbstract'
 import { createWebQaRepository } from './webQa'
 import { migrateWebPageHistory } from './webQaMigration'
-import { normalizeSourceList } from '../../src/utils/sourceRef'
+import { normalizeLegacyDocumentReferences, normalizeSourceList } from '../../src/utils/sourceRef'
 import { stripApiKeysFromSettings } from '../../src/utils/exportSanitize'
 import { planFragmentMerge } from '../../src/utils/highlightMerge'
 import { isSafePaperId } from '../paperProtocol'
 import { migrateChatRuns } from './chatRun'
-import { normalizeSettingForImport, validateBackupInput, validatePaperCreateInput, validateChatMessageWrite, validateChatMessagePatch } from './backupValidation'
+import { normalizeBackupToDocuments, validatePaperCreateInput, validateChatMessageWrite, validateChatMessagePatch } from './backupValidation'
 import { createPaperFileTransactions } from './paperFileTransactions'
+import type { DocumentBackupV2 } from '../../src/types/backup'
+import type { LocalDocument } from '../../src/types/document'
 import type { KnowledgeBase } from '../../src/types/paper'
 
 let db: Database.Database
@@ -391,36 +393,60 @@ export const getAbstractCheckpointRepository = () => createAbstractCheckpointRep
 export const getPaperAbstractRepository = () => createPaperAbstractRepository(db)
 export const getWebQaRepository = () => createWebQaRepository(db)
 
-function legacyBackupRows(rows: unknown[]) {
-  return (rows as Record<string, unknown>[]).map(({ document_id, ...row }) => ({ ...row, paper_id: document_id }))
-}
-
 /** 全量导出。默认剔除设置里的明文 API Key，勾选后才原样带出（#5）。 */
-export function exportAll(opts: { includeApiKey?: boolean } = {}) {
-  // An earlier rollback can still hold an original in quarantine. Never turn
-  // that recoverable PDF into a successful backup with fileData: null.
+export function exportAll(opts: { includeApiKey?: boolean } = {}): DocumentBackupV2 {
   paperFiles.recover()
-  const paperRows = db.prepare("SELECT * FROM documents WHERE type='pdf' ORDER BY added_at DESC").all() as any[]
-  const papers = paperRows.map(row => ({
-    ...deserializePaper(row),
-    fileData: paperFiles.read(row.id)?.toString('base64') ?? null,
-  }))
-  const settingsRows = db.prepare('SELECT * FROM settings').all() as Array<{ key: string; value: string }>
-  return {
-    version: 1,
-    exportedAt: Date.now(),
-    knowledgeBases: kbApi.list(),
-    papers,
-    conversations: chatApi.listConversations(),
-    highlights: legacyBackupRows(db.prepare('SELECT * FROM highlights').all()),
-    paperIndexes: legacyBackupRows(db.prepare('SELECT document_id, index_json, pages_json FROM document_indexes').all()),
-    paperTrees: legacyBackupRows(db.prepare('SELECT * FROM document_trees').all()),
-    docling: getDoclingRepository().exportBackup(),
-    documentSummary: getDocumentSummaryRepository().exportBackup(),
-    paperAbstracts: legacyBackupRows(db.prepare('SELECT * FROM document_abstracts').all()),
-    webQa: getWebQaRepository().exportBackup(),
-    settings: opts.includeApiKey ? settingsRows : stripApiKeysFromSettings(settingsRows),
+  const documents = (db.prepare(`SELECT id,knowledge_base_id AS knowledgeBaseId,type,title,creators,description,year,tags,status,
+    source_name AS sourceName,source_hash AS sourceHash,source_size AS sourceSize,added_at AS addedAt,updated_at AS updatedAt
+    FROM documents ORDER BY added_at DESC`).all() as Array<Omit<LocalDocument, 'creators' | 'tags'> & { creators: string; tags: string }>)
+    .map(row => ({ ...row, creators: JSON.parse(row.creators), tags: JSON.parse(row.tags),
+      sourceData: (() => {
+        const path = paperFiles.path(row.id)
+        if (!path) return null
+        if (fileStat(path)!.size > 256 * 1024 * 1024) throw new Error('文档源文件超过备份大小限制')
+        return readFileSync(path).toString('base64')
+      })() }))
+  const existingIds = new Set(documents.map(row => row.id))
+  const chatReferences = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(chatReferences)
+    if (!value || typeof value !== 'object') return value
+    return Object.fromEntries(Object.entries(value).flatMap(([key, child]) => {
+      if (key === 'documentId' && typeof child === 'string' && !existingIds.has(child)) return []
+      if (key === 'documentIds' && Array.isArray(child)) return [[key, child.filter(id => typeof id === 'string' && existingIds.has(id))]]
+      return [[key, chatReferences(child)]]
+    }))
   }
+  const resources = (db.prepare(`SELECT id,document_id AS documentId,logical_path AS logicalPath,mime,
+    content_hash AS contentHash,byte_length AS byteLength FROM document_resources ORDER BY document_id,logical_path`).all() as
+    Array<{ id: string; documentId: string; logicalPath: string; mime: string; contentHash: string; byteLength: number }>)
+    .map(row => {
+      const path = documentResourcePath(papersDir, row.documentId, row.id, row.mime)
+      if (!fileStat(path)?.isFile() || fileStat(path)!.size > 12 * 1024 * 1024) throw new Error('文档资源文件缺失或无效或超过大小限制')
+      return { ...row, data: readFileSync(path).toString('base64') }
+    })
+  const canonicalDocling = getDoclingRepository().exportBackup()
+  const canonicalRows = (rows: Array<Record<string, unknown>>) => rows.map(({ paper_id, ...row }) => ({ ...row, document_id: paper_id }))
+  const summary = getDocumentSummaryRepository().exportBackup()
+  const settingsRows = db.prepare('SELECT * FROM settings').all() as Array<{ key: string; value: string }>
+  const webQa = getWebQaRepository().exportBackup()
+  const settings = opts.includeApiKey ? settingsRows : stripApiKeysFromSettings(settingsRows)
+  const backup = normalizeBackupToDocuments({
+    version: 2, exportedAt: Date.now(), knowledgeBases: kbApi.list(), documents, resources,
+    conversations: chatReferences(normalizeLegacyDocumentReferences(chatApi.listConversations())),
+    highlights: db.prepare('SELECT * FROM highlights').all(),
+    documentIndexes: db.prepare('SELECT document_id,index_json,pages_json,created_at FROM document_indexes').all(),
+    documentTrees: db.prepare('SELECT * FROM document_trees').all(),
+    documentAbstracts: db.prepare('SELECT * FROM document_abstracts').all(),
+    docling: { parses: canonicalRows(canonicalDocling.parses), assets: canonicalRows(canonicalDocling.assets) },
+    documentSummary: {
+      records: summary.records.map(row => ({ ...row, kind: row.kind === 'paper' ? 'document' : row.kind })),
+      assets: summary.assets.map(row => ({ ...row, kind: row.kind === 'paper' ? 'document' : row.kind })),
+    },
+    webQa,
+    settings,
+  })
+  // Web exports retain their established preview payload; imports still rebuild it.
+  return { ...backup, webQa, settings }
 }
 
 export function clearAll() {
@@ -434,37 +460,31 @@ export function clearAll() {
 }
 
 export function importAll(input: unknown) {
-  validateBackupInput(input)
+  const normalized = normalizeBackupToDocuments(input)
   // A previous failed rollback can still hold PDFs in quarantine. Restore them
   // before discovering old files, otherwise this operation would omit them.
   paperFiles.recover()
-  const data = input as Record<string, any>
+  const { knowledgeBases: kbs, documents, conversations, highlights, documentIndexes: indexes,
+    documentTrees: trees, settings, documentAbstracts, webQa } = normalized
 
-  const kbs = Array.isArray(data.knowledgeBases) ? data.knowledgeBases : []
-  const papers = Array.isArray(data.papers) ? data.papers : []
-  const conversations = Array.isArray(data.conversations) ? data.conversations : []
-  const highlights = Array.isArray(data.highlights) ? data.highlights : []
-  const indexes = Array.isArray(data.paperIndexes) ? data.paperIndexes : []
-  const trees = Array.isArray(data.paperTrees) ? data.paperTrees : []
-  const settings = Array.isArray(data.settings) ? data.settings : []
-  const paperAbstracts = Array.isArray(data.paperAbstracts) ? data.paperAbstracts : []
-  const webQa = data.webQa ?? { pages: [], snapshots: [], sessions: [], messages: [] }
-
-  for (const paper of papers) checkedPaperDestination(paper.id, true)
-
-  // Discover managed directories, including orphaned imports. Stage replacement
-  // sources first; obsolete directories remain until SQL commits.
-  const fileChanges = new Map<string, { id: string; type: 'pdf'; data: Buffer | null }>()
-  for (const id of readdirSync(papersDir)) {
-    if (isSafePaperId(id) && lstatSync(join(papersDir, id)).isDirectory()) {
-      fileChanges.set(id, { id, type: 'pdf', data: null })
-    }
+  // Discover orphan directories too. Check the entire root before staging;
+  // symlinks, path aliases and non-regular entries must never be replaced.
+  assertSafeTree(papersDir)
+  const fileChanges = new Map<string, DocumentFileChange>()
+  for (const name of readdirSync(papersDir)) {
+    const path = checkedManagedPath(papersDir, join(papersDir, name))
+    if (!fileStat(path)?.isDirectory()) throw new Error('文档根目录包含非文档目录')
+    fileChanges.set(name, { id: name, type: 'pdf', data: null })
   }
-  for (const paper of papers) {
-    fileChanges.set(paper.id, {
-      id: paper.id, type: 'pdf',
-      // Missing bytes must not retain a same-ID PDF from before the restore.
-      data: typeof paper.fileData === 'string' ? Buffer.from(paper.fileData, 'base64') : null,
+  for (const document of documents) {
+    const path = documentSourcePath(papersDir, document)
+    if (fileStat(path) && !fileStat(path)?.isFile()) throw new Error('文档源文件目标路径无效')
+    fileChanges.set(document.id, {
+      id: document.id, type: document.type,
+      data: document.sourceData === null ? null : Buffer.from(document.sourceData, 'base64'),
+      resources: normalized.resources.filter(resource => resource.documentId === document.id).map(resource => ({
+        id: resource.id, mime: resource.mime, data: Buffer.from(resource.data, 'base64'),
+      })),
     })
   }
 
@@ -473,25 +493,25 @@ export function importAll(input: unknown) {
 
     for (const kb of kbs) {
       db.prepare('INSERT INTO knowledge_bases (id, name, description, color, created_at) VALUES (?, ?, ?, ?, ?)')
-        .run(kb.id, kb.name, kb.description ?? '', kb.color ?? '#3db8a0', kb.createdAt ?? kb.created_at ?? Date.now())
+        .run(kb.id, kb.name, kb.description ?? '', kb.color ?? '#3db8a0', kb.createdAt)
     }
 
-    for (const p of papers) {
-      const bytes = typeof p.fileData === 'string' ? Buffer.from(p.fileData, 'base64') : null
-      const hash = bytes ? sourceHash(bytes) : p.fileHash ?? ''
-      if (bytes && p.fileHash && p.fileHash.toLowerCase() !== hash) throw new Error('备份 PDF 哈希不匹配')
+    for (const p of documents) {
       db.prepare(`INSERT INTO documents
         (id, knowledge_base_id, type, title, creators, description, year, tags, status, source_name, source_hash, source_size, added_at, updated_at)
-        VALUES (?, ?, 'pdf', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-        p.id, p.knowledgeBaseId, p.title ?? '', JSON.stringify(p.authors ?? []),
-        p.abstract ?? '', p.year ?? 0, JSON.stringify(p.tags ?? []), p.status ?? 'unread',
-        p.fileName ?? '', hash, bytes?.length ?? 0, p.addedAt ?? Date.now(), p.addedAt ?? Date.now(),
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        p.id, p.knowledgeBaseId, p.type, p.title, JSON.stringify(p.creators), p.description,
+        p.year, JSON.stringify(p.tags), p.status, p.sourceName, p.sourceHash, p.sourceSize, p.addedAt, p.updatedAt,
       )
+    }
+    for (const resource of normalized.resources) {
+      db.prepare('INSERT INTO document_resources(id,document_id,logical_path,mime,content_hash,byte_length) VALUES (?,?,?,?,?,?)')
+        .run(resource.id, resource.documentId, resource.logicalPath, resource.mime, resource.contentHash, resource.byteLength)
     }
 
     for (const c of conversations) {
       db.prepare('INSERT INTO conversations (id, title, document_ids, created_at) VALUES (?, ?, ?, ?)')
-        .run(c.id, c.title, JSON.stringify(c.paperIds ?? []), c.createdAt ?? Date.now())
+        .run(c.id, c.title, JSON.stringify(c.documentIds ?? []), c.createdAt ?? Date.now())
       for (const m of (c.messages ?? [])) {
         db.prepare('INSERT INTO messages (id, conversation_id, role, content, sources, error, truncated, context, run_id, run_status, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
           .run(m.id, c.id, m.role, m.content, JSON.stringify(m.sources ?? []),
@@ -503,14 +523,14 @@ export function importAll(input: unknown) {
 
     for (const h of highlights) {
       db.prepare('INSERT INTO highlights (id, document_id, text, page_num, color, note, start_offset, end_offset, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(h.id, h.paper_id ?? h.document_id ?? h.paperId, h.text, h.page_num ?? h.pageNum ?? 0, h.color ?? '#c9a84c',
+        .run(h.id, h.document_id, h.text, h.page_num ?? h.pageNum ?? 0, h.color ?? '#c9a84c',
           h.note ?? '', h.start_offset ?? h.startOffset ?? 0, h.end_offset ?? h.endOffset ?? 0,
           h.created_at ?? h.createdAt ?? Date.now())
     }
 
     for (const ix of indexes) {
       db.prepare('INSERT INTO document_indexes (document_id, index_json, pages_json, created_at) VALUES (?, ?, ?, ?)')
-        .run(ix.paper_id ?? ix.document_id ?? ix.paperId, ix.index_json ?? ix.indexJson, ix.pages_json ?? ix.pagesJson, Date.now())
+        .run(ix.document_id, ix.index_json ?? ix.indexJson, ix.pages_json ?? ix.pagesJson, Date.now())
     }
 
     for (const t of trees) {
@@ -519,7 +539,7 @@ export function importAll(input: unknown) {
          source_hash, build_config_hash, input_tokens, output_tokens, build_latency_ms, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(
-          t.paper_id ?? t.document_id ?? t.paperId, t.tree_json ?? t.treeJson, t.blocks_json ?? t.blocksJson,
+          t.document_id, t.tree_json ?? t.treeJson, t.blocks_json ?? t.blocksJson,
           t.schema_version ?? t.schemaVersion ?? 1, t.prompt_version ?? t.promptVersion ?? '',
           t.build_model ?? t.buildModel ?? '', t.source_hash ?? t.sourceHash ?? '',
           t.build_config_hash ?? t.buildConfigHash ?? '',
@@ -528,22 +548,27 @@ export function importAll(input: unknown) {
         )
     }
 
-    getDoclingRepository().importBackup(data.docling)
+    getDoclingRepository().importBackup({
+      parses: normalized.docling.parses.map(({ document_id, ...row }) => ({ ...row, paper_id: document_id })),
+      assets: normalized.docling.assets.map(({ document_id, ...row }) => ({ ...row, paper_id: document_id })),
+    })
     getWebQaRepository().importBackup(webQa)
-    getDocumentSummaryRepository().importBackup(data.documentSummary)
+    getDocumentSummaryRepository().importBackup({
+      records: normalized.documentSummary.records.map(row => ({ ...row, kind: row.kind === 'document' ? 'paper' : row.kind })),
+      assets: normalized.documentSummary.assets.map(row => ({ ...row, kind: row.kind === 'document' ? 'paper' : row.kind })),
+    })
 
-    for (const row of paperAbstracts) {
+    for (const row of documentAbstracts) {
       getPaperAbstractRepository().save({
-        paperId: row.paper_id ?? row.document_id ?? row.paperId,
-        content: row.content,
-        sources: typeof row.sources_json === 'string' ? JSON.parse(row.sources_json) : row.sources ?? [],
+        paperId: String(row.document_id),
+        content: String(row.content),
+        sources: normalizeSourceList(typeof row.sources_json === 'string' ? JSON.parse(row.sources_json) : []),
         truncated: !!row.truncated,
       }, row.pipeline_version === PAPER_ABSTRACT_PIPELINE_VERSION ? PAPER_ABSTRACT_PIPELINE_VERSION : 0)
     }
 
     for (const s of settings) {
-      const normalized = normalizeSettingForImport(s)
-      db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').run(normalized.key, normalized.value)
+      db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').run(s.key, s.value)
     }
 
     // Creating the fallback library belongs to the same atomic restore.

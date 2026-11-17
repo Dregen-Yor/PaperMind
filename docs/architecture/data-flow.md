@@ -132,11 +132,13 @@ PDF parse → official config + credentials → HTTPS official service
 
 备份从 SQLite 和受管文件生成可校验的数据包。默认行为：
 
-- 导出业务表和受管论文文件；
+- 新导出采用 `version: 2` 文档备份，包含 `documents`、源文件 base64、已注册 Markdown `resources` 和文档关联；读取旧 `version: 1` 时保留 PDF ID 并归一化旧论文关联；
 - 从 settings 中移除明文 API key；
 - 不导出 `abstract_checkpoints`；
-- 导入前校验结构、版本和记录形状；
-- 通过暂存/替换/恢复步骤降低中断后损坏风险。
+- 替换前完成版本、ID、类型、引用、规范 base64、SHA-256、大小和资源逻辑路径校验；聚合解码字节及其他 UTF-8 内容上限为 1 GiB，超限资料库不能通过此完整备份格式迁移；
+- 源文件与注册资源共同暂存并按文档目录替换，沿用 `createDocumentFiles` 的 SQLite 提交标记和可恢复日志；SQL 或文件失败时回滚，回滚未完成时由后续操作或启动恢复；
+- 资源位于 `documents/<documentId>/resources/<resourceId>.<safe-extension>`，扩展名仅由 PNG/JPEG/WebP/GIF MIME 白名单决定；备份只保存相对逻辑路径，不保存本机受管绝对路径；
+- 不导出文档渲染缓存或阅读位置。网页备份语义保持原样。删除文档后保留的聊天文字和来源标签继续导出，缺失目标的结构化文档引用会被移除。
 
 这不表示所有本地状态都会进入备份：renderer `localStorage` 阅读位置、生成目录、本地 benchmark 资产和未纳入 schema 的缓存不在保证范围内。
 
