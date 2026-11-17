@@ -1,12 +1,12 @@
 // @vitest-environment node
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { createHash } from 'crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'fs'
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { LEGACY_PAPER_SCHEMA } from '../../electron/db/schema'
-import { inspectDocumentSchema, rollbackPreparedDocumentSchemaMigration } from '../../electron/db/documentSchemaMigration'
+import { inspectDocumentSchema, prepareDocumentSchemaMigration, rollbackPreparedDocumentSchemaMigration } from '../../electron/db/documentSchemaMigration'
 import { migrateLocalDocuments, recoverDocumentMigration } from '../../electron/db/documentMigration'
 import { createDocumentFiles, documentSourcePath } from '../../electron/documentFiles'
 
@@ -41,7 +41,7 @@ beforeEach(() => {
   db.prepare('INSERT INTO knowledge_bases(id,name,created_at) VALUES (?,?,?)').run('default', 'Default', 1)
   seed()
 })
-afterEach(() => { db.close(); rmSync(userData, { recursive: true, force: true }) })
+afterEach(() => { vi.restoreAllMocks(); db.close(); rmSync(userData, { recursive: true, force: true }) })
 
 describe('managed document migration recovery', () => {
   it.each(['after-journal', 'after-stage-copy', 'after-db-commit', 'after-first-directory-rename', 'after-source-verification', 'after-schema-finalize'] as const)
@@ -142,9 +142,12 @@ describe('managed document migration recovery', () => {
     expect(inspectDocumentSchema(db).phase).toBe('prepared')
     expect(readFileSync(join(legacyPapersRoot, 'paper-a.pdf'))).toEqual(originalBytes)
   })
-  it('resumes filesystem rollback if the process stops after rolling SQL back', () => {
+  it.each(['journal', 'staged', 'db_committed', 'rolling_back'])('resumes filesystem rollback with a %s journal after SQL rollback', phase => {
     expect(() => migrateLocalDocuments({ ...environment(), failAt: 'after-first-directory-rename' })).toThrow('injected')
     rollbackPreparedDocumentSchemaMigration(db)
+    const path = join(userData, '.document-migration', 'journal.json')
+    const journal = JSON.parse(readFileSync(path, 'utf8'))
+    writeFileSync(path, JSON.stringify({ ...journal, phase }))
     recoverDocumentMigration(environment())
     expect(existsSync(join(documentsRoot, 'paper-a'))).toBe(false)
     expect(readFileSync(join(legacyPapersRoot, 'paper-a.pdf'))).toEqual(originalBytes)
@@ -157,6 +160,81 @@ describe('managed document migration recovery', () => {
     expect(() => recoverDocumentMigration(environment())).toThrow()
     expect(readFileSync(join(userData, '.document-migration', 'staged', 'paper-a', 'source.pdf'))).toEqual(originalBytes)
     expect(inspectDocumentSchema(db).phase).toBe('legacy')
+  })
+  it('recovers an interrupted rollback after prepared SQL outpaces its staged journal', () => {
+    seed('paper-b')
+    expect(() => migrateLocalDocuments({ ...environment(), failAt: 'after-stage-copy' })).toThrow('injected')
+    prepareDocumentSchemaMigration(db)
+    const journalPath = join(userData, '.document-migration', 'journal.json')
+    expect(JSON.parse(readFileSync(journalPath, 'utf8')).phase).toBe('staged')
+    writeFileSync(join(userData, '.document-migration', 'staged', 'paper-b', 'source.pdf'), 'damaged')
+    const rename = fs.renameSync
+    const phasesAtInstall: string[] = []
+    vi.spyOn(fs, 'renameSync').mockImplementation((source, destination) => {
+      if (String(destination) === join(documentsRoot, 'paper-a')) {
+        phasesAtInstall.push(JSON.parse(readFileSync(journalPath, 'utf8')).phase)
+      }
+      rename(source, destination)
+    })
+    const remove = fs.rmSync
+    let phaseAtRollbackCleanup = ''
+    vi.spyOn(fs, 'rmSync').mockImplementation((path, options) => {
+      if (String(path) === join(documentsRoot, 'paper-a')) {
+        expect(inspectDocumentSchema(db).phase).toBe('legacy')
+        phaseAtRollbackCleanup = JSON.parse(readFileSync(journalPath, 'utf8')).phase
+        throw new Error('injected rollback cleanup interruption')
+      }
+      remove(path, options)
+    })
+    expect(() => recoverDocumentMigration(environment())).toThrow('injected rollback cleanup interruption')
+    expect(inspectDocumentSchema(db).phase).toBe('legacy')
+    expect(readFileSync(join(documentsRoot, 'paper-a', 'source.pdf'))).toEqual(originalBytes)
+    for (const id of ['paper-a', 'paper-b']) expect(readFileSync(join(legacyPapersRoot, `${id}.pdf`))).toEqual(originalBytes)
+    vi.restoreAllMocks()
+    db.close()
+    db = new Database(join(userData, 'test.db'))
+    db.pragma('foreign_keys=ON')
+    recoverDocumentMigration(environment())
+    expect(readdirSync(documentsRoot)).toEqual([])
+    expect(existsSync(join(userData, '.document-migration'))).toBe(false)
+    recoverDocumentMigration(environment())
+    for (const id of ['paper-a', 'paper-b']) expect(readFileSync(join(legacyPapersRoot, `${id}.pdf`))).toEqual(originalBytes)
+    expect(phasesAtInstall).toEqual(['db_committed'])
+    expect(phaseAtRollbackCleanup).toBe('rolling_back')
+    migrateLocalDocuments(environment())
+    assertMigrated()
+    expect(createDocumentFiles(db, documentsRoot).read('paper-b')).toEqual(originalBytes)
+    expect(readdirSync(join(userData, '.document-file-transactions'))).toEqual([])
+    recoverDocumentMigration(environment())
+    migrateLocalDocuments(environment())
+    assertMigrated()
+  })
+
+  it('resumes durable rollback intent before rolling prepared SQL back', () => {
+    expect(() => migrateLocalDocuments({ ...environment(), failAt: 'after-first-directory-rename' })).toThrow('injected')
+    const path = join(userData, '.document-migration', 'journal.json')
+    const journal = JSON.parse(readFileSync(path, 'utf8'))
+    writeFileSync(path, JSON.stringify({ ...journal, phase: 'rolling_back' }))
+    recoverDocumentMigration(environment())
+    expect(inspectDocumentSchema(db).phase).toBe('legacy')
+    expect(readFileSync(join(legacyPapersRoot, 'paper-a.pdf'))).toEqual(originalBytes)
+    expect(readdirSync(documentsRoot)).toEqual([])
+    expect(existsSync(join(userData, '.document-migration'))).toBe(false)
+    recoverDocumentMigration(environment())
+    migrateLocalDocuments(environment())
+    assertMigrated()
+  })
+
+  it('retains the installed last copy when rollback intent cannot verify an original', () => {
+    expect(() => migrateLocalDocuments({ ...environment(), failAt: 'after-first-directory-rename' })).toThrow('injected')
+    const path = join(userData, '.document-migration', 'journal.json')
+    const journal = JSON.parse(readFileSync(path, 'utf8'))
+    writeFileSync(path, JSON.stringify({ ...journal, phase: 'rolling_back' }))
+    rmSync(join(legacyPapersRoot, 'paper-a.pdf'))
+    expect(() => recoverDocumentMigration(environment())).toThrow('ENOENT')
+    expect(inspectDocumentSchema(db).phase).toBe('prepared')
+    expect(readFileSync(join(documentsRoot, 'paper-a', 'source.pdf'))).toEqual(originalBytes)
+    expect(existsSync(path)).toBe(true)
   })
 
 })

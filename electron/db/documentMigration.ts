@@ -13,7 +13,7 @@ export interface DocumentMigrationOptions {
   failAt?: MigrationFailurePhase
 }
 interface Entry { id: string; hash: string; size: number }
-interface Journal { version: 1; phase: 'journal' | 'staged' | 'db_committed'; entries: Entry[] }
+interface Journal { version: 1; phase: 'journal' | 'staged' | 'db_committed' | 'rolling_back'; entries: Entry[] }
 const descriptor = (id: string) => ({ id, type: 'pdf' as const })
 function paths(options: DocumentMigrationOptions) {
   managedDirectory(options.userData)
@@ -92,6 +92,17 @@ function rollbackDirectories(options: DocumentMigrationOptions, journal: Journal
   }
   fs.rmSync(dir, { recursive: true })
 }
+function rollbackMigration(options: DocumentMigrationOptions, journal: Journal) {
+  // Publish the rollback decision before SQL can revert to the legacy schema.
+  // A restart must continue cleanup, rather than retry forward completion.
+  for (const entry of journal.entries) verify(fs.readFileSync(legacyPath(options, entry.id)), entry)
+  if (journal.phase !== 'rolling_back') {
+    journal.phase = 'rolling_back'
+    writeJournal(paths(options).journalPath, journal)
+  }
+  rollbackPreparedDocumentSchemaMigration(options.db)
+  rollbackDirectories(options, journal)
+}
 export function recoverDocumentMigration(options: DocumentMigrationOptions) {
   if (options.db.inTransaction) throw new Error('文档迁移恢复必须在独立事务外执行')
   const { dir, journalPath } = paths(options)
@@ -107,7 +118,7 @@ export function recoverDocumentMigration(options: DocumentMigrationOptions) {
     return
   }
   const journal = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as Journal
-  if (journal.version !== 1 || !['journal', 'staged', 'db_committed'].includes(journal.phase) || !Array.isArray(journal.entries)) throw new Error('文档迁移日志损坏')
+  if (journal.version !== 1 || !['journal', 'staged', 'db_committed', 'rolling_back'].includes(journal.phase) || !Array.isArray(journal.entries)) throw new Error('文档迁移日志损坏')
   const seen = new Set<string>()
   for (const entry of journal.entries) {
     documentSourcePath(options.documentsRoot, descriptor(entry.id))
@@ -119,20 +130,22 @@ export function recoverDocumentMigration(options: DocumentMigrationOptions) {
     .all() as { id: string; type: string }[]
   if (rows.length !== journal.entries.length || rows.some(row => row.type !== 'pdf' || !seen.has(row.id.toLowerCase())
     || !journal.entries.some(entry => entry.id === row.id))) throw new Error('文档迁移日志与数据库来源不一致')
-  if (state.phase === 'legacy') {
-    // Never discard staging when it may contain the last verified source.
-    for (const entry of journal.entries) verify(fs.readFileSync(legacyPath(options, entry.id)), entry)
-    // SQL rollback may have committed before directory cleanup was interrupted.
-    if (journal.phase === 'db_committed') rollbackDirectories(options, journal)
-    else fs.rmSync(dir, { recursive: true })
+  if (state.phase === 'legacy' || journal.phase === 'rolling_back') {
+    if (state.phase === 'current') throw new Error('已完成的文档迁移不能回滚')
+    // Also clean installed directories left by older recovery code with a
+    // stale phase. Consumed staging entries, not the phase, identify them.
+    rollbackMigration(options, journal)
     return
+  }
+  if (state.phase === 'prepared' && journal.phase !== 'db_committed') {
+    // SQL preparation can commit just before its journal update is interrupted.
+    // Repair that gap durably before recovery installs even the first source.
+    journal.phase = 'db_committed'
+    writeJournal(journalPath, journal)
   }
   try { complete({ ...options, failAt: undefined }, journal) } catch (error) {
     if (inspectDocumentSchema(options.db).phase !== 'prepared') throw error
-    // Rollback is permitted only while every original still verifies.
-    for (const entry of journal.entries) verify(fs.readFileSync(legacyPath(options, entry.id)), entry)
-    rollbackPreparedDocumentSchemaMigration(options.db)
-    rollbackDirectories(options, journal)
+    rollbackMigration(options, journal)
   }
 }
 export function migrateLocalDocuments(options: DocumentMigrationOptions) {
