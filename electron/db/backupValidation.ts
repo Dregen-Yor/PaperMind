@@ -279,35 +279,51 @@ export function validateChatMessagePatch(value: unknown): asserts value is ChatM
 }
 
 // The aggregate budget includes decoded sources/resources plus other UTF-8 payloads.
-// Bound the envelope before allocating decoded buffers or touching managed storage.
+// Bound opaque text first, then charge each binary after validation and before restore writes.
 export const MAX_BACKUP_BYTES = 1024 * 1024 * 1024
 const sourceLimits = { pdf: 256 * 1024 * 1024, docx: 64 * 1024 * 1024, markdown: 16 * 1024 * 1024 }
 
-function checkBudget(input: unknown) {
+/** Only these exact envelope locations are validated as binary later below. */
+function binaryBackupField(path: string[], legacy: boolean) {
+  if (path.length === 3 && /^(0|[1-9]\d*)$/.test(path[1]!)) {
+    if (path[0] === (legacy ? 'papers' : 'documents') && path[2] === (legacy ? 'fileData' : 'sourceData')) return true
+    if (!legacy && path[0] === 'resources' && path[2] === 'data') return true
+  }
+  if (path.length === 4 && /^(0|[1-9]\d*)$/.test(path[2]!)) {
+    if ((path[0] === 'docling' || path[0] === 'documentSummary') && path[1] === 'assets' && path[3] === 'data') return true
+    if (path[0] === 'webQa' && path[1] === 'snapshots' && (path[3] === 'archiveMhtml' || path[3] === 'visualPdf')) return true
+  }
+  return false
+}
+
+function checkBudget(input: unknown, legacy: boolean) {
   let total = 0
   let nodes = 0
   const charge = (amount: number) => {
     if (!Number.isSafeInteger(amount) || amount < 0 || amount > MAX_BACKUP_BYTES - total) invalid('总大小超过 1 GiB')
     total += amount
   }
-  const decodedSize = (encoded: string) => Math.floor(encoded.length * 3 / 4) - (encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0)
-  const pending: Array<{ value: unknown; key: string; depth: number }> = [{ value: input, key: '', depth: 0 }]
+  const pending: Array<{ value: unknown; path: string[]; depth: number }> = [{ value: input, path: [], depth: 0 }]
   while (pending.length) {
-    const { value, key, depth } = pending.pop()!
+    const { value, path, depth } = pending.pop()!
     if (++nodes > 1_000_000 || depth > 128) invalid('备份结构超过限制')
     if (typeof value === 'string') {
-      if (['sourceData', 'fileData', 'archiveMhtml', 'visualPdf'].includes(key)) charge(decodedSize(value))
-      else if (key === 'data') {
-        const header = /^data:[a-zA-Z0-9/+.-]+;base64,/.exec(value)
-        charge(decodedSize(header ? value.slice(header[0].length) : value))
-      } else charge(Buffer.byteLength(value))
+      charge(2) // String delimiters also apply to deferred binary fields.
+      // The decoded charge is deferred until this exact binary field passes
+      // its canonical base64, size/hash and owner validation. Names in opaque
+      // objects never select this branch, even when their text looks encoded.
+      if (!binaryBackupField(path, legacy)) charge(Buffer.byteLength(value))
     } else if (value && typeof value === 'object') {
+      charge(2) // Object/array delimiters.
       for (const [key, child] of Object.entries(value)) {
-        charge(Buffer.byteLength(key))
-        pending.push({ value: child, key, depth: depth + 1 })
+        charge(Buffer.byteLength(key) + 4) // Key delimiters, colon and separator.
+        pending.push({ value: child, path: [...path, key], depth: depth + 1 })
       }
+    } else {
+      charge(value === null ? 4 : value === undefined ? 0 : Buffer.byteLength(String(value)))
     }
   }
+  return charge
 }
 function id(value: unknown, detail: string): string {
   const result = string(value, detail)
@@ -363,8 +379,13 @@ function references(value: unknown, documentIds: Set<string>) {
 export function normalizeBackupToDocuments(input: unknown): DocumentBackupV2 {
   const data = object(input, '顶层对象')
   if (data.version !== 1 && data.version !== 2) throw new Error('不支持的备份文件格式（version 必须为 1 或 2）')
-  checkBudget(data)
   const legacy = data.version === 1
+  const chargeBudget = checkBudget(data, legacy)
+  // These callers supply only data URIs already accepted by their owning validators.
+  const chargeDataUri = (value: string) => {
+    const separator = value.indexOf(',') + 1
+    chargeBudget(Buffer.byteLength(value.slice(0, separator)) + Buffer.byteLength(value.slice(separator), 'base64'))
+  }
   if (!legacy) {
     for (const field of ['knowledgeBases', 'documents', 'resources']) if (!Array.isArray(data[field])) invalid(field)
   }
@@ -399,6 +420,7 @@ export function normalizeBackupToDocuments(input: unknown): DocumentBackupV2 {
       if (type === 'pdf' && !sourceBytes.subarray(0, 1024).includes(Buffer.from('%PDF-'))) invalid('PDF 源文件签名')
       if (type === 'docx' && !sourceBytes.subarray(0, 4).equals(Buffer.from([80, 75, 3, 4]))) invalid('DOCX 源文件签名')
     }
+    if (sourceBytes) chargeBudget(sourceBytes.length)
     const status = row.status ?? (legacy ? 'unread' : undefined)
     if (status !== 'unread' && status !== 'reading' && status !== 'done') invalid('文档状态')
     const addedAt = integer(row.addedAt, '文档添加时间', legacy ? now : undefined)
@@ -407,7 +429,7 @@ export function normalizeBackupToDocuments(input: unknown): DocumentBackupV2 {
       description: text((legacy ? row.abstract : row.description) ?? '', '文档说明'), year: integer(row.year, '文档年份', 0),
       tags: strings(row.tags ?? [], '文档标签'), status,
       sourceName: displayName((legacy ? row.fileName : row.sourceName) ?? ''), sourceHash, sourceSize,
-      sourceData: sourceBytes ? sourceBytes.toString('base64') : null, addedAt, updatedAt: integer(row.updatedAt, '文档更新时间', addedAt) }
+      sourceData: sourceBytes ? String(sourceData) : null, addedAt, updatedAt: integer(row.updatedAt, '文档更新时间', addedAt) }
   })
   const byId = new Map(documents.map(row => [row.id, row]))
   const resourceIds = new Set<string>()
@@ -438,7 +460,8 @@ export function normalizeBackupToDocuments(input: unknown): DocumentBackupV2 {
     const total = (resourceTotals.get(documentId) ?? 0) + byteLength
     if (total > 128 * 1024 * 1024) invalid('Markdown 资源总大小超过 128 MiB')
     resourceTotals.set(documentId, total)
-    return { id: resourceId, documentId, logicalPath, mime, contentHash, byteLength, data: decoded.toString('base64') }
+    chargeBudget(decoded.length)
+    return { id: resourceId, documentId, logicalPath, mime, contentHash, byteLength, data: String(row.data) }
   })
   const conversationIds = new Set<string>()
   const messageIds = new Set<string>()
@@ -515,12 +538,17 @@ export function normalizeBackupToDocuments(input: unknown): DocumentBackupV2 {
     return normalizeSettingForImport({ key, value: String(row.value) })
   })
   const webQa = data.webQa === undefined ? { pages: [], snapshots: [], sessions: [], messages: [] } : normalizeWebQaBackup(data.webQa)
+  for (const snapshot of webQa.snapshots) {
+    if (snapshot.archiveMhtml !== undefined) chargeBudget(Buffer.byteLength(snapshot.archiveMhtml, 'base64'))
+    if (snapshot.visualPdf !== undefined) chargeBudget(Buffer.byteLength(snapshot.visualPdf, 'base64'))
+  }
   const summary = data.documentSummary === undefined ? { records: [], assets: [] } : object(data.documentSummary, 'documentSummary')
   const legacySummary = {
     records: entries(summary.records, '摘要记录').map(row => ({ ...row, kind: row.kind === 'document' ? 'paper' : row.kind })),
     assets: entries(summary.assets, '摘要素材').map(row => ({ ...row, kind: row.kind === 'document' ? 'paper' : row.kind })),
   }
   validateDocumentSummaryBackup(legacySummary, documentIds, new Set(webQa.snapshots.map(row => row.id)))
+  for (const asset of legacySummary.assets) chargeDataUri(asset.data)
   const documentSummary = {
     records: legacySummary.records.map(row => ({ ...row, kind: row.kind === 'paper' ? 'document' : row.kind })),
     assets: legacySummary.assets.map(row => ({ ...row, kind: row.kind === 'paper' ? 'document' : row.kind })),
@@ -538,6 +566,7 @@ export function normalizeBackupToDocuments(input: unknown): DocumentBackupV2 {
     if (!documentIds.has(documentId) || typeof row.data !== 'string' || row.id !== imageIdentity(documentId, row.data)
       || assetIds.has(String(row.id))) invalid('Docling 素材身份无效')
     bytes(row.data.slice(row.data.indexOf(',') + 1), 'Docling 素材内容', MAX_IMAGE_BYTES)
+    chargeDataUri(row.data)
     assetIds.set(String(row.id), documentId)
     docling.assets.push({ id: row.id, document_id: documentId, data: row.data })
   }

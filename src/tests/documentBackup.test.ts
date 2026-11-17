@@ -137,6 +137,42 @@ describe('portable document backups', () => {
     expect(() => normalizeBackupToDocuments(b)).toThrow(/总大小/)
   })
 
+  it.each(['data', 'sourceData', 'fileData', 'archiveMhtml', 'visualPdf'])('charges opaque %s metadata by its actual UTF-8 byte length', field => {
+    const value = '文'.repeat(10 * 1024 * 1024)
+    expect(Buffer.byteLength(value) * 40).toBe(1_258_291_200)
+    const b = legacy()
+    const backup = { ...b, conversations: [{ ...b.conversations[0], messages: [{ ...b.conversations[0].messages[0],
+      sources: Array.from({ length: 40 }, () => ({ label: 'opaque metadata', [field]: value })),
+    }] }] }
+    expect(() => normalizeBackupToDocuments(backup)).toThrow(/总大小/)
+  })
+
+  it('charges opaque base64-looking data metadata as UTF-8 rather than decoded bytes', () => {
+    const value = 'A'.repeat(32 * 1024 * 1024)
+    const b = legacy()
+    const backup = { ...b, conversations: [{ ...b.conversations[0], messages: [{ ...b.conversations[0].messages[0],
+      sources: Array.from({ length: 33 }, () => ({ label: 'opaque metadata', data: value })),
+    }] }] }
+    expect(() => normalizeBackupToDocuments(backup)).toThrow(/总大小/)
+  })
+
+  it('counts validated document sourceData by decoded bytes when its encoded representation exceeds the aggregate limit', () => {
+    const bytes = Buffer.alloc(8 * 1024 * 1024, 97)
+    bytes.write('%PDF-1.7\n')
+    const encoded = bytes.toString('base64')
+    const hash = sha(bytes)
+    const b = markdown()
+    const backup = { ...b, resources: [], documents: Array.from({ length: 97 }, (_, i) => ({ ...b.documents[0],
+      id: `pdf-${i}`, type: 'pdf', sourceName: 'paper.pdf', sourceData: encoded, sourceSize: bytes.length, sourceHash: hash,
+    })) }
+    expect(encoded.length * 97).toBeGreaterThan(1024 * 1024 * 1024)
+    expect(bytes.length * 97).toBe(813_694_976)
+    const normalized = normalizeBackupToDocuments(backup)
+    expect(normalized.documents).toHaveLength(97)
+    expect(normalized.documents[96].sourceData).toBe(encoded)
+    expect(normalized.documents[96].sourceHash).toBe(hash)
+  })
+
   it('rejects resource symlinks on export without reading their target', () => {
     importAll(markdown())
     const file = join(environment.userData, 'documents', 'notes', 'resources', 'one.png')
