@@ -22,8 +22,10 @@ The #14 baseline has 13 reusable Vue components:
 
 ## Important Boundaries
 
-- `PdfViewer` reads/writes reading position through `localStorage` utilities.
-  Highlights come from `paperStore` and persist through `window.db.highlight`.
+- `PdfViewer` owns PDF.js rendering, cache, evidence and selection. In managed mode,
+  `PdfDocumentRenderer` exposes narrow operations and `DocumentReaderShell` owns
+  controls and hash-keyed reading position. The legacy standalone mode retains
+  the original toolbar and position utilities. Highlights come from `paperStore` and persist through `window.db.highlight`.
 - `ChatPanel` does not own conversation persistence; it calls `chatStore`.
   Draft text belongs to `chatDrafts` and is keyed by conversation.
 - `MarkdownContent` resolves only allow-listed local summary assets through

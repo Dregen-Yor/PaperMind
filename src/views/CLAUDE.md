@@ -7,7 +7,7 @@ The current application has six route views:
 | View | Route | Responsibility |
 |---|---|---|
 | `LibraryView.vue` | `/library` | Knowledge bases, filtering, metadata, batch import |
-| `ReaderView.vue` | `/library/:id` | PDF, notes/highlights, paper chat, paper summary |
+| `DocumentReaderView.vue` | `/library/:documentId` | PDF, notes/highlights, paper chat, paper summary |
 | `ChatView.vue` | `/chat` | Multi-paper conversations and profile parameters |
 | `ReadingMapView.vue` | `/reading-map` | PDF/web history aggregation and navigation |
 | `WebPreviewView.vue` | `/web-preview` | Live/cached web reading, archive, QA, summary |
@@ -22,7 +22,7 @@ The current application has six route views:
   first await; route changes must not retarget it.
 - Library import is owned by `libraryImport`, not a view-local loop.
 - Web history/QA/summary are owned by composables and source-keyed stores.
-- Reading position is saved by `PdfViewer` to `localStorage`.
+- Reading position is saved by `useDocumentReader` to `localStorage`, keyed by document ID and source hash; the PDF adapter consumes legacy positions once.
 
 ## Screen Notes
 
@@ -34,8 +34,7 @@ E-k5 indexing and summary preparation independently.
 
 ### Reader
 
-The reader combines `PdfViewer`, `NotesPanel`, `PaperAbstractPanel`, and a
-paper conversation. Source links can jump to exact paper pages. Empty
+The reader uses `DocumentReaderShell` with `PdfDocumentRenderer` wrapping `PdfViewer`; `NotesPanel`, `PaperAbstractPanel`, and paper conversations mount through capability-gated shell slots. Source links can jump to exact paper pages. Empty
 conversation cleanup and stale async guards must remain paper-scoped.
 
 ### Chat

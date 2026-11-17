@@ -47,6 +47,8 @@ export type DocumentPosition =
 export interface DocumentLocation {
   position: DocumentPosition
   quote?: string
+  /** Normalized page evidence bounds; ignored by flow renderers. */
+  region?: { x: number; y: number; width: number; height: number }
 }
 
 export interface DocumentSelection {

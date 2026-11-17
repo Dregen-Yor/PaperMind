@@ -1,217 +1,239 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, shallowMount, type VueWrapper } from '@vue/test-utils'
-import { defineComponent, nextTick } from 'vue'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { defineComponent, reactive } from 'vue'
 import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { documentFromPaper } from './fixtures/localDocument'
-import ReaderView from '../views/ReaderView.vue'
+import DocumentReaderView from '../views/DocumentReaderView.vue'
+import DocumentReaderShell from '../components/document/DocumentReaderShell.vue'
 import ChatPanel from '../components/ChatPanel.vue'
+import PaperAbstractPanel from '../components/PaperAbstractPanel.vue'
+import NotesPanel from '../components/NotesPanel.vue'
 import PdfViewer from '../components/PdfViewer.vue'
-import { usePaperStore, type Paper } from '../stores/paper'
+import { useDocumentStore } from '../stores/document'
+import { usePaperStore } from '../stores/paper'
 import { useChatStore, type Conversation } from '../stores/chat'
+import type { LocalDocument } from '../types/document'
 
-const papers: Paper[] = ['a', 'b'].map(id => ({
-  id,
-  title: 'Paper ' + id,
-  authors: [],
-  abstract: '',
-  year: 2026,
-  tags: [],
-  status: 'reading',
-  fileName: id + '.pdf',
-  fileHash: '',
-  addedAt: 0,
-  knowledgeBaseId: 'default',
+const pdf = {
+  loadDocument: vi.fn(async () => {}), dispose: vi.fn(async () => {}), scrollToPage: vi.fn(async () => {}), scrollToEvidence: vi.fn(async () => {}),
+  getOutline: vi.fn(async () => []), search: vi.fn(async () => []), getPosition: () => ({ mode: 'page' as const, page: 1 }), getSelection: () => null,
+  restorePosition: vi.fn(async () => {}), setZoom: vi.fn(async () => {}), fitToWidth: vi.fn(async () => {}), getPageCount: () => 8,
+  pageState: reactive({ page: 1, total: 8, scale: 1 }),
+}
+const PdfStub = defineComponent({ name: 'PdfViewer', props: ['src', 'paperId', 'managed'], emits: ['select-text', 'position-change'], setup: () => pdf, template: '<div class="pdf-viewport" />' })
+const addContext = vi.fn()
+const ChatStub = defineComponent({ name: 'ChatPanel', props: ['conversation'], emits: ['open-source', 'create'], setup: () => ({ addContext }), template: '<div class="chat-panel" />' })
+const documents: LocalDocument[] = ['a', 'b'].map(id => ({
+  id, type: 'pdf', title: 'Paper ' + id, creators: ['Author'], description: '', year: 2026, tags: [], status: 'reading', sourceName: id + '.pdf',
+  sourceHash: id.repeat(64), sourceSize: 100, addedAt: 0, updatedAt: 0, knowledgeBaseId: 'default',
 }))
-
 let wrapper: VueWrapper | undefined
-afterEach(() => {
-  wrapper?.unmount()
-  wrapper = undefined
-  vi.restoreAllMocks()
-})
-
-describe('reader conversation lifecycle', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-    vi.mocked(window.db.document.list).mockResolvedValue(papers.map(documentFromPaper))
-  })
-  it('restores a requested conversation only for its paper, including query-only navigation', async () => {
-    const pinia = createPinia()
-    const paperStore = usePaperStore(pinia)
-    const chatStore = useChatStore(pinia)
-    paperStore.papers = papers.map(paper => ({ ...paper }))
-    paperStore.loaded = true
-    chatStore.loaded = true
-    chatStore.conversations = [
-      { id: 'old', title: 'Old', paperIds: ['a'], createdAt: 1, messages: [{ id: 'm1', role: 'user', content: 'Old', timestamp: 2 }] },
-      { id: 'recent', title: 'Recent', paperIds: ['a'], createdAt: 0, messages: [{ id: 'm2', role: 'user', content: 'Recent', timestamp: 20 }] },
-      { id: 'foreign', title: 'Foreign', paperIds: ['b'], createdAt: 99, messages: [] },
-    ]
-    vi.mocked(window.db.paper.contentUrl).mockResolvedValue('papermind-paper://paper/a')
-    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/library/:id', component: ReaderView }] })
-    await router.push('/library/a?conversation=recent')
-    wrapper = shallowMount(ReaderView, { global: { plugins: [pinia, router], stubs: { ElButton: true, ElIcon: true, ElSelect: true, ElOption: true, ElEmpty: true } } })
-    await flushPromises()
-    expect(wrapper.findComponent(ChatPanel).props('conversation')?.id).toBe('recent')
-    await router.push('/library/a?conversation=old')
-    await flushPromises()
-    expect(wrapper.findComponent(ChatPanel).props('conversation')?.id).toBe('old')
-    await router.push('/library/a?conversation=foreign')
-    await flushPromises()
-    expect(wrapper.findComponent(ChatPanel).props('conversation')?.id).toBe('recent')
-    expect(wrapper.text()).toContain('会话')
-    await router.push('/library/a')
-    await flushPromises()
-    expect(wrapper.findComponent(ChatPanel).props('conversation')?.id).toBe('old')
-  })
-
-  it('places the summary tab between questions and notes', async () => {
-    const pinia = createPinia()
-    const paperStore = usePaperStore(pinia)
-    const chatStore = useChatStore(pinia)
-    paperStore.papers = [{ ...papers[0] }]
-    paperStore.loaded = true
-    chatStore.loaded = true
-    vi.mocked(window.db.paper.contentUrl).mockResolvedValue('papermind-paper://paper/a')
-    vi.spyOn(chatStore, 'newConversation').mockResolvedValue({ id: 'conv', title: '对话', paperIds: ['a'], messages: [], createdAt: 0 })
-    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/library/:id', component: ReaderView }] })
-    await router.push('/library/a')
-    wrapper = shallowMount(ReaderView, {
-      global: { plugins: [pinia, router], stubs: { ElButton: true, ElIcon: true, ElSelect: true, ElOption: true, ElEmpty: true } },
-    })
-    await flushPromises()
-    expect(wrapper.findAll('.right-tab').map(tab => tab.text())).toEqual(['论文问答', '论文摘要', '阅读笔记'])
-    await wrapper.findAll('.right-tab')[1].trigger('click')
-    expect(wrapper.findComponent({ name: 'PaperAbstractPanel' }).exists()).toBe(true)
-  })
-
-  it('keeps the current paper conversation when an earlier creation resolves late', async () => {
-    const pinia = createPinia()
-    const paperStore = usePaperStore(pinia)
-    const chatStore = useChatStore(pinia)
-    paperStore.papers = papers.map(paper => ({ ...paper }))
-    paperStore.loaded = true
-    chatStore.loaded = true
-    vi.mocked(window.db.paper.contentUrl).mockResolvedValue('papermind-paper://paper/a')
-
-    const pending: Array<{ paperId: string; resolve: () => void }> = []
-    vi.spyOn(chatStore, 'newConversation').mockImplementation((title, paperIds) => new Promise(resolve => {
-      const conversation: Conversation = { id: 'conv-' + paperIds[0], title, paperIds, messages: [], createdAt: 0 }
-      pending.push({
-        paperId: paperIds[0],
-        resolve: () => {
-          chatStore.conversations.push(conversation)
-          resolve(conversation)
-        },
-      })
-    }))
-
-    const router = createRouter({
-      history: createMemoryHistory(),
-      routes: [{ path: '/library/:id', component: ReaderView }],
-    })
-    await router.push('/library/a')
-    wrapper = shallowMount(ReaderView, {
-      global: {
-        plugins: [pinia, router],
-        stubs: { ElButton: true, ElIcon: true, ElSelect: true, ElOption: true, ElEmpty: true },
-      },
-    })
-    await flushPromises()
-    await router.push('/library/b')
-    await flushPromises()
-
-    expect(pending.map(item => item.paperId)).toEqual(['a', 'b'])
-    pending[1].resolve()
-    await flushPromises()
-    expect(wrapper.findComponent(ChatPanel).props('conversation')?.id).toBe('conv-b')
-
-    pending[0].resolve()
-    await flushPromises()
-    expect(wrapper.findComponent(ChatPanel).props('conversation')?.paperIds).toEqual(['b'])
-  })
-
-  it('带 ?page= 打开阅读页时滚动到目标页（1-based query）', async () => {
-    const pinia = createPinia()
-    const paperStore = usePaperStore(pinia)
-    const chatStore = useChatStore(pinia)
-    paperStore.papers = papers.map(paper => ({ ...paper }))
-    paperStore.loaded = true
-    chatStore.loaded = true
-    vi.mocked(window.db.paper.contentUrl).mockResolvedValue('papermind-paper://paper/a')
-
-    const scrollToPage = vi.fn()
-    const PdfViewerStub = defineComponent({
-      name: 'PdfViewer',
-      props: ['src', 'paperId'],
-      setup: () => ({ scrollToPage }),
-      template: '<div />',
-    })
-
-    const router = createRouter({
-      history: createMemoryHistory(),
-      routes: [{ path: '/library/:id', component: ReaderView }],
-    })
-    await router.push('/library/a?page=3')
-    wrapper = shallowMount(ReaderView, {
-      global: {
-        plugins: [pinia, router],
-        stubs: { ElButton: true, ElIcon: true, ElSelect: true, ElOption: true, ElEmpty: true, PdfViewer: PdfViewerStub },
-      },
-    })
-    await flushPromises()
-    await nextTick()
-
-    expect(wrapper.findComponent(PdfViewer).props('src')).toBe('papermind-paper://paper/a')
-    expect(window.db.paper.readFile).not.toHaveBeenCalled()
-    expect(scrollToPage).toHaveBeenCalledWith(3)
-  })
-
-  it('带证据参数打开阅读页时定位到原句区域', async () => {
-    const pinia = createPinia()
-    const paperStore = usePaperStore(pinia)
-    const chatStore = useChatStore(pinia)
-    paperStore.papers = papers.map(paper => ({ ...paper }))
-    paperStore.loaded = true
-    chatStore.loaded = true
-    vi.mocked(window.db.paper.contentUrl).mockResolvedValue('papermind-paper://paper/a')
-    const scrollToEvidence = vi.fn()
-    const PdfViewerStub = defineComponent({
-      name: 'PdfViewer', props: ['src', 'paperId'],
-      setup: () => ({ scrollToEvidence }), template: '<div />',
-    })
-    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/library/:id', component: ReaderView }] })
-    await router.push('/library/a?page=3&region=0.1,0.2,0.4,0.08&quote=Measured%20score')
-    wrapper = shallowMount(ReaderView, {
-      global: { plugins: [pinia, router], stubs: { ElButton: true, ElIcon: true, ElSelect: true, ElOption: true, ElEmpty: true, PdfViewer: PdfViewerStub } },
-    })
-    await flushPromises()
-    expect(scrollToEvidence).toHaveBeenCalledWith({ label: 'p3', paperId: 'a', startPage: 2, endPage: 2,
-      region: { x: 0.1, y: 0.2, width: 0.4, height: 0.08 }, quote: 'Measured score' })
-  })
-})
-
-it('starts a direct reader link from canonical documents and persists status through document metadata', async () => {
+beforeEach(() => {
   vi.clearAllMocks()
-  const pinia = createPinia(), legacy = usePaperStore(pinia), chats = useChatStore(pinia)
-  const { useDocumentStore } = await import('../stores/document')
-  const documents = useDocumentStore(pinia)
-  const row = { id: 'Cold-PDF', type: 'pdf' as const, knowledgeBaseId: 'default', title: 'Cold PDF', creators: [], description: '', year: 2026, tags: [], status: 'unread' as const, sourceName: 'cold.pdf', sourceHash: 'a'.repeat(64), sourceSize: 3, addedAt: 1, updatedAt: 1 }
-  vi.mocked(window.db.document.list).mockResolvedValue([row])
-  vi.mocked(window.db.document.get).mockResolvedValue(row)
-  vi.mocked(window.db.document.update).mockImplementation(async (_id, patch) => ({ ...row, ...patch }))
-  vi.mocked(window.db.paper.contentUrl).mockResolvedValue('papermind-paper://paper/Cold-PDF')
+  localStorage.clear()
+  pdf.loadDocument.mockImplementation(async () => {})
+  vi.mocked(window.db.document.list).mockResolvedValue(documents.map(row => ({ ...row })))
+  vi.mocked(window.db.document.sourceUrl).mockImplementation(async id => `papermind-document://${id}/source`)
+  vi.mocked(window.db.document.get).mockImplementation(async id => documents.find(row => row.id === id) ?? null)
+})
+afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.restoreAllMocks() })
+async function open(path = '/library/a', configure?: (chats: ReturnType<typeof useChatStore>, store: ReturnType<typeof useDocumentStore>) => void) {
+  const pinia = createPinia()
+  const chats = useChatStore(pinia), store = useDocumentStore(pinia)
   chats.loaded = true
-  vi.spyOn(chats, 'newConversation').mockResolvedValue({ id: 'conv', title: '', paperIds: [row.id], messages: [], createdAt: 1 })
-  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/library/:id', component: ReaderView }] })
-  await router.push('/library/Cold-PDF')
-  wrapper = shallowMount(ReaderView, { global: { plugins: [pinia, router], stubs: { ElButton: true, ElIcon: true, ElSelect: true, ElOption: true, ElEmpty: true } } })
+  chats.conversations = [{ id: 'existing', title: 'Existing', paperIds: ['a'], messages: [], createdAt: 0 }]
+  configure?.(chats, store)
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/library/:documentId', component: DocumentReaderView }, { path: '/library', component: { template: '<div />' } }] })
+  await router.push(path)
+  wrapper = mount(DocumentReaderView, { attachTo: document.body, global: {
+    plugins: [pinia, router], stubs: { PdfViewer: PdfStub, ChatPanel: ChatStub, PaperAbstractPanel: true, NotesPanel: true, ElButton: { template: '<button><slot /></button>' }, ElIcon: true, ElSelect: true, ElOption: true },
+  } })
   await flushPromises()
-  expect(documents.loaded).toBe(true)
-  expect(legacy.getPaper(row.id)?.title).toBe('Cold PDF')
-  expect(documents.getDocument(row.id)?.status).toBe('reading')
-  expect(window.db.document.update).toHaveBeenCalledWith('Cold-PDF', { status: 'reading' })
-  expect(window.db.paper.list).not.toHaveBeenCalled()
-  expect(window.db.paper.update).not.toHaveBeenCalled()
+  return { chats, store, router, pinia }
+}
+describe('unified PDF reader route', () => {
+  it('loads canonical documents using protocol descriptors and updates unread status', async () => {
+    const row = { ...documents[0], status: 'unread' as const }
+    vi.mocked(window.db.document.list).mockResolvedValue([row])
+    vi.mocked(window.db.document.update).mockImplementation(async (_id, patch) => ({ ...row, ...patch }))
+    const { store, pinia } = await open()
+    expect(wrapper!.findComponent(DocumentReaderShell).exists()).toBe(true)
+    await vi.waitFor(() => expect(wrapper!.findComponent(PdfViewer).exists()).toBe(true))
+    expect(wrapper!.findComponent(PdfViewer).props('src')).toBe('papermind-document://a/source')
+    expect(store.getDocument('a')?.status).toBe('reading')
+    expect(usePaperStore(pinia).getPaper('a')?.title).toBe('Paper a')
+    expect(window.db.document.update).toHaveBeenCalledWith('a', { status: 'reading' })
+    expect(window.db.paper.contentUrl).not.toHaveBeenCalled()
+    expect(window.db.paper.readFile).not.toHaveBeenCalled()
+  })
+  it('waits for the conversation store before enabling PDF selection', async () => {
+    const { chats } = await open('/library/a', chats => { chats.loaded = false })
+    expect(wrapper!.findComponent(PdfViewer).exists()).toBe(false)
+    chats.loaded = true
+    await flushPromises()
+    expect(wrapper!.findComponent(PdfViewer).exists()).toBe(true)
+    wrapper!.findComponent(PdfViewer).vm.$emit('select-text', 'Selection after chat initialization')
+    await flushPromises()
+    expect(addContext).toHaveBeenCalledWith('Selection after chat initialization')
+    expect(wrapper!.findComponent(ChatPanel).props('conversation')?.id).toBe('existing')
+  })
+  it('waits for PDF readiness before applying 1-based query pages and handles query-only navigation', async () => {
+    let finish!: () => void
+    pdf.loadDocument.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const { router } = await open('/library/a?page=3')
+    expect(pdf.scrollToPage).not.toHaveBeenCalled()
+    finish(); await flushPromises()
+    expect(pdf.scrollToPage).toHaveBeenLastCalledWith(3, 0)
+    await router.push('/library/a?page=6'); await flushPromises()
+    expect(pdf.scrollToPage).toHaveBeenLastCalledWith(6, 0)
+  })
+  it('restores quote and normalized evidence region and generates cross-PDF citation routes', async () => {
+    const { router } = await open('/library/a?page=3&region=0.1,0.2,0.4,0.08&quote=Measured%20score')
+    expect(pdf.scrollToEvidence).toHaveBeenCalledWith(expect.objectContaining({ paperId: 'a', startPage: 2, region: { x: 0.1, y: 0.2, width: 0.4, height: 0.08 }, quote: 'Measured score' }))
+    wrapper!.findComponent(ChatPanel).vm.$emit('open-source', { label: 'Source', documentId: 'b', startPage: 4, quote: 'Other score' })
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/library/b?page=5&quote=Other+score')
+    expect(pdf.scrollToEvidence).toHaveBeenLastCalledWith(expect.objectContaining({ paperId: 'b', startPage: 4, quote: 'Other score' }))
+  })
+  it('mounts unchanged questions, summary, and note panels through shell slots and forwards selected text', async () => {
+    await open()
+    expect(wrapper!.findAll('[data-extension]').map(tab => tab.text())).toEqual(['论文问答', '论文摘要', '阅读笔记'])
+    await wrapper!.get('[data-extension="summary"]').trigger('click')
+    expect(wrapper!.findComponent(PaperAbstractPanel).props('paperId')).toBe('a')
+    await wrapper!.get('[data-extension="notes"]').trigger('click')
+    wrapper!.findComponent(NotesPanel).vm.$emit('jump', 4)
+    await flushPromises()
+    expect(pdf.scrollToPage).toHaveBeenLastCalledWith(4, 0)
+    wrapper!.findComponent(PdfViewer).vm.$emit('select-text', 'Selected excerpt')
+    await flushPromises()
+    expect(addContext).toHaveBeenCalledWith('Selected excerpt')
+    expect(wrapper!.get('[data-reader-extensions]').classes()).toContain('mobile-active')
+    expect(wrapper!.get('[data-extension="qa"]').attributes('aria-pressed')).toBe('true')
+  })
+  it('restores requested conversations and rejects foreign query conversations', async () => {
+    const { router } = await open('/library/a?conversation=recent', chats => {
+      chats.conversations = [
+        { id: 'old', title: 'Old', paperIds: ['a'], createdAt: 1, messages: [{ id: 'm1', role: 'user', content: 'Old', timestamp: 2 }] },
+        { id: 'recent', title: 'Recent', paperIds: ['a'], createdAt: 0, messages: [{ id: 'm2', role: 'user', content: 'Recent', timestamp: 20 }] },
+        { id: 'foreign', title: 'Foreign', paperIds: ['b'], createdAt: 99, messages: [] },
+      ]
+    })
+    expect(wrapper!.findComponent(ChatPanel).props('conversation')?.id).toBe('recent')
+    await router.push('/library/a?conversation=old'); await flushPromises()
+    expect(wrapper!.findComponent(ChatPanel).props('conversation')?.id).toBe('old')
+    await router.push('/library/a?conversation=foreign'); await flushPromises()
+    expect(wrapper!.findComponent(ChatPanel).props('conversation')?.id).toBe('recent')
+    expect(wrapper!.text()).toContain('会话')
+  })
+  it('keeps the latest document when a conversation creation or source URL resolves late', async () => {
+    const pending: Array<() => void> = []
+    const { router } = await open('/library/a', chats => {
+      chats.conversations = []
+      vi.spyOn(chats, 'newConversation').mockImplementation((title, paperIds) => new Promise(resolve => {
+        const conversation: Conversation = { id: 'conv-' + paperIds[0], title, paperIds, messages: [], createdAt: 0 }
+        pending.push(() => { chats.conversations.push(conversation); resolve(conversation) })
+      }))
+    })
+    await router.push('/library/b'); await flushPromises()
+    pending[1](); await flushPromises()
+    pending[0](); await flushPromises()
+    expect(wrapper!.findComponent(ChatPanel).props('conversation')?.paperIds).toEqual(['b'])
+    expect(wrapper!.findComponent(PdfViewer).props('paperId')).toBe('b')
+  })
+  it('repairs a missing source using the native exact-hash operation without file bytes in the renderer', async () => {
+    vi.mocked(window.db.document.sourceUrl).mockResolvedValueOnce(null)
+    vi.mocked(window.db.document.repair).mockResolvedValue({ success: true, document: documents[0] })
+    await open()
+    expect(wrapper!.text()).toContain('找不到')
+    await wrapper!.get('[data-action="repair"]').trigger('click'); await flushPromises()
+    expect(window.db.document.repair).toHaveBeenCalledWith('a')
+    expect(wrapper!.findComponent(PdfViewer).props('src')).toBe('papermind-document://a/source')
+    expect(window.db.paper.restoreFile).not.toHaveBeenCalled()
+    expect(window.db.paper.readFile).not.toHaveBeenCalled()
+  })
+  it('preserves current canonical metadata when repair returns an older descriptor', async () => {
+    vi.mocked(window.db.document.sourceUrl).mockResolvedValueOnce(null)
+    let finish!: (value: Awaited<ReturnType<typeof window.db.document.repair>>) => void
+    vi.mocked(window.db.document.repair).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const { store } = await open()
+    await wrapper!.get('[data-action="repair"]').trigger('click')
+    store.acceptDocument({ ...documents[0], title: 'Edited while choosing the file', tags: ['keep'], status: 'done' })
+    finish({ success: true, document: documents[0] })
+    await flushPromises()
+    expect(store.getDocument('a')).toMatchObject({ title: 'Edited while choosing the file', tags: ['keep'], status: 'done' })
+    expect(wrapper!.get('.reader-title').text()).toBe('Edited while choosing the file')
+  })
+  it('keeps a mismatch recoverable and ignores a repair completed after route replacement', async () => {
+    vi.mocked(window.db.document.sourceUrl).mockResolvedValue(null)
+    vi.mocked(window.db.document.repair).mockResolvedValueOnce({ success: false, sourceName: 'other.pdf', error: { code: 'INVALID_SIGNATURE', message: '文件与原文档不匹配', recoverable: true } })
+    const { router } = await open()
+    await wrapper!.get('[data-action="repair"]').trigger('click'); await flushPromises()
+    expect(wrapper!.text()).toContain('不匹配')
+    let finish!: (value: Awaited<ReturnType<typeof window.db.document.repair>>) => void
+    vi.mocked(window.db.document.repair).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    await wrapper!.get('[data-action="repair"]').trigger('click'); await flushPromises()
+    await router.push('/library/b'); await flushPromises()
+    vi.mocked(window.db.document.sourceUrl).mockResolvedValue('papermind-document://a/source')
+    finish({ success: true, document: documents[0] }); await flushPromises()
+    expect(wrapper!.findComponent(PdfViewer).exists()).toBe(false)
+    expect(wrapper!.get('.reader-title').text()).toBe('Paper b')
+  })
+  it.each(['docx', 'markdown'] as const)('never mounts PDF extension slots for %s', async type => {
+    vi.mocked(window.db.document.list).mockResolvedValue([{ ...documents[0], type }])
+    await open()
+    expect(wrapper!.findComponent(ChatPanel).exists()).toBe(false)
+    expect(wrapper!.findComponent(PaperAbstractPanel).exists()).toBe(false)
+    expect(wrapper!.findComponent(NotesPanel).exists()).toBe(false)
+    expect(wrapper!.find('[data-reader-extensions]').exists()).toBe(false)
+    expect(pdf.loadDocument).not.toHaveBeenCalled()
+  })
+  it('ignores a late source descriptor and source callback after the route changes', async () => {
+    let finish!: (url: string) => void
+    vi.mocked(window.db.document.sourceUrl).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const { router } = await open()
+    await router.push('/library/b'); await flushPromises()
+    finish('papermind-document://a/source'); await flushPromises()
+    expect(wrapper!.findComponent(PdfViewer).props('src')).toBe('papermind-document://b/source')
+    const handler = wrapper!.findComponent(ChatPanel).vm.$.vnode.props!.onOpenSource as (source: unknown) => void
+    await router.push('/library/a'); await flushPromises()
+    handler({ paperId: 'b', startPage: 1 })
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/library/a')
+  })
+  it('does not offer repair without a trusted hash', async () => {
+    vi.mocked(window.db.document.sourceUrl).mockResolvedValue(null)
+    vi.mocked(window.db.document.list).mockResolvedValue([{ ...documents[0], sourceHash: '' }])
+    await open()
+    expect(wrapper!.text()).toContain('没有可信的原文件哈希')
+    expect(wrapper!.find('[data-action="repair"]').exists()).toBe(false)
+  })
+  it('keeps keyboard splitter controls and routes direct page entry and fit through the single shell toolbar', async () => {
+    await open()
+    const splitter = wrapper!.get('[role="separator"]')
+    expect(splitter.attributes('aria-valuenow')).toBe('58')
+    await splitter.trigger('keydown', { key: 'ArrowRight' })
+    expect(splitter.attributes('aria-valuenow')).toBe('60')
+    await splitter.trigger('keydown', { key: 'Home' })
+    expect(splitter.attributes('aria-valuenow')).toBe('30')
+    await splitter.trigger('keydown', { key: 'End' })
+    expect(splitter.attributes('aria-valuenow')).toBe('75')
+    await splitter.trigger('dblclick')
+    expect(splitter.attributes('aria-valuenow')).toBe('58')
+    const input = wrapper!.get('[aria-label="跳转到页码"]')
+    const inputElement = input.element as HTMLInputElement
+    inputElement.focus()
+    await input.setValue('7'); await input.trigger('keydown', { key: 'Enter' }); await flushPromises()
+    expect(pdf.scrollToPage).toHaveBeenLastCalledWith(7, 0)
+    expect(document.activeElement).toBe(input.element)
+    const calls = pdf.scrollToPage.mock.calls.length
+    for (const value of ['', '0', '1.5', '999']) {
+      await input.setValue(value)
+      await input.trigger('keydown', { key: 'Enter' })
+      expect(wrapper!.find('[role="alert"]').exists()).toBe(true)
+    }
+    expect(pdf.scrollToPage.mock.calls).toHaveLength(calls)
+    await wrapper!.get('[aria-label="适合宽度"]').trigger('click'); await flushPromises()
+    expect(pdf.fitToWidth).toHaveBeenCalled()
+    expect(wrapper!.findAll('[aria-label="文档阅读工具"]')).toHaveLength(1)
+  })
 })

@@ -35,6 +35,8 @@ export interface DocumentRendererContext {
 export interface DocumentRendererExpose {
   /** Expose a reactive object (or reactive getter) when capabilities can change. */
   readonly capabilities: DocumentCapabilities
+  readonly pageState?: { page: number; total: number; scale: number }
+  fitToWidth?(): Promise<void> | void
   load(source: DocumentDescriptor, generation: number, context: DocumentRendererContext): Promise<void>
   outline(): Promise<DocumentOutlineItem[]>
   search(query: string): Promise<DocumentSearchResult[]>
@@ -347,11 +349,14 @@ export function useDocumentReader(options: {
 
   return {
     state, component, activeDocument, capabilities, outline, results, searching, warning,
+    pageState: computed(() => activeRenderer.value?.pageState),
+    canFitWidth: computed(() => !!activeRenderer.value?.fitToWidth),
+    fitToWidth: () => run(adapter => adapter.fitToWidth?.(), 'zoom'),
     busy: computed(() => state.value.phase === 'loading' || state.value.phase === 'reloading'),
     attach, reportError, search, persist, reload,
     navigate: (location: DocumentLocation) => run(adapter => adapter.navigate(location)),
     turnPage: (delta: number) => run(adapter => {
-      const position = adapter.getPosition()
+      const position = adapter.pageState ? { mode: 'page' as const, page: adapter.pageState.page } : adapter.getPosition()
       if (position.mode === 'page') return adapter.navigate({ position: { mode: 'page', page: Math.max(1, position.page + delta) } })
     }, 'paginated'),
     setZoom: (scale: number) => run(adapter => adapter.setZoom?.(scale), 'zoom'),

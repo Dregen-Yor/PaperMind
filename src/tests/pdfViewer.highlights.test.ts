@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import PdfViewer from '../components/PdfViewer.vue'
+import PdfDocumentRenderer from '../components/document/PdfDocumentRenderer.vue'
+import type { DocumentRendererExpose } from '../composables/useDocumentReader'
 import NotesPanel from '../components/NotesPanel.vue'
 import { usePaperStore, type Highlight } from '../stores/paper'
 
@@ -111,6 +113,19 @@ function button(label: string) {
 }
 
 describe('PDF highlight cancellation', () => {
+  it('restores highlights and selected-text locations through the managed adapter', async () => {
+    const source = { id: 'p1', type: 'pdf' as const, title: 'Paper', sourceName: 'paper.pdf', sourceHash: 'a'.repeat(64), sourceSize: 1, sourceUrl: 'papermind-document://p1/source' }
+    wrapper = mount(PdfDocumentRenderer, { props: { source }, attachTo: document.body, global: { plugins: [pinia], stubs: { ElButton: true, ElIcon: true } } })
+    const adapter = wrapper.vm as unknown as DocumentRendererExpose
+    await adapter.load(source, 1, { signal: new AbortController().signal, isCurrent: () => true })
+    await flushPromises()
+    expect(wrapper.findAll('.pdf-highlight-overlay')).toHaveLength(1)
+    await clickMark()
+    await button('发送到对话').trigger('click')
+    expect(wrapper.emitted('select')).toEqual([[{ text: 'First line', location: { position: { mode: 'page', page: 1 } } }]])
+    expect(wrapper.find('.pdf-toolbar').exists()).toBe(false)
+  })
+
   it('removes PDF geometry and the active target when NotesPanel deletes the mark', async () => {
     stored = [{ ...first }]
     await openViewer()

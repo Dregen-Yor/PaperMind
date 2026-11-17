@@ -10,7 +10,7 @@
 |---|---|---|
 | `LibraryView.vue` | `/library` | 知识库、论文导入、搜索和批量操作 |
 | `ReadingMapView.vue` | `/reading-map` | 跨论文阅读关系与摘要入口 |
-| `ReaderView.vue` | `/library/:id` | PDF 阅读、批注、问答和论文摘要 |
+| `DocumentReaderView.vue` | `/library/:documentId` | canonical 文档加载/补回、共享阅读壳、PDF 批注/问答/摘要扩展 |
 | `WebPreviewView.vue` | `/web-preview` | 隔离网页预览、保存和网页问答 |
 | `ChatView.vue` | `/chat` | 通用对话与外部上下文 |
 | `SettingsView.vue` | `/settings` | provider、官方 Docling API Key 和数据设置 |
@@ -30,9 +30,9 @@ history；`LibraryView` 静态导入，其余页面懒加载。
   `WebQaPanel.vue`、`WebCachedPreview.vue`；
 - 内容渲染：`MarkdownContent.vue`。
 
-`document/DocumentReaderShell.vue` 提供能力驱动的工具栏、目录/搜索、安全错误恢复与移动端面板。`RendererHost.vue` 隔离每个代次的组件及渲染异常；扩展插槽仅在能力与插槽同时存在时挂载。共享壳尚未替换现有 PDF 路由，具体格式适配器在后续任务接入。
+`document/DocumentReaderShell.vue` 提供能力驱动的工具栏、目录/搜索、安全错误恢复与移动端面板。`RendererHost.vue` 隔离每个代次的组件及渲染异常；扩展插槽仅在能力与插槽同时存在时挂载。`DocumentReaderView.vue` 已通过 `PdfDocumentRenderer.vue` 接入 PDF；DOCX/Markdown 适配器仍在后续任务接入。PDF 工具栏由 shell 统一拥有，包含直接页码输入、总页数、缩放和适合宽度；PDF.js 渲染、缓存、高亮和证据区域定位仍留在 `PdfViewer.vue`。
 
-PDF 阅读位置由 `PdfViewer.vue` 维护在 `localStorage`。批注的共享状态归 `paper` store；会话运行状态归 `chat` store。`MarkdownContent.vue` 只允许渲染摘要结果中已提供的资源引用。
+统一阅读位置由 `useDocumentReader` 按文档 ID 与源哈希写入 `localStorage`；PDF 适配器只消费一次旧 ID-only 阅读位置并按实际页数夹取，避免迁移到新字节。原文件通过 `window.db.document.sourceUrl/repair` 获取协议 URL 或原生精确哈希补回，renderer 不读取路径或 Base64。批注的共享状态归 `paper` store；会话运行状态归 `chat` store。`MarkdownContent.vue` 只允许渲染摘要结果中已提供的资源引用。
 
 ### `src/stores/`
 

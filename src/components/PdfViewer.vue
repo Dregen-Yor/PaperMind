@@ -1,6 +1,6 @@
 <template>
   <div class="pdf-viewer" ref="containerRef">
-    <div class="pdf-toolbar">
+    <div v-if="!managed" class="pdf-toolbar">
       <div class="tb-group">
         <el-button size="small" text @click="prevPage" :disabled="currentPage <= 1" aria-label="上一页" title="上一页">
           <el-icon><ArrowUp /></el-icon>
@@ -55,10 +55,15 @@ import { getHighlightRects, getTextNodes, type HighlightRect } from '../utils/pd
 import { readReadingPosition, saveReadingPosition, type ReadingPosition } from '../utils/readingPosition'
 import { findEvidenceRanges } from '../utils/pdfEvidence'
 import { validEvidenceRegion, type SourceRef } from '../utils/sourceRef'
+import type { DocumentLocation, DocumentPosition, DocumentSelection } from '../types/document'
+import type { DocumentOutlineItem, DocumentSearchResult } from '../composables/useDocumentReader'
 
-const props = defineProps<{ src: string; paperId: string }>()
+const props = defineProps<{ src: string; paperId: string; managed?: boolean }>()
 const paperStore = usePaperStore()
-const emit = defineEmits<{ (e: 'select-text', text: string): void }>()
+const emit = defineEmits<{
+  'select-text': [text: string]
+  'position-change': []
+}>()
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = './pdf.worker.min.mjs'
 
@@ -81,7 +86,7 @@ let resizeTimer: number | undefined
 // 自身渲染改变（innerHTML 清空/重建 → 竖向滚动条消失/出现），那会构成自持的
 // ResizeObserver 反馈环（整页反复重渲染 → 闪烁/OOM）。
 const resizeObserver = new ResizeObserver(() => {
-  if (!fitMode) return
+  if (disposed || !fitMode) return
   const width = containerRef.value?.clientWidth ?? 0
   if (Math.abs(width - lastFitWidth) < 1) return
   if (resizeTimer) clearTimeout(resizeTimer)
@@ -96,6 +101,9 @@ const resizeObserver = new ResizeObserver(() => {
 })
 const selectedText = ref('')
 
+let disposed = false
+let disposal: Promise<void> | undefined
+const flashTimers = new Set<ReturnType<typeof setTimeout>>()
 let pdfDoc: any = null
 let loadingTask: any = null
 interface PageLayout { num: number; top: number; height: number; div: HTMLElement }
@@ -214,6 +222,7 @@ function paintEvidence(pageDiv: HTMLElement, source: SourceRef): HTMLElement | n
 }
 
 async function renderPdf() {
+  if (disposed) return
   const generation = ++renderGeneration
   closePopup()
   hitRegions.clear()
@@ -259,7 +268,7 @@ async function renderPdf() {
     if (n === 1 && !preservePosition) queuePage(1, true)
   }
   layoutReady = true
-  const position = preservePosition ? anchor : readReadingPosition(loadedPaperId, totalPages.value)
+  const position = preservePosition ? anchor : props.managed ? null : readReadingPosition(loadedPaperId, totalPages.value)
   if (position && scrollRef.value) {
     const layout = pageLayouts[position.page - 1]
     if (layout) {
@@ -401,7 +410,10 @@ function persistPosition() {
   if (positionTimer !== undefined) clearTimeout(positionTimer)
   positionTimer = undefined
   const position = layoutReady ? capturePosition() : null
-  if (loadedPaperId && position) saveReadingPosition(loadedPaperId, position)
+  if (loadedPaperId && position) {
+    if (props.managed) emit('position-change')
+    else saveReadingPosition(loadedPaperId, position)
+  }
 }
 
 function onScroll() {
@@ -434,7 +446,11 @@ function submitPage() {
   void scrollToPage(page)
 }
 
-async function scrollToPage(num: number, opts: { flash?: boolean } = {}) {
+async function scrollToPage(num: number, offset: number | { flash?: boolean; y?: number } = 0) {
+  if (disposed) return
+  const opts = typeof offset === 'object' ? offset : {}
+  const requestedY = typeof offset === 'number' ? offset : offset.y ?? 0
+  const y = Number.isFinite(requestedY) ? Math.min(1, Math.max(0, requestedY)) : 0
   if (!Number.isSafeInteger(num) || num < 1) return
   const generation = documentGeneration
   const navigation = ++navigationVersion
@@ -451,19 +467,24 @@ async function scrollToPage(num: number, opts: { flash?: boolean } = {}) {
   currentPage.value = num
   pageInput.value = String(num)
   queuePage(num, true)
-  scrollRef.value.scrollTop = layout.top
+  scrollRef.value.scrollTop = layout.top + layout.height * y
   persistPosition()
   scheduleNearbyPages()
   trimDistantPages()
   if (flash) {
     layout.div.classList.add('page-flash')
-    setTimeout(() => layout.div.classList.remove('page-flash'), 1400)
+    const timer = setTimeout(() => {
+      layout.div.classList.remove('page-flash')
+      flashTimers.delete(timer)
+    }, 1400)
+    flashTimers.add(timer)
   }
 }
 
 async function scrollToEvidence(source: SourceRef) {
   if (source.paperId !== props.paperId || source.startPage === undefined) return
-  const page = source.startPage + 1
+  const generation = documentGeneration
+  const page = Math.min(source.startPage + 1, totalPages.value || source.startPage + 1)
   activeEvidence = source.region || source.quote ? source : null
   pagesRef.value?.querySelectorAll('.pdf-evidence-layer').forEach(layer => layer.replaceChildren())
   if (!activeEvidence) {
@@ -471,22 +492,25 @@ async function scrollToEvidence(source: SourceRef) {
     return
   }
   await scrollToPage(page, { flash: false })
+  if (generation !== documentGeneration || disposed) return
+  const navigation = navigationVersion
   const deadline = Date.now() + 5000
   let pageDiv = pagesRef.value?.querySelector<HTMLElement>(`[data-page="${page}"][data-rendered="true"]`)
   while (!pageDiv && Date.now() < deadline) {
+    if (generation !== documentGeneration || navigation !== navigationVersion || disposed) return
     await new Promise(resolve => setTimeout(resolve, 60))
     pageDiv = pagesRef.value?.querySelector<HTMLElement>(`[data-page="${page}"][data-rendered="true"]`)
   }
-  if (!pageDiv || activeEvidence !== source) return
+  if (!pageDiv || activeEvidence !== source || generation !== documentGeneration || navigation !== navigationVersion || disposed) return
   paintEvidence(pageDiv, source)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 
 function prevPage() { if (currentPage.value > 1) scrollToPage(--currentPage.value) }
 function nextPage() { if (currentPage.value < totalPages.value) scrollToPage(++currentPage.value) }
-function fitToWidth() {
+async function fitToWidth() {
   fitMode = true
   fitOnNextRender = true
-  renderPdf()
+  await renderPdf()
 }
 
 function zoomIn() { fitMode = false; scale.value = Math.min(scale.value + 0.2, 3); renderPdf() }
@@ -707,6 +731,7 @@ async function highlightSelection() {
 }
 
 async function loadDocument() {
+  if (disposed) return
   persistPosition()
   loadedPaperId = props.paperId
   layoutReady = false
@@ -747,14 +772,12 @@ async function loadDocument() {
     const task = pdfjsLib.getDocument({ url: props.src })
     loadingTask = task
     const loaded = await task.promise
-    if (generation !== documentGeneration) {
-      void task.destroy?.()
-      return
-    }
+    if (generation !== documentGeneration) return
     pdfDoc = loaded
     await renderPdf()
   } catch (error) {
     if (generation === documentGeneration) {
+      if (props.managed) throw { code: 'CORRUPT_DOCUMENT' }
       highlightError.value = `打开 PDF 失败：${error instanceof Error ? error.message : String(error)}`
     }
   }
@@ -766,10 +789,10 @@ watch(highlights, (rows, previous) => {
   if (activeHighlight.value && !rows.some(h => h.id === activeHighlight.value?.id)) closePopup()
 })
 
-watch(() => [props.src, props.paperId], () => { void loadDocument() })
+watch(() => [props.src, props.paperId], () => { if (!props.managed) void loadDocument() })
 
 onMounted(() => {
-  void loadDocument()
+  if (!props.managed) void loadDocument()
   if (containerRef.value) {
     lastFitWidth = containerRef.value.clientWidth
     resizeObserver.observe(containerRef.value)
@@ -782,16 +805,30 @@ onMounted(() => {
   document.addEventListener('keydown', onKeyDown)
 })
 
-onBeforeUnmount(() => {
+function dispose(): Promise<void> {
+  if (disposal) return disposal
   persistPosition()
+  disposed = true
+  layoutReady = false
+  navigationVersion++
+  activeEvidence = null
+  closePopup()
   documentGeneration++
   renderGeneration++
   for (const task of activeRenderTasks) task.cancel?.()
   activeRenderTasks.clear()
-  void (loadingTask?.destroy?.() ?? pdfDoc?.destroy?.())
+  const task = loadingTask
+  const loadedDocument = pdfDoc
   loadingTask = null
   pdfDoc = null
   clearUndoTimer()
+  for (const timer of flashTimers) clearTimeout(timer)
+  flashTimers.clear()
+  pageQueue = []
+  pageLayouts = []
+  queuedPages.clear()
+  hitRegions.clear()
+  pagesRef.value?.replaceChildren()
   resizeObserver.disconnect()
   if (resizeTimer) clearTimeout(resizeTimer)
   scrollRef.value?.removeEventListener('scroll', onScroll)
@@ -800,9 +837,84 @@ onBeforeUnmount(() => {
   document.removeEventListener('pointermove', onPointerMove)
   document.removeEventListener('pointercancel', onPointerCancel)
   document.removeEventListener('keydown', onKeyDown)
-})
+  disposal = (async () => {
+    if (task?.destroy) await task.destroy()
+    else await loadedDocument?.destroy?.()
+  })()
+  return disposal
+}
+onBeforeUnmount(() => { void dispose().catch(() => {}) })
 
-defineExpose({ scrollToPage, scrollToEvidence })
+const pageState = computed(() => ({ page: currentPage.value, total: totalPages.value, scale: scale.value }))
+function getPosition(): DocumentPosition {
+  const position = capturePosition()
+  return { mode: 'page', page: position?.page ?? 1, y: position?.offset ?? 0 }
+}
+async function restorePosition(position: DocumentPosition) {
+  if (position.mode === 'page') await scrollToPage(position.page, { flash: false, y: position.y ?? 0 })
+}
+function getSelection(): DocumentSelection | null {
+  const text = activeHighlight.value?.text ?? selectedText.value
+  if (!text) return null
+  const page = activeHighlight.value?.pageNum
+    ?? Number(selectedRange?.startContainer.parentElement?.closest('[data-page]')?.getAttribute('data-page'))
+  return { text, location: { position: { mode: 'page', page: page || currentPage.value } } }
+}
+async function navigate(location: DocumentLocation) {
+  if (location.position.mode !== 'page') return
+  if (location.quote || location.region) {
+    await scrollToEvidence({ label: `p${location.position.page}`, paperId: props.paperId,
+      startPage: location.position.page - 1, quote: location.quote, region: location.region })
+  } else await restorePosition(location.position)
+}
+async function setZoom(value: number) {
+  if (disposed || !Number.isFinite(value)) return
+  fitMode = false
+  scale.value = Math.max(0.1, Math.min(3, value))
+  await renderPdf()
+}
+async function getOutline(): Promise<DocumentOutlineItem[]> {
+  const generation = documentGeneration
+  const document = pdfDoc
+  if (!document || disposed) return []
+  const items = await document.getOutline?.() ?? []
+  const result: DocumentOutlineItem[] = []
+  async function visit(nodes: typeof items, level: number) {
+    for (const item of nodes) {
+      if (generation !== documentGeneration || disposed) return
+      const destination = typeof item.dest === 'string' ? await document.getDestination(item.dest) : item.dest
+      if (Array.isArray(destination) && destination.length) {
+        const page = (typeof destination[0] === 'number' ? destination[0] : await document.getPageIndex(destination[0])) + 1
+        if (Number.isSafeInteger(page) && page >= 1 && page <= document.numPages) {
+          result.push({ id: `pdf-outline-${result.length}`, title: item.title, level, location: { position: { mode: 'page', page } } })
+        }
+      }
+      if (item.items?.length) await visit(item.items, level + 1)
+    }
+  }
+  await visit(items, 1)
+  return generation === documentGeneration && !disposed ? result : []
+}
+async function search(query: string): Promise<DocumentSearchResult[]> {
+  const generation = documentGeneration
+  const document = pdfDoc
+  const text = query.trim()
+  if (!document || disposed || !text) return []
+  const results: DocumentSearchResult[] = []
+  for (let page = 1; page <= document.numPages; page++) {
+    if (generation !== documentGeneration || disposed) return []
+    const content = await (await document.getPage(page)).getTextContent()
+    if (generation !== documentGeneration || disposed) return []
+    const fullText = content.items.map((item: { str?: string }) => item.str ?? '').join(' ')
+    const start = fullText.toLocaleLowerCase().indexOf(text.toLocaleLowerCase())
+    if (start >= 0) results.push({ id: `pdf-search-${page}`, text: fullText.slice(Math.max(0, start - 60), start + text.length + 100),
+      location: { position: { mode: 'page', page }, quote: text } })
+  }
+  return results
+}
+
+defineExpose({ loadDocument, dispose, scrollToPage, scrollToEvidence, search, getOutline, getPosition,
+  restorePosition, getSelection, navigate, setZoom, fitToWidth, pageState, getPageCount: () => totalPages.value })
 </script>
 
 <style scoped>

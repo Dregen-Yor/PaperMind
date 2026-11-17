@@ -153,6 +153,27 @@ describe('capability-driven reader shell', () => {
     expect(document.activeElement).toBe(wrapper.get('[data-reader-content]').element)
   })
 
+  it('restores focus when the active extension slot disappears while another remains', async () => {
+    const adapter = renderer({ capabilities: { qa: true, notes: true } })
+    const registered = registry(adapter.component)
+    const hasQuestions = ref(true)
+    const Harness = defineComponent({
+      setup: () => () => h(DocumentReaderShell, { document: source(), registry: registered }, {
+        ...(hasQuestions.value ? { qa: () => h('button', { id: 'question-input' }, 'Question') } : {}),
+        notes: () => h('p', 'Remaining notes'),
+      }),
+    })
+    const wrapper = mount(Harness, { attachTo: document.body })
+    wrappers.push(wrapper)
+    await flushPromises()
+    const question = wrapper.get('#question-input').element as HTMLElement
+    question.focus()
+    hasQuestions.value = false
+    await flushPromises()
+    expect(wrapper.get('[data-slot="notes"]').text()).toBe('Remaining notes')
+    expect(document.activeElement).toBe(wrapper.get('[data-reader-extensions]').element)
+  })
+
   it('moves keyboard focus to the repair action when a focused reader fails', async () => {
     const pending = deferred()
     const adapter = renderer({ load: () => pending.promise })
@@ -311,7 +332,7 @@ describe('capability-driven reader shell', () => {
     const wrapper = shell({ document: source('pdf-a', 'pdf'), registry: registry(adapter.component, { markdown: async () => plain.component }) }, { qa: '<button>Ask</button>' })
     await flushPromises()
     await wrapper.get('[data-action="zoom-in"]').trigger('click')
-    expect(adapter.zoom).toHaveBeenCalledWith(1.1)
+    expect(adapter.zoom).toHaveBeenCalledWith(1.2)
     await wrapper.get('[data-action="next-page"]').trigger('click')
     expect(adapter.navigate).toHaveBeenCalledWith({ position: { mode: 'page', page: 3 } })
     await wrapper.get('[data-action="typography"]').trigger('click')

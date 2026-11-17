@@ -30,9 +30,9 @@ app startup
 
 补回源文件要求类型、SHA-256 和大小完全一致，在原生选择器返回后重新检查文档身份，并通过独占硬链接发布暂存源文件；不替换已存在的源文件，也不重建资源目录。修复不修改 SQL 元数据；未完成清理的暂存文件由同一文件事务日志在启动恢复时移除。DOCX 深层 ZIP/XML 预检及 Markdown 资源收集尚未接入这一基础导入边界。
 
-本地文献库使用 `document` store 管理全部格式、知识库、搜索、排序和元数据，原生导入队列通过 `document:selectAndImport` 导入，并在交互确认前以 `document:get` 统一核对成功项，不会自动索引或调用摘要/Docling。`document:update` 仅允许标题、创作者、描述、年份、标签、阅读状态和知识库变更，主进程验证字段及目标知识库；来源类型、ID、文件名、哈希和大小不可变。`pdfDocuments` 向临时 `paper` store 单向投影 PDF 元数据，显式索引/摘要/问答/批注入口重新检查原生文档类型。App、直接进入阅读页和临时 paper store 的初始化统一委托 document store；旧阅读页的元数据操作始终转发至 document store，再由同一投影刷新 PDF 兼容状态，不重复持久化。导入结果不会在重复项确认后重新写回旧 DTO；本地 mutation generation 防止进行中的原生读取覆盖已完成的删除或修改，打开现有条目前再次核验元数据存在和受管来源可读性。批注删除从缓存中确定真实归属，再检查该归属的本地及原生 PDF 类型，未知归属直接拒绝。
+本地文献库使用 `document` store 管理全部格式、知识库、搜索、排序和元数据，原生导入队列通过 `document:selectAndImport` 导入，并在交互确认前以 `document:get` 统一核对成功项，不会自动索引或调用摘要/Docling。`document:update` 仅允许标题、创作者、描述、年份、标签、阅读状态和知识库变更，主进程验证字段及目标知识库；来源类型、ID、文件名、哈希和大小不可变。`pdfDocuments` 向临时 `paper` store 单向投影 PDF 元数据，显式索引/摘要/问答/批注入口重新检查原生文档类型。App、直接进入阅读页和临时 paper store 的初始化统一委托 document store；统一阅读页的元数据操作始终通过 document store，再由同一投影刷新 PDF 兼容状态，不重复持久化。导入结果不会在重复项确认后重新写回旧 DTO；本地 mutation generation 防止进行中的原生读取覆盖已完成的删除或修改，打开现有条目前再次核验元数据存在和受管来源可读性。批注删除从缓存中确定真实归属，再检查该归属的本地及原生 PDF 类型，未知归属直接拒绝。
 
-现有 PDF 阅读 UI 仍通过临时 `window.db.paper` 兼容门面工作：
+PDF 阅读路径已通过 canonical 文档源与共享 shell 接入；旧 `window.db.paper` 保留给未迁移的兼容调用者：
 
 ```text
 renderer calls document:selectAndImport(knowledgeBaseId)
@@ -40,13 +40,15 @@ renderer calls document:selectAndImport(knowledgeBaseId)
   → main process validates source and ownership
   → stage managed file + write document metadata
   → return path-free document results
-  → document store projects PDF metadata to compatibility readers
-  → papermind-paper:// serves PDF with range support
+  → document store projects PDF metadata to compatibility stores
+  → DocumentReaderView requests document:sourceUrl(documentId)
+  → DocumentReaderShell loads PdfDocumentRenderer
+  → PdfViewer renders papermind-document://<id>/source with range support
 ```
 
 导入、替换、删除等选定操作使用 `documentFiles.ts` 暂存、回滚和启动恢复。文件按类型保存在 `userData/documents/<id>/source.pdf`（或 `source.docx`、`source.md`）。PDF 创建返回安全元数据，不返回绝对路径；PDF URL 仍由主进程协议服务读取同一受管路径。删除在 SQLite 提交后移除受管目录。SQLite 与文件系统并没有共享事务管理器，因此异常恢复依赖显式状态和补偿逻辑。
 
-批注经 `highlight` API 写入 SQLite，并由 `paper` store 在阅读组件之间共享。当前阅读页码/位置由 renderer 写入 `localStorage`，不会进入数据库或备份。
+批注经 `highlight` API 写入 SQLite，并由 `paper` store 在阅读组件之间共享。当前阅读页码/位置由共享 reader controller 按 `documentId + sourceHash` 写入 `localStorage`，不会进入数据库或备份；PDF 适配器在成功加载后消费一次旧 ID-only 位置。恢复位置完成后才处理兼容的 `?page=` / 证据参数，页面为 1-based。源文件补回调用原生 `document:repair`，路由代次隔离迟到的文件补回、源 URL 和对话结果。PDF 显示适配器不调用 Docling；问答与摘要仍由用户显式操作的扩展面板负责。
 
 ## 3. Production Paper QA
 
