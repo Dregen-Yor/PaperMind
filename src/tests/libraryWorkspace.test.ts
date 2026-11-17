@@ -21,7 +21,13 @@ const paper = (id: string, kb = 'default'): LocalDocument => ({
   type: 'pdf', sourceName: `${id}.pdf`, sourceHash: id, sourceSize: 10, addedAt: 0, updatedAt: 0, knowledgeBaseId: kb,
 })
 let wrappers: VueWrapper[] = []
-beforeEach(() => { vi.clearAllMocks(); vi.useFakeTimers() })
+const nativeRows = new Map<string, LocalDocument>()
+function imported(document: LocalDocument): DocumentImportResult { nativeRows.set(document.id, document); return { success: true, document } }
+beforeEach(() => {
+  vi.clearAllMocks(); vi.useFakeTimers(); nativeRows.clear()
+  vi.mocked(window.db.document.get).mockImplementation(async id => nativeRows.get(id) ?? null)
+  vi.mocked(window.db.document.remove).mockImplementation(async id => { nativeRows.delete(id) })
+})
 afterEach(() => { wrappers.forEach(w => w.unmount()); wrappers = []; vi.useRealTimers() })
 async function mountLibrary(pinia = createPinia()) {
   const store = useDocumentStore(pinia)
@@ -30,6 +36,7 @@ async function mountLibrary(pinia = createPinia()) {
     store.knowledgeBases = ['default', 'other', 'third'].map(id => ({ id, name: id, description: '', color: '', createdAt: 0 }))
     store.documents = [paper('a'), paper('b'), paper('c', 'other')]
   }
+  for (const document of store.documents) nativeRows.set(document.id, document)
   vi.mocked(window.db.document.update).mockImplementation(async (id, patch) => ({ ...store.getDocument(id)!, ...patch, updatedAt: 1 }))
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/library', component: LibraryView }, { path: '/elsewhere', component: { template: '<div />' } }] })
   await router.push('/library')
@@ -212,7 +219,7 @@ it('keeps native progress, per-result errors and captured destinations across ro
   const { wrapper, vm, pinia, store } = await mountLibrary()
   const first = deferred<DocumentImportResult[]>()
   vi.mocked(window.db.document.selectAndImport).mockReturnValueOnce(first.promise)
-    .mockResolvedValueOnce([{ success: true, document: { ...paper('word', 'other'), type: 'docx' } }])
+    .mockResolvedValueOnce([imported({ ...paper('word', 'other'), type: 'docx' })])
   const a = vm.triggerUpload()
   vm.activeKbId = 'other'
   const b = vm.triggerUpload()
@@ -220,7 +227,7 @@ it('keeps native progress, per-result errors and captured destinations across ro
   const reopened = await mountLibrary(pinia)
   expect(reopened.wrapper.find('.import-panel').exists()).toBe(true)
   first.resolve([
-    { success: true, document: paper('new') },
+    imported(paper('new')),
     { success: false, sourceName: 'bad.doc', error: { code: 'UNSUPPORTED_FORMAT', message: '请转换为 DOCX 后重新导入', recoverable: true } },
   ])
   await Promise.all([a, b]); await flushPromises()
@@ -235,7 +242,7 @@ it('does not let a detached duplicate confirmation change later navigation', asy
   wrappers.push(shallowMount({ template: '<div />' }, { global: { plugins: [router] } }))
   const confirmation = deferred<Awaited<ReturnType<typeof ElMessageBox.confirm>>>()
   vi.mocked(window.db.document.sourceUrl).mockResolvedValue('papermind-document://a/source')
-  vi.mocked(window.db.document.selectAndImport).mockResolvedValueOnce([{ success: true, document: paper('a') }])
+  vi.mocked(window.db.document.selectAndImport).mockResolvedValueOnce([imported(paper('a'))])
   vi.mocked(ElMessageBox.confirm).mockReturnValueOnce(confirmation.promise)
   const pending = vm.triggerUpload()
   await flushPromises()
@@ -247,7 +254,7 @@ it('does not let a detached duplicate confirmation change later navigation', asy
 })
 it('keeps a new native import visible after an earlier completion timer expires', async () => {
   const { wrapper, vm } = await mountLibrary()
-  vi.mocked(window.db.document.selectAndImport).mockResolvedValueOnce([{ success: true, document: paper('first') }])
+  vi.mocked(window.db.document.selectAndImport).mockResolvedValueOnce([imported(paper('first'))])
   await vm.triggerUpload(); await flushPromises()
   await vi.advanceTimersByTimeAsync(2000)
   const second = deferred<DocumentImportResult[]>()
@@ -255,7 +262,7 @@ it('keeps a new native import visible after an earlier completion timer expires'
   const pending = vm.triggerUpload(); await flushPromises()
   await vi.advanceTimersByTimeAsync(3000)
   expect(wrapper.find('.import-panel').exists()).toBe(true)
-  second.resolve([{ success: true, document: paper('second') }])
+  second.resolve([imported(paper('second'))])
   await pending; await flushPromises()
   await vi.advanceTimersByTimeAsync(2499)
   expect(wrapper.find('.import-panel').exists()).toBe(true)

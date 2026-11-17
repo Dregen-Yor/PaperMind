@@ -142,3 +142,16 @@ describe('paper-scoped highlight synchronization', () => {
     expect(store.highlights).toEqual([first])
   })
 })
+
+it.each(['docx', 'markdown', 'unknown'] as const)('rejects deletion for a %s highlight owner before IPC', async type => {
+  const store = usePaperStore()
+  if (type !== 'unknown') store.highlightsByPaper.bad = [{ ...first, paperId: 'bad' }]
+  const { useDocumentStore } = await import('../stores/document')
+  const documents = useDocumentStore()
+  if (type !== 'unknown') documents.documents = [{
+    id: 'bad', type, knowledgeBaseId: 'default', title: 'Bad', creators: [], description: '', year: 0,
+    tags: [], status: 'unread', sourceName: 'bad.' + type, sourceHash: 'a'.repeat(64), sourceSize: 3, addedAt: 0, updatedAt: 0,
+  }]
+  await expect(store.removeHighlight(first.id, type === 'unknown' ? 'forged-pdf' : 'bad')).rejects.toThrow('PDF')
+  expect(db.remove).not.toHaveBeenCalled()
+})

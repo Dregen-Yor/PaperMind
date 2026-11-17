@@ -1,11 +1,13 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
+import { documentFromPaper } from './fixtures/localDocument'
 import { usePaperStore } from '../stores/paper'
 
 describe('usePaperStore', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
-    ;(globalThis as any).mockDb.paper.list.mockResolvedValue([])
+    vi.clearAllMocks()
+    ;(globalThis as any).mockDb.document.list.mockResolvedValue([])
     ;(globalThis as any).mockDb.kb.list.mockResolvedValue([
       { id: 'default', name: '默认知识库', description: '', color: '#409EFF', createdAt: 0 },
     ])
@@ -51,9 +53,9 @@ describe('usePaperStore', () => {
   })
 
   it('removePaper filters from papers array', async () => {
-    ;(globalThis as any).mockDb.paper.list.mockResolvedValue([
-      { id: 'p1', title: 'A', authors: [], abstract: '', year: 0, tags: [], status: 'unread', fileName: 'a.pdf', addedAt: 1, knowledgeBaseId: 'default' },
-    ])
+    ;(globalThis as any).mockDb.document.list.mockResolvedValue([
+      { id: 'p1', title: 'A', authors: [], abstract: '', year: 0, tags: [], status: 'unread' as const, fileHash: '', fileName: 'a.pdf', addedAt: 1, knowledgeBaseId: 'default' },
+    ].map(documentFromPaper))
     const store = usePaperStore()
     await store.init()
     await store.removePaper('p1')
@@ -61,9 +63,9 @@ describe('usePaperStore', () => {
   })
 
   it('updatePaper merges patch into local state', async () => {
-    ;(globalThis as any).mockDb.paper.list.mockResolvedValue([
-      { id: 'p1', title: 'Old', authors: [], abstract: '', year: 0, tags: [], status: 'unread', fileName: 'a.pdf', addedAt: 1, knowledgeBaseId: 'default' },
-    ])
+    ;(globalThis as any).mockDb.document.list.mockResolvedValue([
+      { id: 'p1', title: 'Old', authors: [], abstract: '', year: 0, tags: [], status: 'unread' as const, fileHash: '', fileName: 'a.pdf', addedAt: 1, knowledgeBaseId: 'default' },
+    ].map(documentFromPaper))
     const store = usePaperStore()
     await store.init()
     await store.updatePaper('p1', { status: 'done', title: 'New' })
@@ -73,10 +75,10 @@ describe('usePaperStore', () => {
   })
 
   it('getPapersByKb returns only matching papers', async () => {
-    ;(globalThis as any).mockDb.paper.list.mockResolvedValue([
-      { id: 'p1', title: 'A', authors: [], abstract: '', year: 0, tags: [], status: 'unread', fileName: 'a.pdf', addedAt: 1, knowledgeBaseId: 'kb1' },
-      { id: 'p2', title: 'B', authors: [], abstract: '', year: 0, tags: [], status: 'unread', fileName: 'b.pdf', addedAt: 2, knowledgeBaseId: 'default' },
-    ])
+    ;(globalThis as any).mockDb.document.list.mockResolvedValue([
+      { id: 'p1', title: 'A', authors: [], abstract: '', year: 0, tags: [], status: 'unread' as const, fileHash: '', fileName: 'a.pdf', addedAt: 1, knowledgeBaseId: 'kb1' },
+      { id: 'p2', title: 'B', authors: [], abstract: '', year: 0, tags: [], status: 'unread' as const, fileHash: '', fileName: 'b.pdf', addedAt: 2, knowledgeBaseId: 'default' },
+    ].map(documentFromPaper))
     const store = usePaperStore()
     await store.init()
     expect(store.getPapersByKb('kb1').value).toHaveLength(1)

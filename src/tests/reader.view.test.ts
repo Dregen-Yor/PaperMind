@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, shallowMount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, nextTick } from 'vue'
 import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { documentFromPaper } from './fixtures/localDocument'
 import ReaderView from '../views/ReaderView.vue'
 import ChatPanel from '../components/ChatPanel.vue'
 import PdfViewer from '../components/PdfViewer.vue'
@@ -31,6 +32,10 @@ afterEach(() => {
 })
 
 describe('reader conversation lifecycle', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(window.db.document.list).mockResolvedValue(papers.map(documentFromPaper))
+  })
   it('restores a requested conversation only for its paper, including query-only navigation', async () => {
     const pinia = createPinia()
     const paperStore = usePaperStore(pinia)
@@ -185,4 +190,28 @@ describe('reader conversation lifecycle', () => {
     expect(scrollToEvidence).toHaveBeenCalledWith({ label: 'p3', paperId: 'a', startPage: 2, endPage: 2,
       region: { x: 0.1, y: 0.2, width: 0.4, height: 0.08 }, quote: 'Measured score' })
   })
+})
+
+it('starts a direct reader link from canonical documents and persists status through document metadata', async () => {
+  vi.clearAllMocks()
+  const pinia = createPinia(), legacy = usePaperStore(pinia), chats = useChatStore(pinia)
+  const { useDocumentStore } = await import('../stores/document')
+  const documents = useDocumentStore(pinia)
+  const row = { id: 'Cold-PDF', type: 'pdf' as const, knowledgeBaseId: 'default', title: 'Cold PDF', creators: [], description: '', year: 2026, tags: [], status: 'unread' as const, sourceName: 'cold.pdf', sourceHash: 'a'.repeat(64), sourceSize: 3, addedAt: 1, updatedAt: 1 }
+  vi.mocked(window.db.document.list).mockResolvedValue([row])
+  vi.mocked(window.db.document.get).mockResolvedValue(row)
+  vi.mocked(window.db.document.update).mockImplementation(async (_id, patch) => ({ ...row, ...patch }))
+  vi.mocked(window.db.paper.contentUrl).mockResolvedValue('papermind-paper://paper/Cold-PDF')
+  chats.loaded = true
+  vi.spyOn(chats, 'newConversation').mockResolvedValue({ id: 'conv', title: '', paperIds: [row.id], messages: [], createdAt: 1 })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/library/:id', component: ReaderView }] })
+  await router.push('/library/Cold-PDF')
+  wrapper = shallowMount(ReaderView, { global: { plugins: [pinia, router], stubs: { ElButton: true, ElIcon: true, ElSelect: true, ElOption: true, ElEmpty: true } } })
+  await flushPromises()
+  expect(documents.loaded).toBe(true)
+  expect(legacy.getPaper(row.id)?.title).toBe('Cold PDF')
+  expect(documents.getDocument(row.id)?.status).toBe('reading')
+  expect(window.db.document.update).toHaveBeenCalledWith('Cold-PDF', { status: 'reading' })
+  expect(window.db.paper.list).not.toHaveBeenCalled()
+  expect(window.db.paper.update).not.toHaveBeenCalled()
 })

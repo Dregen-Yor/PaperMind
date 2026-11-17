@@ -21,13 +21,16 @@ const savedPaper: Paper = { id: 'a', knowledgeBaseId: 'default', title: 'Edited 
   tags: ['keep'], status: 'done', fileName: 'original.pdf', fileHash: 'a'.repeat(64), addedAt: 1 }
 const savedDocument: LocalDocument = { id: 'a', knowledgeBaseId: 'default', type: 'pdf', title: savedPaper.title, creators: savedPaper.authors, description: '', year: 2026, tags: ['keep'], status: 'done', sourceName: 'original.pdf', sourceHash: 'a'.repeat(64), sourceSize: 20, addedAt: 1, updatedAt: 1 }
 const stubs = Object.fromEntries(['ElButton', 'ElIcon', 'ElSelect', 'ElOption', 'ElEmpty', 'ElInput', 'ElDialog', 'ElForm', 'ElFormItem', 'ElDropdown', 'ElDropdownMenu', 'ElDropdownItem', 'ElProgress', 'ElTag'].map(name => [name, true]))
+let repaired = false
 let wrapper: VueWrapper | undefined
 beforeEach(() => {
   vi.clearAllMocks()
+  repaired = false
   vi.mocked(window.db.paper.contentUrl).mockResolvedValue(null)
   vi.mocked(window.db.paper.restoreFile).mockResolvedValue(undefined)
-  vi.mocked(window.db.document.sourceUrl).mockResolvedValue(null)
-  vi.mocked(window.db.document.selectAndImport).mockResolvedValue([{ success: true, document: savedDocument }])
+  vi.mocked(window.db.document.sourceUrl).mockImplementation(async () => repaired ? 'papermind-document://a/source' : null)
+  vi.mocked(window.db.document.get).mockImplementation(async id => ({ ...savedDocument, id }))
+  vi.mocked(window.db.document.selectAndImport).mockImplementation(async () => { repaired = true; return [{ success: true, document: savedDocument }] })
 })
 afterEach(() => { wrapper?.unmount(); wrapper = undefined })
 
@@ -36,11 +39,12 @@ async function mountView(component: typeof ReaderView | typeof LibraryView) {
   const papers = usePaperStore(pinia)
   papers.loaded = true
   papers.papers = [{ ...savedPaper }, { ...savedPaper, id: 'b' }]
-  if (component === LibraryView) {
+  {
     const documents = useDocumentStore(pinia)
     documents.loaded = true
     documents.knowledgeBases = [{ id: 'default', name: '默认知识库', description: '', color: '', createdAt: 0 }]
-    documents.documents = [savedDocument]
+    documents.acceptDocument(savedDocument)
+    if (component === ReaderView) documents.acceptDocument({ ...savedDocument, id: 'b' })
   }
   const chats = useChatStore(pinia)
   chats.loaded = true
@@ -106,7 +110,7 @@ describe('missing PDF repair entry points', () => {
 
   it('explains why a legacy paper cannot be safely reassociated', async () => {
     const { papers } = await mountView(ReaderView)
-    papers.papers[0].fileHash = ''
+    papers.getPaper('a')!.fileHash = ''
     await flushPromises()
     expect(wrapper!.text()).toContain('没有可信的原文件哈希')
     expect(wrapper!.find('.repair-pdf-button').exists()).toBe(false)

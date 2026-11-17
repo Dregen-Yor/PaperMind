@@ -30,7 +30,7 @@ app startup
 
 补回源文件要求类型、SHA-256 和大小完全一致，在原生选择器返回后重新检查文档身份，并通过独占硬链接发布暂存源文件；不替换已存在的源文件，也不重建资源目录。修复不修改 SQL 元数据；未完成清理的暂存文件由同一文件事务日志在启动恢复时移除。DOCX 深层 ZIP/XML 预检及 Markdown 资源收集尚未接入这一基础导入边界。
 
-本地文献库使用 `document` store 管理全部格式、知识库、搜索、排序和元数据，原生导入队列只调用 `document:selectAndImport`，不会自动索引或调用摘要/Docling。`document:update` 仅允许标题、创作者、描述、年份、标签、阅读状态和知识库变更，主进程验证字段及目标知识库；来源类型、ID、文件名、哈希和大小不可变。`pdfDocuments` 向临时 `paper` store 单向投影 PDF 元数据，显式索引/摘要/问答/批注入口重新检查原生文档类型。旧阅读页对已知 PDF 的元数据操作转发至 document store，再由同一投影刷新 PDF 兼容状态，不重复持久化。
+本地文献库使用 `document` store 管理全部格式、知识库、搜索、排序和元数据，原生导入队列通过 `document:selectAndImport` 导入，并在交互确认前以 `document:get` 统一核对成功项，不会自动索引或调用摘要/Docling。`document:update` 仅允许标题、创作者、描述、年份、标签、阅读状态和知识库变更，主进程验证字段及目标知识库；来源类型、ID、文件名、哈希和大小不可变。`pdfDocuments` 向临时 `paper` store 单向投影 PDF 元数据，显式索引/摘要/问答/批注入口重新检查原生文档类型。App、直接进入阅读页和临时 paper store 的初始化统一委托 document store；旧阅读页的元数据操作始终转发至 document store，再由同一投影刷新 PDF 兼容状态，不重复持久化。导入结果不会在重复项确认后重新写回旧 DTO；本地 mutation generation 防止进行中的原生读取覆盖已完成的删除或修改，打开现有条目前再次核验元数据存在和受管来源可读性。批注删除从缓存中确定真实归属，再检查该归属的本地及原生 PDF 类型，未知归属直接拒绝。
 
 现有 PDF 阅读 UI 仍通过临时 `window.db.paper` 兼容门面工作：
 

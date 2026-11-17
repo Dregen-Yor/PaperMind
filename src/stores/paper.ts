@@ -17,24 +17,18 @@ export const usePaperStore = defineStore('paper', () => {
   const loaded = ref(false)
 
   async function init() {
-    if (loaded.value) return
-    knowledgeBases.value = await window.db.kb.list()
-    papers.value = await window.db.paper.list()
+    await useDocumentStore().init()
     loaded.value = true
   }
 
   async function addKnowledgeBase(name: string, description: string, color: string) {
-    const kb: KnowledgeBase = { id: crypto.randomUUID(), name, description, color, createdAt: Date.now() }
-    await window.db.kb.create(kb)
-    knowledgeBases.value.push(kb)
-    return kb
+    await init()
+    return useDocumentStore().addKnowledgeBase(name, description, color)
   }
 
   async function removeKnowledgeBase(id: string) {
-    for (const paper of papers.value.filter(p => p.knowledgeBaseId === id)) useVisualSummaryStore().cancel('paper', paper.id)
-    await window.db.kb.remove(id)
-    knowledgeBases.value = knowledgeBases.value.filter(k => k.id !== id)
-    papers.value = papers.value.filter(p => p.knowledgeBaseId !== id)
+    await init()
+    await useDocumentStore().removeKnowledgeBase(id)
   }
 
   // paper includes fileData (base64); it is written to disk in the main process and not kept in memory
@@ -42,30 +36,24 @@ export const usePaperStore = defineStore('paper', () => {
     const id = crypto.randomUUID()
     const addedAt = Date.now()
     await window.db.paper.create({ ...paper, id, addedAt })
-    const { fileData, ...meta } = paper
-    papers.value.unshift({ ...meta, id, addedAt } as Paper)
+    await init()
+    await useDocumentStore().reconcileDocument(id)
     return id
   }
 
   async function removePaper(id: string) {
-    useVisualSummaryStore().cancel('paper', id)
-    await window.db.paper.remove(id)
-    papers.value = papers.value.filter(p => p.id !== id)
+    await init()
+    await requirePdfDocument(id)
+    await useDocumentStore().removeDocument(id)
   }
 
   async function updatePaper(id: string, patch: Partial<Paper>) {
-    const documents = useDocumentStore()
-    if (documents.getDocument(id)) {
-      await requirePdfDocument(id)
-      const fields = { title: 'title', authors: 'creators', abstract: 'description', year: 'year', tags: 'tags', status: 'status', knowledgeBaseId: 'knowledgeBaseId' } as const
-      const metadata = Object.fromEntries(Object.entries(patch).flatMap(([key, value]) =>
-        Object.hasOwn(fields, key) ? [[fields[key as keyof typeof fields], value]] : []))
-      await documents.updateDocument(id, metadata)
-      return
-    }
-    await window.db.paper.update(id, patch)
-    const idx = papers.value.findIndex(p => p.id === id)
-    if (idx !== -1) papers.value[idx] = { ...papers.value[idx], ...patch }
+    await init()
+    await requirePdfDocument(id)
+    const fields = { title: 'title', authors: 'creators', abstract: 'description', year: 'year', tags: 'tags', status: 'status', knowledgeBaseId: 'knowledgeBaseId' } as const
+    const metadata = Object.fromEntries(Object.entries(patch).flatMap(([key, value]) =>
+      Object.hasOwn(fields, key) ? [[fields[key as keyof typeof fields], value]] : []))
+    await useDocumentStore().updateDocument(id, metadata)
   }
 
   // read PDF binary (base64) on demand
@@ -157,6 +145,11 @@ export const usePaperStore = defineStore('paper', () => {
   }
 
   async function removeHighlight(id: string, paperId = highlightPaperId(id)) {
+    const owner = highlightPaperId(id)
+    if (!owner || owner !== paperId) throw new Error('请先打开 PDF 并加载批注后重试')
+    const document = useDocumentStore().getDocument(owner)
+    if (document && document.type !== 'pdf') throw new Error('此功能仅支持 PDF 文档')
+    await requirePdfDocument(owner)
     await window.db.highlight.remove(id)
     if (paperId !== undefined) {
       publishHighlights(paperId, (highlightsByPaper.value[paperId] ?? []).filter(h => h.id !== id))

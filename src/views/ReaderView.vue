@@ -281,6 +281,10 @@ watch([() => paper.value?.id, () => chatStore.loaded], async ([id, chatReady], _
 }, { immediate: true })
 
 onMounted(() => {
+  void paperStore.init().catch(() => {
+    fileError.value = '论文未能加载，请返回文献库后重试。'
+    loadingPdf.value = false
+  })
   window.addEventListener('mousemove', onMove)
   window.addEventListener('mouseup', stopResize)
 })

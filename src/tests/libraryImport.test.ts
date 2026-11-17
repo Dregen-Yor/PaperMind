@@ -12,7 +12,12 @@ const document = (id: string, type: LocalDocumentType = 'pdf', knowledgeBaseId =
   id, type, knowledgeBaseId, title: id, creators: [], description: '', year: 2026, tags: [],
   status: 'unread', sourceName: `${id}.${type}`, sourceHash: id, sourceSize: 10, addedAt: 1, updatedAt: 1,
 })
-const imported = (id: string, type: LocalDocumentType = 'pdf', kb = 'default'): DocumentImportResult => ({ success: true, document: document(id, type, kb) })
+const nativeRows = new Map<string, LocalDocument>()
+const imported = (id: string, type: LocalDocumentType = 'pdf', kb = 'default'): DocumentImportResult => {
+  const row = document(id, type, kb)
+  nativeRows.set(id, row)
+  return { success: true, document: row }
+}
 function deferred<T>() {
   let resolve!: (value: T) => void
   const promise = new Promise<T>(finish => { resolve = finish })
@@ -21,8 +26,10 @@ function deferred<T>() {
 beforeEach(() => {
   vi.clearAllMocks()
   setActivePinia(createPinia())
+  nativeRows.clear()
   vi.mocked(window.db.document.list).mockResolvedValue([])
-  vi.mocked(window.db.document.get).mockImplementation(async id => document(id))
+  vi.mocked(window.db.document.get).mockImplementation(async id => nativeRows.get(id) ?? useDocumentStore().getDocument(id) ?? null)
+  vi.mocked(window.db.document.remove).mockImplementation(async id => { nativeRows.delete(id) })
   vi.mocked(window.db.document.selectAndImport).mockResolvedValue([])
   vi.mocked(window.db.document.sourceUrl).mockImplementation(async id => `papermind-document://${id}/source`)
   vi.mocked(ElMessageBox.confirm).mockRejectedValue('cancel')
@@ -160,7 +167,7 @@ it('projects native PDF metadata into mounted compatibility consumers without a 
 it('opens an existing entry when native reimport repairs its missing source without metadata loss', async () => {
   const store = useDocumentStore(); await store.init()
   store.documents = [document('Existing-ID')]
-  vi.mocked(window.db.document.sourceUrl).mockResolvedValue(null)
+  vi.mocked(window.db.document.sourceUrl).mockResolvedValueOnce(null).mockResolvedValue('papermind-document://Existing-ID/source')
   vi.mocked(window.db.document.selectAndImport).mockResolvedValue([imported('Existing-ID')])
   expect(await useLibraryImportStore().enqueueNative('default')).toBe('Existing-ID')
   expect(ElMessageBox.confirm).not.toHaveBeenCalled()
@@ -179,4 +186,76 @@ it('rejects note writes when no PDF owner is known', async () => {
   const { usePaperStore } = await import('../stores/paper')
   await expect(usePaperStore().updateHighlight('unknown-note', { note: 'Text' })).rejects.toThrow('PDF')
   expect(window.db.highlight.update).not.toHaveBeenCalled()
+})
+
+it('does not resurrect a deleted later duplicate while an earlier confirmation waits', async () => {
+  vi.useFakeTimers()
+  try {
+    const a = document('A'), b = document('B')
+    const native = new Map([[a.id, a], [b.id, b]])
+    vi.mocked(window.db.document.list).mockResolvedValue([a, b])
+    vi.mocked(window.db.document.get).mockImplementation(async id => native.get(id) ?? null)
+    vi.mocked(window.db.document.remove).mockImplementation(async id => { native.delete(id) })
+    vi.mocked(window.db.document.selectAndImport).mockResolvedValue([{ success: true, document: a }, { success: true, document: b }])
+    const confirmation = deferred<Awaited<ReturnType<typeof ElMessageBox.confirm>>>()
+    vi.mocked(ElMessageBox.confirm).mockReturnValueOnce(confirmation.promise)
+    const store = useDocumentStore(); await store.init()
+    const importing = useLibraryImportStore().enqueueNative('default')
+    await flushPromises()
+    const { useLibraryWorkspaceStore } = await import('../stores/libraryWorkspace')
+    useLibraryWorkspaceStore().scheduleDelete(b)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(store.getDocument('B')).toBeUndefined()
+    confirmation.resolve('confirm' as Awaited<ReturnType<typeof ElMessageBox.confirm>>)
+    expect(await importing).toBe('A')
+    expect(store.getDocument('B')).toBeUndefined()
+    expect(ElMessageBox.confirm).toHaveBeenCalledTimes(1)
+  } finally { vi.useRealTimers() }
+})
+it('rejects a stale native read completing after document deletion', async () => {
+  const b = document('B')
+  vi.mocked(window.db.document.list).mockResolvedValue([b])
+  const read = deferred<LocalDocument | null>()
+  vi.mocked(window.db.document.get).mockReturnValueOnce(read.promise).mockResolvedValue(null)
+  vi.mocked(window.db.document.selectAndImport).mockResolvedValue([{ success: true, document: b }])
+  const store = useDocumentStore(); await store.init()
+  const importing = useLibraryImportStore().enqueueNative('default')
+  await flushPromises()
+  expect(window.db.document.get).toHaveBeenCalledWith('B')
+  await store.removeDocument('B')
+  read.resolve(b)
+  expect(await importing).toBe('')
+  expect(store.getDocument('B')).toBeUndefined()
+})
+it('rechecks the confirmed duplicate before opening it', async () => {
+  const a = document('A')
+  let exists = true
+  vi.mocked(window.db.document.list).mockResolvedValue([a])
+  vi.mocked(window.db.document.get).mockImplementation(async () => exists ? a : null)
+  vi.mocked(window.db.document.selectAndImport).mockResolvedValue([{ success: true, document: a }])
+  const confirmation = deferred<Awaited<ReturnType<typeof ElMessageBox.confirm>>>()
+  vi.mocked(ElMessageBox.confirm).mockReturnValueOnce(confirmation.promise)
+  const store = useDocumentStore(); await store.init()
+  const importing = useLibraryImportStore().enqueueNative('default')
+  await flushPromises()
+  exists = false
+  await store.removeDocument('A')
+  confirmation.resolve('confirm' as Awaited<ReturnType<typeof ElMessageBox.confirm>>)
+  expect(await importing).toBe('')
+  expect(store.getDocument('A')).toBeUndefined()
+})
+it('initializes legacy compatibility through the canonical store without a delayed legacy overwrite', async () => {
+  const { usePaperStore } = await import('../stores/paper')
+  const stale = deferred<Awaited<ReturnType<typeof window.db.paper.list>>>()
+  vi.mocked(window.db.paper.list).mockReturnValueOnce(stale.promise)
+  vi.mocked(window.db.document.list).mockResolvedValue([document('Canonical'), document('Word', 'docx')])
+  const legacy = usePaperStore(), store = useDocumentStore()
+  const initializing = legacy.init()
+  await store.init()
+  store.acceptDocument(document('New-PDF'))
+  stale.resolve([{ id: 'Stale' } as never])
+  await initializing
+  expect(legacy.papers.map(row => row.id)).toEqual(['New-PDF', 'Canonical'])
+  expect(window.db.paper.list).not.toHaveBeenCalled()
+  expect(window.db.document.list).toHaveBeenCalledTimes(1)
 })

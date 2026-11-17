@@ -64,6 +64,7 @@
 import { computed, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import { Collection, ChatDotRound, Document, Link, Setting, Star } from '@element-plus/icons-vue'
+import { useDocumentStore } from './stores/document'
 import { usePaperStore } from './stores/paper'
 import { useChatStore } from './stores/chat'
 
@@ -71,13 +72,14 @@ const paperMindMark = new URL('../assets/brand/papermind-mark.svg', import.meta.
 const paperMindWordmark = new URL('../assets/brand/papermind-wordmark.svg', import.meta.url).href
 
 const paperStore = usePaperStore()
+const documentStore = useDocumentStore()
 const chatStore = useChatStore()
 const route = useRoute()
 const isReading = computed(() => route.path.startsWith('/library/') || route.path === '/web-preview' || route.path === '/reading-map')
 const readingPapers = computed(() => paperStore.papers.filter(paper => paper.status === 'reading').slice(0, 4))
 
 onMounted(async () => {
-  await Promise.all([paperStore.init(), chatStore.init()])
+  await Promise.all([documentStore.init(), chatStore.init()])
 })
 
 const navItems = [

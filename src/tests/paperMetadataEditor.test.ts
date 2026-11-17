@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
+import { documentFromPaper } from './fixtures/localDocument'
 import Editor from '../components/PaperMetadataEditor.vue'
 import { useDocumentStore } from '../stores/document'
 import type { LocalDocument } from '../types/document'
@@ -14,7 +15,10 @@ const stubs = {
 function setup(input = paper) {
   const pinia = createPinia()
   const store = usePaperStore(pinia)
-  store.papers = [{ ...input }]
+  const documents = useDocumentStore(pinia)
+  documents.loaded = true
+  documents.acceptDocument(documentFromPaper(input))
+  vi.mocked(window.db.document.update).mockImplementation(async (id, patch) => ({ ...documents.getDocument(id)!, ...patch }))
   const wrapper = mount(Editor, { props: { paper: input }, global: { plugins: [pinia], stubs } })
   return { wrapper, store }
 }
@@ -44,7 +48,7 @@ describe('manual paper metadata editing', () => {
   it('retains edits on write failure and allows retry', async () => {
     const { wrapper, store } = setup()
     expect(wrapper.find('[aria-label="论文标题"]').exists()).toBe(true)
-    vi.mocked(window.db.paper.update).mockRejectedValueOnce(new Error('磁盘只读'))
+    vi.mocked(window.db.document.update).mockRejectedValueOnce(new Error('磁盘只读'))
     await wrapper.get('[aria-label="论文标题"]').setValue('Retry title')
     await wrapper.get('form').trigger('submit'); await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('磁盘只读')

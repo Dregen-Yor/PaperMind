@@ -10,6 +10,8 @@ export const useDocumentStore = defineStore('document', () => {
   const knowledgeBases = ref<KnowledgeBase[]>([])
   const loaded = ref(false)
   const pdfDocuments = computed(() => documents.value.filter(document => document.type === 'pdf'))
+  const revisions = new Map<string, number>()
+  function revise(id: string) { revisions.set(id, (revisions.get(id) ?? 0) + 1) }
   let loading: Promise<void> | undefined
   async function init() {
     if (loaded.value) return
@@ -25,6 +27,7 @@ export const useDocumentStore = defineStore('document', () => {
   }
   function projectPdfs() {
     const legacy = usePaperStore()
+    legacy.loaded = loaded.value
     legacy.knowledgeBases = knowledgeBases.value
     legacy.papers = pdfDocuments.value.map(document => ({
       id: document.id, knowledgeBaseId: document.knowledgeBaseId, title: document.title,
@@ -35,18 +38,38 @@ export const useDocumentStore = defineStore('document', () => {
   }
   function getDocument(id: string) { return documents.value.find(document => document.id === id) }
   function acceptDocument(document: LocalDocument) {
+    revise(document.id)
     const index = documents.value.findIndex(row => row.id === document.id)
     if (index < 0) documents.value.unshift(document)
     else documents.value[index] = document
     projectPdfs()
   }
+  async function reconcileDocument(id: string) {
+    const revision = revisions.get(id) ?? 0
+    const document = await window.db.document.get(id)
+    // A mutation completed while this native read was in flight; its result wins.
+    if ((revisions.get(id) ?? 0) !== revision) return getDocument(id) ?? null
+    if (document && knowledgeBases.value.some(kb => kb.id === document.knowledgeBaseId)) {
+      acceptDocument(document)
+      return document
+    }
+    if (getDocument(id)) {
+      revise(id)
+      documents.value = documents.value.filter(document => document.id !== id)
+      projectPdfs()
+    }
+    return null
+  }
   async function updateDocument(id: string, patch: DocumentMetadataPatch) {
+    revise(id)
     const document = await window.db.document.update(id, patch)
     acceptDocument(document)
   }
   async function removeDocument(id: string) {
+    revise(id)
     if (getDocument(id)?.type === 'pdf') useVisualSummaryStore().cancel('paper', id)
     await window.db.document.remove(id)
+    revise(id)
     documents.value = documents.value.filter(document => document.id !== id)
     projectPdfs()
   }
@@ -61,12 +84,14 @@ export const useDocumentStore = defineStore('document', () => {
     for (const document of pdfDocuments.value.filter(row => row.knowledgeBaseId === id)) {
       useVisualSummaryStore().cancel('paper', document.id)
     }
+    for (const document of documents.value.filter(row => row.knowledgeBaseId === id)) revise(document.id)
     await window.db.kb.remove(id)
+    for (const document of documents.value.filter(row => row.knowledgeBaseId === id)) revise(document.id)
     documents.value = documents.value.filter(document => document.knowledgeBaseId !== id)
     knowledgeBases.value = knowledgeBases.value.filter(kb => kb.id !== id)
     projectPdfs()
   }
-  return { documents, pdfDocuments, knowledgeBases, loaded, init, getDocument, acceptDocument, updateDocument, removeDocument, addKnowledgeBase, removeKnowledgeBase }
+  return { documents, pdfDocuments, knowledgeBases, loaded, init, getDocument, acceptDocument, reconcileDocument, updateDocument, removeDocument, addKnowledgeBase, removeKnowledgeBase }
 })
 
 // Recheck the authoritative native type for direct calls and stale selections.
