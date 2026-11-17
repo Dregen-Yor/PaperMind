@@ -74,3 +74,7 @@ export interface DocumentError {
 export type DocumentImportResult =
   | { success: true; document: LocalDocument }
   | { success: false; sourceName: string; error: DocumentError }
+
+export type DocumentMetadataPatch = Partial<Pick<LocalDocument,
+  'title' | 'creators' | 'description' | 'year' | 'tags' | 'status' | 'knowledgeBaseId'
+>>

@@ -1,3 +1,4 @@
+import { requirePdfDocument } from './document'
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import type { LLMProfile } from './chat'
@@ -13,6 +14,7 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
   const states = ref<Record<string, VisualSummaryState>>({})
   const generations = new Map<string, Promise<VisualSummaryResult>>()
   const preparations = new Map<string, Promise<ParsedSummaryInput>>()
+  const admissions = new Map<string, Promise<void>>()
   const generationQueues = new Map<string, Promise<VisualSummaryResult>>()
   const controllers = new Map<string, AbortController>()
   const revisions = new Map<string, number>()
@@ -41,6 +43,7 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
     sourceVersions.set(key, version)
   }
   async function load(kind: 'paper' | 'web', sourceId: string, sourceHash?: string) {
+    if (kind === 'paper') await requirePdfDocument(sourceId)
     const key = keyOf(kind, sourceId), state = stateFor(key), revision = revisions.get(key) ?? 0
     if (sourceHash && state.report && state.report.sourceHash !== sourceHash) { state.report = null; state.content = ''; state.truncated = false }
     if (state.generating || state.preparing) return state
@@ -66,10 +69,14 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
   async function prepare(input: ParsedSummaryInput, _profile?: LLMProfile): Promise<ParsedSummaryInput> {
     if (!isParsedDocument(input.document) || !input.document.items.length) throw new Error('原文未解析出可用于摘要的材料')
     bindVersion(input)
+    if (input.kind === 'paper') await requirePdfDocument(input.sourceId)
     return input
   }
   async function parseSource(kind: 'paper' | 'web', sourceId: string) {
-    const key = keyOf(kind, sourceId), existing = preparations.get(key)
+    const key = keyOf(kind, sourceId), initialRevision = revisions.get(key) ?? 0
+    if (kind === 'paper') await requirePdfDocument(sourceId)
+    check(key, initialRevision)
+    const existing = preparations.get(key)
     if (existing) return existing
     const revision = revisions.get(key) ?? 0, state = stateFor(key)
     state.preparing = true; state.error = ''; state.progress = kind === 'paper' ? '正在解析论文正文、图表与公式…' : '正在解析已保存网页的正文与素材…'
@@ -94,10 +101,22 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
     const prepared = prepare(input)
     const profile = { ...requestedProfile }, key = keyOf(input.kind, input.sourceId), state = stateFor(key)
     const revision = revisions.get(key) ?? 0
-    await prepared
-    check(key, revision)
-    const fingerprint = await parsedSummaryFingerprint(input, profile)
-    check(key, revision)
+    // Reserve arrival order before asynchronous type checks and fingerprinting.
+    const priorAdmission = admissions.get(key)
+    let release!: () => void
+    const admission = new Promise<void>(resolve => { release = resolve })
+    admissions.set(key, admission)
+    let fingerprint: string
+    try {
+      await prepared
+      if (priorAdmission) await priorAdmission
+      check(key, revision)
+      fingerprint = await parsedSummaryFingerprint(input, profile)
+      check(key, revision)
+    } finally {
+      release()
+      if (admissions.get(key) === admission) admissions.delete(key)
+    }
     const versionKey = `${key}:${revision}:${fingerprint}:${force}:${previous}`
     const ongoing = generations.get(versionKey)
     if (ongoing) return ongoing

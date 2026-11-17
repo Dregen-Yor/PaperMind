@@ -9,6 +9,7 @@ const db: DbApi = {
   document: {
     list: () => invoke('document:list'),
     get: id => invoke('document:get', id),
+    update: (id, patch) => invoke('document:update', id, patch),
     selectAndImport: knowledgeBaseId => invoke('document:selectAndImport', knowledgeBaseId),
     remove: id => invoke('document:remove', id),
     sourceUrl: id => invoke('document:sourceUrl', id),

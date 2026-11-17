@@ -57,3 +57,15 @@ it('resolves a canonical protocol host to its unique original ID without weakeni
   expect(repo.getByProtocolHost('legacy-doc')).toBeNull()
   expect(repo.getByProtocolHost('Legacy-Doc')).toBeNull()
 })
+it('updates mutable metadata on all formats while preserving source identity and validating targets', () => {
+  const repo = createDocumentRepository(db)
+  repo.create({ ...document('Word-ID'), type: 'docx' })
+  db.prepare('INSERT INTO knowledge_bases(id,name,created_at) VALUES (?,?,?)').run('other', 'Other', 1)
+  repo.update('Word-ID', { title: 'Edited', creators: ['Ada'], status: 'done', knowledgeBaseId: 'other' })
+  expect(repo.get('Word-ID')).toMatchObject({ title: 'Edited', creators: ['Ada'], status: 'done', knowledgeBaseId: 'other', type: 'docx', sourceHash: 'a'.repeat(64) })
+  for (const patch of [{ type: 'pdf' }, { sourceName: 'other.docx' }, { id: 'x' }, { year: '2026' }, { creators: [5] }, { status: 'bad' }, { knowledgeBaseId: 'missing' }]) {
+    expect(() => repo.update('Word-ID', patch as never)).toThrow()
+  }
+  expect(repo.get('Word-ID')?.knowledgeBaseId).toBe('other')
+  expect(() => repo.update('missing', { title: 'Edit' })).toThrow()
+})

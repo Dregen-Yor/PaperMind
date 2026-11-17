@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import Editor from '../components/PaperMetadataEditor.vue'
+import { useDocumentStore } from '../stores/document'
+import type { LocalDocument } from '../types/document'
 import { usePaperStore, type Paper } from '../stores/paper'
 
 const paper: Paper = { id: 'a', title: 'Old', authors: ['Alice'], year: 2020, tags: ['old'], abstract: '', fileName: 'a.pdf', fileHash: '', addedAt: 0, knowledgeBaseId: 'default', status: 'unread' }
@@ -51,4 +53,19 @@ describe('manual paper metadata editing', () => {
     await wrapper.get('form').trigger('submit'); await flushPromises()
     expect(store.getPaper('a')?.title).toBe('Retry title')
   })
+})
+
+it('edits a DOCX through canonical document metadata without using the PDF API', async () => {
+  const pinia = createPinia(), documents = useDocumentStore(pinia)
+  const document: LocalDocument = { id: 'Word-ID', type: 'docx', knowledgeBaseId: 'default', title: 'Word', creators: ['Ada'], description: '', year: 2020, tags: [], status: 'unread', sourceName: 'word.docx', sourceHash: 'a'.repeat(64), sourceSize: 100, addedAt: 1, updatedAt: 1 }
+  documents.documents = [document]
+  vi.mocked(window.db.document.update).mockImplementationOnce(async (_id, patch) => ({ ...document, ...patch, updatedAt: 2 }))
+  const wrapper = mount(Editor, { props: { paper: document }, global: { plugins: [pinia], stubs } })
+  await wrapper.get('[aria-label="文档标题"]').setValue('Edited Word')
+  await wrapper.get('[aria-label="文档作者"]').setValue('Ada;Lin')
+  await wrapper.get('form').trigger('submit'); await flushPromises()
+  expect(documents.getDocument('Word-ID')).toMatchObject({ title: 'Edited Word', creators: ['Ada', 'Lin'], type: 'docx', sourceName: 'word.docx' })
+  expect(window.db.paper.update).not.toHaveBeenCalled()
+  expect(wrapper.emitted('close')).toHaveLength(1)
+  wrapper.unmount()
 })

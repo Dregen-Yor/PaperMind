@@ -259,6 +259,11 @@ describe('native document IPC boundary', () => {
     expect(JSON.stringify(results)).not.toContain(taskRoot)
     expect(await invoke('document:get', document.id)).toEqual(document)
     expect(await invoke('document:list')).toContainEqual(document)
+    expect(await invoke('document:update', document.id, { title: 'Updated', status: 'done' })).toMatchObject({ title: 'Updated', status: 'done', sourceHash: document.sourceHash })
+    for (const patch of [{ sourceHash: 'b'.repeat(64) }, { status: 'invalid' }, { knowledgeBaseId: 'missing' }]) {
+      await expect(Promise.resolve().then(() => invoke('document:update', document.id, patch))).rejects.toThrow('无法访问文档')
+    }
+    expect(await invoke('document:get', document.id)).toMatchObject({ title: 'Updated', status: 'done', sourceHash: document.sourceHash })
     expect(await invoke('document:sourceUrl', document.id)).toBe(`papermind-document://${document.id}/source`)
     await invoke('document:openSource', document.id)
     expect(appPath.openPath).toHaveBeenCalledWith(expect.stringMatching(/source\.pdf$/))

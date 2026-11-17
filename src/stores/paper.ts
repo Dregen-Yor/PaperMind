@@ -1,3 +1,4 @@
+import { requirePdfDocument, useDocumentStore } from './document'
 import { defineStore } from 'pinia'
 import { useVisualSummaryStore } from './visualSummary'
 import { ref, computed } from 'vue'
@@ -53,6 +54,15 @@ export const usePaperStore = defineStore('paper', () => {
   }
 
   async function updatePaper(id: string, patch: Partial<Paper>) {
+    const documents = useDocumentStore()
+    if (documents.getDocument(id)) {
+      await requirePdfDocument(id)
+      const fields = { title: 'title', authors: 'creators', abstract: 'description', year: 'year', tags: 'tags', status: 'status', knowledgeBaseId: 'knowledgeBaseId' } as const
+      const metadata = Object.fromEntries(Object.entries(patch).flatMap(([key, value]) =>
+        Object.hasOwn(fields, key) ? [[fields[key as keyof typeof fields], value]] : []))
+      await documents.updateDocument(id, metadata)
+      return
+    }
     await window.db.paper.update(id, patch)
     const idx = papers.value.findIndex(p => p.id === id)
     if (idx !== -1) papers.value[idx] = { ...papers.value[idx], ...patch }
@@ -101,6 +111,7 @@ export const usePaperStore = defineStore('paper', () => {
     startOffset: number
     endOffset: number
   }) {
+    await requirePdfDocument(h.paperId)
     const highlight = { id: crypto.randomUUID(), ...h, createdAt: Date.now() }
     if (!activeHighlightPaperId.value) activeHighlightPaperId.value = highlight.paperId
     await window.db.highlight.create(highlight)
@@ -121,6 +132,7 @@ export const usePaperStore = defineStore('paper', () => {
       // Read again instead of replacing the persisted mutation with that snapshot.
       while (true) {
         const revision = highlightRevisions.get(paperId) ?? 0
+        await requirePdfDocument(paperId)
         const rows = await window.db.highlight.listByPaper(paperId)
         if (revision !== (highlightRevisions.get(paperId) ?? 0)) continue
         highlightsByPaper.value[paperId] = rows
@@ -136,6 +148,8 @@ export const usePaperStore = defineStore('paper', () => {
   }
 
   async function updateHighlight(id: string, patch: Partial<Pick<Highlight, 'note'>>, paperId = highlightPaperId(id)) {
+    if (paperId === undefined) throw new Error('请先打开 PDF 并加载批注后重试')
+    await requirePdfDocument(paperId)
     await window.db.highlight.update(id, patch)
     if (paperId !== undefined) {
       publishHighlights(paperId, (highlightsByPaper.value[paperId] ?? []).map(h => h.id === id ? { ...h, ...patch } : h))
@@ -150,6 +164,7 @@ export const usePaperStore = defineStore('paper', () => {
   }
 
   async function restoreHighlight(highlight: Highlight) {
+    await requirePdfDocument(highlight.paperId)
     if (!activeHighlightPaperId.value) activeHighlightPaperId.value = highlight.paperId
     await window.db.highlight.create(highlight)
     const rows = highlightsByPaper.value[highlight.paperId] ?? []

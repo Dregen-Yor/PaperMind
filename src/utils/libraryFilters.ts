@@ -1,3 +1,4 @@
+import type { LocalDocument, LocalDocumentType } from '../types/document'
 import type { Paper } from '../stores/paper'
 
 export interface LibraryFilters {
@@ -26,4 +27,16 @@ export function formatAuthors(authors: string[] | undefined, max = 4): string {
   if (list.length === 0) return '作者信息待补充'
   if (list.length <= max) return list.join(', ')
   return `${list.slice(0, max).join(', ')} 等 ${list.length - max} 位作者`
+}
+
+export function filterLibraryDocuments(documents: LocalDocument[], filters: LibraryFilters & { type?: LocalDocumentType | 'all' } = {}) {
+  const query = filters.query?.trim().toLowerCase() ?? ''
+  return documents.filter(document => {
+    if (filters.type && filters.type !== 'all' && document.type !== filters.type) return false
+    if (filters.status && filters.status !== 'all' && document.status !== filters.status) return false
+    return !query || [document.title, document.sourceName, ...document.creators, ...document.tags]
+      .some(value => value.toLowerCase().includes(query))
+  }).sort((a, b) => filters.sort === 'title'
+    ? (a.title || a.sourceName).localeCompare(b.title || b.sourceName, 'zh-CN', { sensitivity: 'base', numeric: true })
+    : b.addedAt - a.addedAt)
 }

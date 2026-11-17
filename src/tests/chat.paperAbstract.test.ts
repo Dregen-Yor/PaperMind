@@ -92,6 +92,7 @@ describe('paper summary tab generation', () => {
     const generate = vi.spyOn(useVisualSummaryStore(), 'generatePaper')
     const job = store.generatePaperAbstract('paper')
     const cancelled = expect(job).rejects.toThrow(/取消|停止/)
+    await vi.waitFor(() => expect(finishCache).toBeTypeOf('function'))
     store.stopPaperAbstract('paper')
     finishCache(null)
     await cancelled

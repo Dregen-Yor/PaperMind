@@ -1,3 +1,4 @@
+import { requirePdfDocument, useDocumentStore } from './document'
 import { validateServiceUrl, readBoundedJson } from '../utils/serviceSecurity'
 import { readProviderStream } from '../utils/providerStreams'
 import { createEk5Store } from '../utils/ek5/store'
@@ -698,6 +699,7 @@ export const useChatStore = defineStore('chat', () => {
     retrievalContextChars.value = value
   }
   async function indexPaper(paperId: string, _opts: IndexPaperOptions = {}): Promise<void> {
+    await requirePdfDocument(paperId)
     indexingPapers.value.add(paperId)
     try {
       await ek5Store.load(paperId)
@@ -707,7 +709,9 @@ export const useChatStore = defineStore('chat', () => {
   async function rebuildEk5Indexes() {
     let rebuilt = 0
     const errors: string[] = []
-    for (const paper of await window.db.paper.list()) {
+    const documents = useDocumentStore()
+    await documents.init()
+    for (const paper of documents.pdfDocuments) {
       indexingPapers.value.add(paper.id)
       try { await ek5Store.load(paper.id, true); indexedPapers.value.add(paper.id); rebuilt++ }
       catch (e) { errors.push(`${paper.title}: ${errorMessageOf(e)}`) }
@@ -819,6 +823,7 @@ export const useChatStore = defineStore('chat', () => {
     providedPages?: string[],
     opts: { force?: boolean } = {},
   ): Promise<TreeBuildOutcome> {
+    try { await requirePdfDocument(paperId) } catch { return { ok: false, reason: '此功能仅支持 PDF 文档' } }
     if (!treeEnabled.value) return { ok: false, reason: '语义树总开关已关闭' }
     if (treeIndexingPapers.value.has(paperId)) return { ok: false, reason: '该论文正在建树中' }
     treeIndexingPapers.value.add(paperId)
@@ -939,6 +944,7 @@ export const useChatStore = defineStore('chat', () => {
   // ---------- Conversation CRUD ----------
 
   async function newConversation(title: string, paperIds: string[]): Promise<Conversation> {
+    await Promise.all(paperIds.map(requirePdfDocument))
     const conv: Conversation = { id: crypto.randomUUID(), title, paperIds, messages: [], createdAt: Date.now() }
     await window.db.chat.createConversation({ id: conv.id, title, paperIds, createdAt: conv.createdAt })
     conversations.value.unshift(conv)
@@ -1070,6 +1076,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function syncPaperIds(convId: string, paperIds: string[]) {
+    await Promise.all(paperIds.map(requirePdfDocument))
     const conv = conversations.value.find(c => c.id === convId)
     if (!conv) return
     conv.paperIds = [...paperIds]
@@ -1106,6 +1113,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function readPaperAbstractCache(paperId: string): Promise<PaperAbstractReport | null> {
+    await requirePdfDocument(paperId)
     const saved = await window.db.paperAbstract.get(paperId)
     if (!saved) return null
     const native = await window.db.documentSummary.get('paper', paperId, 'report')
@@ -1124,6 +1132,7 @@ export const useChatStore = defineStore('chat', () => {
 
   async function generateAbstract(conv: Conversation, resume?: AbstractResume, run?: ActiveChatRun, prefix = '', priorSources: SourceRef[] = [], force = false, ownerSignal?: AbortSignal): Promise<{ content: string; sources: SourceRef[]; truncated: boolean; context: string }> {
     const paperIds = [...(resume?.paperIds ?? conv.paperIds)]
+    await Promise.all(paperIds.map(requirePdfDocument))
     if (!paperIds.length) throw new Error('请先在当前对话中选择至少一篇论文')
     const profile = { ...chatProfile.value }
     if (!profile.model.trim()) throw new Error('请先配置当前对话模型')
@@ -1188,6 +1197,7 @@ export const useChatStore = defineStore('chat', () => {
     const state = paperAbstractStates.value[paperId]
     const task = (async () => {
       try {
+        await awaitOrCancel(requirePdfDocument(paperId), signal)
         const saved = await awaitOrCancel(readPaperAbstractCache(paperId), signal)
         throwIfCancelled(signal)
         state.report = saved ?? state.report
@@ -1274,10 +1284,14 @@ export const useChatStore = defineStore('chat', () => {
 
   async function collectIndexedPapers(conv: Conversation, signal?: AbortSignal): Promise<{ papers: IndexedPaper[]; paperIds: string[] }> {
     const paperIds = [...conv.paperIds]
+    const validation = Promise.all(paperIds.map(requirePdfDocument))
+    if (signal) await awaitOrCancel(validation, signal)
+    else await validation
     const papers: IndexedPaper[] = []
-    const records = signal
-      ? await awaitOrCancel(window.db.paper.list(), signal)
-      : await window.db.paper.list()
+    const documents = useDocumentStore()
+    if (signal) await awaitOrCancel(documents.init(), signal)
+    else await documents.init()
+    const records = documents.pdfDocuments
     for (const paperId of paperIds) {
       signal && throwIfCancelled(signal)
       indexingPapers.value.add(paperId)
@@ -1308,6 +1322,7 @@ export const useChatStore = defineStore('chat', () => {
     historyEnd?: number,
   ): Promise<{ answer: string; sources: SourceRef[]; truncated: boolean }> {
     const signal = run.controller.signal
+    await awaitOrCancel(Promise.all(conv.paperIds.map(requirePdfDocument)), signal)
     let papers: IndexedPaper[] = []
     // 保留 paperIds：来源 refs 需要「第 i 篇检索结果」对应的论文 id（ids 与 papers 一一对齐）
     let indexedIds: string[] = []
@@ -1417,6 +1432,7 @@ export const useChatStore = defineStore('chat', () => {
       ? JSON.stringify({ kind: 'docling-abstract', paperIds: abstractPaperIds, index: 0, previous: '' } satisfies AbstractResume) : context
     startingChatRuns.add(convId)
     try {
+      await Promise.all(abstractPaperIds.map(requirePdfDocument))
       const saved = await addMessage(convId, 'user', userMessage, undefined, savedContext ? { context: savedContext } : undefined)
       if (saved) onUserMessageSaved?.()
       if (normalized === '/abstract') return await runAbstractReply({ ...conv, paperIds: abstractPaperIds })

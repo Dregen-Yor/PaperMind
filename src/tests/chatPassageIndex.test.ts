@@ -16,7 +16,10 @@ beforeEach(() => {
   setActivePinia(createPinia()); vi.clearAllMocks(); records.clear()
   vi.mocked(extractPdfDocument).mockResolvedValue(ek5Doc)
   vi.mocked(createTransformersEmbedder).mockResolvedValue(ek5Embedder)
-  vi.mocked(window.db.paper.list).mockResolvedValue([{ id: 'p', title: 'Paper A' }, { id: 'q', title: 'Paper B' }] as any)
+  vi.mocked(window.db.document.list).mockResolvedValue(['p', 'q'].map((id, index) => ({
+    id, title: index ? 'Paper B' : 'Paper A', type: 'pdf', knowledgeBaseId: 'default', creators: [], description: '',
+    year: 0, tags: [], status: 'unread', sourceName: `${id}.pdf`, sourceHash: 'a'.repeat(64), sourceSize: 3, addedAt: 0, updatedAt: 0,
+  })))
   vi.mocked(window.db.paper.readFile).mockResolvedValue('PDF')
   vi.mocked(window.db.index.get).mockImplementation(async id => records.get(id) ?? null as any)
   vi.mocked(window.db.index.set).mockImplementation(async (id, indexJson, pagesJson) => { records.set(id, { indexJson, pagesJson }) })

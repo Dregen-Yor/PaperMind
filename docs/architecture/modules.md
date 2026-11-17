@@ -36,6 +36,7 @@ PDF 阅读位置由 `PdfViewer.vue` 维护在 `localStorage`。批注的共享�
 
 | Store | 职责 |
 |---|---|
+| `document.ts` | 全格式本地文档与知识库、原生导入元数据、`pdfDocuments` 兼容投影 |
 | `paper.ts` | 知识库、论文、受管文件访问和共享批注 |
 | `chat.ts` | profile/provider、会话 run、E-k5、生成和 `/abstract` |
 | `chatDrafts.ts` | 按会话保存草稿和外部上下文 |

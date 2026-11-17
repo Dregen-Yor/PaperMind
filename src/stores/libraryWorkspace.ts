@@ -1,20 +1,22 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { usePaperStore, type Paper } from './paper'
+import { useDocumentStore } from './document'
+import type { LocalDocument, LocalDocumentType } from '../types/document'
 import type { LibraryFilters } from '../utils/libraryFilters'
 
 interface DeleteTask {
-  paper: Paper
+  paper: LocalDocument
   state: 'waiting' | 'deleting' | 'error'
   error: string
 }
 
 // Session state and delayed mutations belong to the workspace, not a route instance.
 export const useLibraryWorkspaceStore = defineStore('libraryWorkspace', () => {
-  const papers = usePaperStore()
+  const papers = useDocumentStore()
   const activeKbId = ref('')
   const searchQuery = ref('')
   const statusFilter = ref<LibraryFilters['status']>('all')
+  const typeFilter = ref<LocalDocumentType | 'all'>('all')
   const sortOrder = ref<LibraryFilters['sort']>('recent')
   const deletions = ref<DeleteTask[]>([])
   const timers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -26,7 +28,7 @@ export const useLibraryWorkspaceStore = defineStore('libraryWorkspace', () => {
     }
   }
 
-  function scheduleDelete(paper: Paper) {
+  function scheduleDelete(paper: LocalDocument) {
     if (deletions.value.some(task => task.paper.id === paper.id)) return
     deletions.value.push({ paper, state: 'waiting', error: '' })
     timers.set(paper.id, setTimeout(() => { void commitDelete(paper.id) }, 5000))
@@ -48,7 +50,7 @@ export const useLibraryWorkspaceStore = defineStore('libraryWorkspace', () => {
     task.state = 'deleting'
     task.error = ''
     try {
-      await papers.removePaper(id)
+      await papers.removeDocument(id)
       deletions.value = deletions.value.filter(task => task.paper.id !== id)
     } catch (error) {
       // The paper never left the source store: a failed write is visible again.
@@ -62,7 +64,7 @@ export const useLibraryWorkspaceStore = defineStore('libraryWorkspace', () => {
   }
 
   return {
-    activeKbId, searchQuery, statusFilter, sortOrder, deletions,
+    activeKbId, searchQuery, statusFilter, typeFilter, sortOrder, deletions,
     ensureKnowledgeBase, scheduleDelete, undoDelete, commitDelete, dismissDeleteError,
   }
 })

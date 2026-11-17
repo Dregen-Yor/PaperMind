@@ -10,6 +10,9 @@ type PaperListResult = Assert<Equal<IpcResult<'paper:list'>, Awaited<ReturnType<
 declare const invoke: TypedInvoke
 
 function compileOnly() {
+  invoke('document:update', 'id', { title: 'Title', status: 'reading' })
+  // @ts-expect-error Source identity is immutable through document metadata updates.
+  invoke('document:update', 'id', { sourceHash: 'hash' })
   // @ts-expect-error A paper object is required, not an arbitrary string.
   invoke('paper:create', 'paper-1')
   // @ts-expect-error Channel names are part of the shared contract.

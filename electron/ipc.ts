@@ -60,6 +60,7 @@ export function registerIpc() {
   const handlers = {
     'document:list': () => documentRepository.list(),
     'document:get': (_e, id) => documentRepository.get(id),
+    'document:update': (_e, id, patch) => documentRepository.update(id, patch),
     'document:selectAndImport': (_e, knowledgeBaseId) => documents.selectAndImport(knowledgeBaseId),
     'document:remove': (_e, id) => documents.remove(id),
     'document:sourceUrl': (_e, id) => documents.sourceUrl(id),

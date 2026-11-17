@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3'
-import type { LocalDocument } from '../../src/types/document'
+import type { LocalDocument, DocumentMetadataPatch } from '../../src/types/document'
 import { validateDocumentId } from '../../src/utils/documentValidation'
 
 const columns = `id, knowledge_base_id AS knowledgeBaseId, type, title, creators, description, year, tags, status,
@@ -64,6 +64,24 @@ export function createDocumentRepository(db: Database.Database) {
         JSON.stringify(document.creators), document.description, document.year, JSON.stringify(document.tags), document.status,
         document.sourceName, document.sourceHash, document.sourceSize, document.addedAt, document.updatedAt)
       return { ...document }
+    },
+    update(id: string, patch: DocumentMetadataPatch) {
+      identifier(id)
+      const row = db.prepare(`SELECT ${columns} FROM documents WHERE id=?`).get(id) as StoredDocument | undefined
+      if (!row) throw new Error('文档不存在，请刷新列表')
+      const allowed = ['title', 'creators', 'description', 'year', 'tags', 'status', 'knowledgeBaseId']
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)
+        || Object.keys(patch).some(key => !allowed.includes(key))) throw new Error('文档元数据无效')
+      const next = { ...decode(row), ...patch, updatedAt: Date.now() }
+      requireKnowledgeBase(next.knowledgeBaseId)
+      if (typeof next.title !== 'string' || typeof next.description !== 'string'
+        || !Number.isSafeInteger(next.year) || next.year < 0 || next.year > 9999
+        || !['unread', 'reading', 'done'].includes(next.status)
+        || !Array.isArray(next.creators) || next.creators.some(value => typeof value !== 'string')
+        || !Array.isArray(next.tags) || next.tags.some(value => typeof value !== 'string')) throw new Error('文档元数据无效')
+      db.prepare(`UPDATE documents SET title=?,creators=?,description=?,year=?,tags=?,status=?,knowledge_base_id=?,updated_at=? WHERE id=?`)
+        .run(next.title, JSON.stringify(next.creators), next.description, next.year, JSON.stringify(next.tags), next.status, next.knowledgeBaseId, next.updatedAt, id)
+      return next
     },
     remove(id: string) {
       identifier(id)

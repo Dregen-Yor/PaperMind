@@ -4,7 +4,14 @@ import { vi } from 'vitest'
 const mockDb = {
   document: {
     list: vi.fn().mockResolvedValue([]),
-    get: vi.fn().mockResolvedValue(null),
+    get: vi.fn().mockImplementation(id => Promise.resolve({
+      id, type: 'pdf', knowledgeBaseId: 'default', title: id, creators: [], description: '', year: 0, tags: [], status: 'unread',
+      sourceName: `${id}.pdf`, sourceHash: 'a'.repeat(64), sourceSize: 3, addedAt: 0, updatedAt: 0,
+    })),
+    update: vi.fn().mockImplementation((id, patch) => Promise.resolve({
+      id, type: 'pdf', knowledgeBaseId: 'default', title: id, creators: [], description: '', year: 0, tags: [], status: 'unread',
+      sourceName: `${id}.pdf`, sourceHash: 'a'.repeat(64), sourceSize: 3, addedAt: 0, updatedAt: 0, ...patch,
+    })),
     selectAndImport: vi.fn().mockResolvedValue([]),
     remove: vi.fn().mockResolvedValue(undefined),
     sourceUrl: vi.fn().mockResolvedValue(null),
