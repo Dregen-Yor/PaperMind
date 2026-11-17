@@ -1,5 +1,7 @@
 import type { ParsedSummaryInput } from '../utils/parsedSummary'
 
+export type DocumentSummarySourceKind = 'document' | 'web'
+/** Legacy runtime contract; summary consumers switch to the document domain in Task 13. */
 export type SummarySourceKind = 'paper' | 'web'
 export type SummaryRecordSlot = 'materials' | 'report' | 'task'
 

@@ -39,3 +39,9 @@ it('round trips page ranges through href and route queries without changing sing
   expect(query).toEqual({ page: '2', endPage: '4' })
   expect(sourceFromRouteQuery('p', query)).toMatchObject({ startPage: 1, endPage: 3 })
 })
+
+it('preserves canonical document references through source normalization', () => {
+  const refs = normalizeSourceList([{ label: 'p1', documentId: 'document-1', startPage: 0, quote: 'Evidence' }])
+  expect(refs).toEqual([{ label: 'p1', documentId: 'document-1', startPage: 0, quote: 'Evidence' }])
+  expect(isJumpable(refs[0])).toBe(true)
+})

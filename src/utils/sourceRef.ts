@@ -1,6 +1,10 @@
+import { validateDocumentId } from './documentValidation'
+
 /** 结构化来源：芯片文案 + 跳转所需的论文与页区间（#1）。 */
 export interface SourceRef {
   label: string
+  documentId?: string
+  /** Legacy references remain readable during the domain migration. */
   paperId?: string
   startPage?: number
   endPage?: number
@@ -77,9 +81,10 @@ export function normalizeSourceList(raw: unknown): SourceRef[] {
       continue
     }
     if (item && typeof item === 'object' && typeof (item as any).label === 'string' && (item as any).label) {
-      const { label, paperId, startPage, endPage, region, quote } = item as any
+      const { label, documentId, paperId, startPage, endPage, region, quote } = item as any
       refs.push({
         label,
+        ...(typeof documentId === 'string' ? { documentId } : {}),
         ...(typeof paperId === 'string' ? { paperId } : {}),
         ...(typeof startPage === 'number' ? { startPage } : {}),
         ...(typeof endPage === 'number' ? { endPage } : {}),
@@ -93,5 +98,29 @@ export function normalizeSourceList(raw: unknown): SourceRef[] {
 
 /** 芯片是否可跳页。 */
 export function isJumpable(ref: SourceRef): boolean {
-  return typeof ref.paperId === 'string' && typeof ref.startPage === 'number'
+  return (typeof ref.documentId === 'string' || typeof ref.paperId === 'string') && typeof ref.startPage === 'number'
+}
+
+/** Normalize structured legacy references without editing free-form text or unrelated keys. */
+export function normalizeLegacyDocumentReferences(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeLegacyDocumentReferences)
+  if (!value || typeof value !== 'object') return value
+  const input = value as Record<string, unknown>
+  const entries: Array<[string, unknown]> = []
+  for (const [key, child] of Object.entries(input)) {
+    const target = key === 'paperId' ? 'documentId' : key === 'paperIds' ? 'documentIds' : key
+    if (target === 'documentId') {
+      if (typeof child !== 'string') throw new Error('文档引用 ID 无效')
+      validateDocumentId(child)
+    } else if (target === 'documentIds') {
+      if (!Array.isArray(child) || !child.every(id => typeof id === 'string')) throw new Error('文档引用 ID 列表无效')
+      for (const id of child) validateDocumentId(id)
+    }
+    if (target !== key && Object.hasOwn(input, target)) {
+      if (JSON.stringify(input[target]) !== JSON.stringify(child)) throw new Error('文档引用 ID 冲突')
+      continue
+    }
+    entries.push([target, normalizeLegacyDocumentReferences(child)])
+  }
+  return Object.fromEntries(entries)
 }
