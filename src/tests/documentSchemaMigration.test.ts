@@ -143,6 +143,37 @@ describe('deterministic document schema migration', () => {
     expect(prepareDocumentSchemaMigration(empty)).toMatchObject({ phase: 'current', version: CURRENT_DOCUMENT_SCHEMA_VERSION })
   })
 
+  it('initializes an empty document domain at version zero without changing unrelated versions', () => {
+    const db = database(`CREATE TABLE papermind_schema_versions(domain TEXT PRIMARY KEY,version INTEGER NOT NULL);
+      INSERT INTO papermind_schema_versions VALUES ('document-domain',0),('other-domain',9)`)
+    expect(inspectDocumentSchema(db)).toEqual({ phase: 'empty', version: 0 })
+    expect(prepareDocumentSchemaMigration(db)).toEqual({ phase: 'current', version: CURRENT_DOCUMENT_SCHEMA_VERSION })
+    expect(db.prepare('SELECT domain,version FROM papermind_schema_versions ORDER BY domain').all()).toEqual([
+      { domain: 'document-domain', version: CURRENT_DOCUMENT_SCHEMA_VERSION },
+      { domain: 'other-domain', version: 9 },
+    ])
+    expect(db.pragma('user_version', { simple: true })).toBe(47)
+    expect(prepareDocumentSchemaMigration(db)).toEqual({ phase: 'current', version: CURRENT_DOCUMENT_SCHEMA_VERSION })
+  })
+
+  it('rolls fresh initialization back when its resulting schema version fails validation', () => {
+    const db = database(`CREATE TABLE papermind_schema_versions(domain TEXT PRIMARY KEY,version INTEGER NOT NULL);
+      INSERT INTO papermind_schema_versions VALUES ('document-domain',0),('other-domain',9);
+      CREATE TRIGGER keep_document_version_zero AFTER UPDATE ON papermind_schema_versions
+      WHEN NEW.domain='document-domain' BEGIN
+        UPDATE papermind_schema_versions SET version=0 WHERE domain='document-domain';
+      END`)
+    const before = tables(db)
+    const versions = rows(db, 'papermind_schema_versions')
+    expect(() => prepareDocumentSchemaMigration(db)).toThrow()
+    expect(tables(db)).toEqual(before)
+    expect(rows(db, 'papermind_schema_versions')).toEqual(versions)
+    expect(inspectDocumentSchema(db)).toEqual({ phase: 'empty', version: 0 })
+    expect(db.pragma('user_version', { simple: true })).toBe(47)
+    db.exec('DROP TRIGGER keep_document_version_zero')
+    expect(prepareDocumentSchemaMigration(db)).toEqual({ phase: 'current', version: CURRENT_DOCUMENT_SCHEMA_VERSION })
+  })
+
   it.each([
     ["UPDATE papers SET authors='not-json'", 'authors'],
     ["UPDATE papers SET authors='{}'", 'authors shape'],

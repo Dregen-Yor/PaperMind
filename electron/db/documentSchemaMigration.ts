@@ -155,6 +155,9 @@ export function prepareDocumentSchemaMigration(db: Database.Database): DocumentS
   db.transaction(() => {
     if (state.phase === 'empty') {
       db.exec(DOCUMENT_SCHEMA)
+      db.prepare('UPDATE papermind_schema_versions SET version=? WHERE domain=?')
+        .run(CURRENT_DOCUMENT_SCHEMA_VERSION, DOMAIN)
+      if (inspectDocumentSchema(db).phase !== 'current') throw new Error('文档数据库初始化失败')
       return
     }
     for (const copy of COPIES) db.exec(`ALTER TABLE ${copy.legacy} RENAME TO ${PRIVATE_PREFIX}${copy.legacy}`)
