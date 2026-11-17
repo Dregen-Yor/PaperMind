@@ -37,6 +37,26 @@ describe('DOCX package preflight', () => {
     await expect(preflightDocx(bytes)).resolves.toMatchObject({ warnings: [] })
   })
 
+  it('accepts constructs that ordinary Word documents contain', async () => {
+    const settings = relationships(`<Relationship Id="rId1" Type="${relationshipType('attachedTemplate')}" Target="file:///C:\\Users\\me\\Templates\\IEEE.dotx" TargetMode="External"/>`)
+    const svg = '<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg xmlns="http://www.w3.org/2000/svg"/>'
+    await expect(preflightDocx(docx({
+      'word/settings.xml': '<w:settings xmlns:w="urn:w"/>',
+      'word/_rels/settings.xml.rels': settings,
+      'word/media/image1.svg': svg,
+      'word/media/image2.emf': Buffer.from([1, 0, 0, 0, 0x3c, 0x21]),
+      'word/embeddings/oleObject1.bin': Buffer.from('<not markup'),
+      'docProps/core.xml': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<cp:coreProperties xmlns:cp="urn:cp"/>',
+      'customXml/item1.xml': '\ufeff<?xml version="1.0"?><root/>',
+      'word/_rels/document.xml.rels': relationships(
+        `<Relationship Id="rId1" Type="${relationshipType('settings')}" Target="settings.xml"/>`,
+        `<Relationship Id="rId2" Type="${image}" Target="media/image1.svg"/>`,
+        `<Relationship Id="rId3" Type="${relationshipType('oleObject')}" Target="embeddings/oleObject1.bin"/>`,
+        `<Relationship Id="rId4" Type="${relationshipType('customXml')}" Target="../customXml/item1.xml"/>`,
+      ),
+    }))).resolves.toMatchObject({ warnings: [] })
+  })
+
   it.each([
     ['traversal', zip({ '../escape.xml': '<x/>' })],
     ['traversal below a directory', docx({ 'word/../../escape.xml': '<x/>' })],
@@ -60,11 +80,20 @@ describe('DOCX package preflight', () => {
     ['altChunk part', docx({ 'word/afchunk.html': '<script>bad()</script>' })],
     ['altChunk element', docx({ 'word/document.xml': documentXml('<w:altChunk r:id="rId9"/>') })],
     ['prefixed altChunk element', docx({ 'word/document.xml': documentXml('<x:altChunk xmlns:x="urn:x"/>') })],
+    ['markup hidden from inspection behind a declaration-like comment', docx({ 'word/document.xml': '<?xml version="1.0"?><x/><!-- ?><!DOCTYPE x [<!ENTITY a "aaaa">]><w:document>&a;</w:document><!-- -->' })],
+    ['a second XML declaration', docx({ 'word/styles.xml': '<?xml version="1.0"?><a/><?xml version="1.0"?>' })],
+    ['main document relationship aimed at a part that is not inspected as XML', docx({
+      '_rels/.rels': relationships(`<Relationship Id="rId1" Type="${relationshipType('officeDocument')}" Target="word/main.bin"/>`),
+      'word/main.bin': Buffer.concat([Buffer.from([0xf0, 0x8f, 0xbb, 0xbf]), Buffer.from('<!DOCTYPE x [<!ENTITY y "z">]><x>&y;</x>')]),
+    })],
+    ['styles relationship aimed at a non-XML part', docxWithDocumentRelationship(`Type="${relationshipType('styles')}" Target="styles.bin"`, { 'word/styles.bin': '\ufeff\ufeff<!DOCTYPE x><x/>' })],
+    ['XML part type declared external', docxWithDocumentRelationship(`Type="${relationshipType('numbering')}" Target="numbering.xml" TargetMode="External"`)],
+    ['namespaced external relationship attributes', docxWithDocumentRelationship(`xmlns:q="urn:q" Type="${image}" q:Target="https://evil.test/a.png" q:TargetMode="External"`)],
+    ['prefixed and plain copies of one relationship attribute', docxWithDocumentRelationship(`xmlns:q="urn:q" Type="${image}" Target="media/a.png" q:Target="https://evil.test/a.png"`)],
+    ['UTF-16 XML that the renderer would misread', docx({ 'word/styles.xml': Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('<x/>', 'utf16le')]) })],
     ['DTD entity', docx({ 'word/document.xml': '<!DOCTYPE x [<!ENTITY y "z">]><x>&y;</x>' })],
     ['DTD in a relationship part', docx({ '_rels/.rels': '<!DOCTYPE Relationships SYSTEM "file:///etc/passwd"><Relationships/>' })],
-    ['DTD in XML hidden behind another extension', docx({ 'word/settings.bin': '\ufeff <!DOCTYPE x><x/>' })],
     ['entity declaration', docx({ 'word/styles.xml': '<!ENTITY y "z"><x/>' })],
-    ['UTF-16 DTD', docx({ 'word/styles.xml': Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('<!DOCTYPE x><x/>', 'utf16le')]) })],
     ['unsupported XML encoding', docx({ 'word/styles.xml': '<?xml version="1.0" encoding="UTF-7"?><x/>' })],
     ['invalid UTF-8 XML', docx({ 'word/styles.xml': Buffer.from([0x3c, 0x78, 0xff, 0x2f, 0x3e]) })],
     ['unbalanced XML', docx({ 'word/styles.xml': '<a><b></a>' })],
@@ -156,8 +185,8 @@ describe('DOCX package preflight', () => {
       await expect(preflightDocx(xml(9), { xmlDepth: 9 })).resolves.toBeTruthy()
       await expect(preflightDocx(xml(10), { xmlDepth: 9 })).rejects.toMatchObject(tooLarge)
     })
-    it('ignores markup-like text inside comments, CDATA and processing instructions', async () => {
-      const xml = '<?xml version="1.0"?><!-- <!DOCTYPE x> <a> --><a><![CDATA[<b><c><!DOCTYPE y>]]><?pi <d> ?></a>'
+    it('ignores markup-like text inside comments and CDATA', async () => {
+      const xml = '<?xml version="1.0"?><!-- <!DOCTYPE x> <a> --><a><![CDATA[<b><c><!DOCTYPE y>]]><!-- <d> --></a>'
       await expect(preflightDocx(docx({ 'word/styles.xml': xml, 'word/document.xml': '<a/>', '_rels/.rels': '<a/>', '[Content_Types].xml': '<a/>' }), { xmlElements: 1, xmlDepth: 1 })).resolves.toBeTruthy()
     })
   })

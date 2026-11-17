@@ -105,7 +105,7 @@ describe('DOCX document adapter', () => {
     fake('<section class="docx"><p>x</p></section>')
     await open()
     expect(preview.renderAsync).toHaveBeenCalledExactlyOnceWith(expect.any(Uint8Array), expect.any(HTMLElement), expect.any(HTMLElement),
-      expect.objectContaining({ renderAltChunks: false, renderComments: false, renderChanges: false, useBase64URL: false, ignoreFonts: true, experimental: false, debug: false }))
+      expect.objectContaining({ renderAltChunks: false, renderComments: false, renderChanges: false, useBase64URL: false, trimXmlDeclaration: false, ignoreFonts: true, experimental: false, debug: false }))
     expect(preview.renderAsync.mock.calls[0][3]).toBe(DOCX_RENDER_OPTIONS)
     expect(fetchSource).toHaveBeenCalledExactlyOnceWith('papermind-document://word-a/source', expect.objectContaining({ credentials: 'omit', redirect: 'error', signal: expect.any(AbortSignal) }))
   })
@@ -291,6 +291,7 @@ describe('DOCX render policy', () => {
     'background:image-set("https://evil.test/x" 1x)', 'content:"a" url(file:///etc/passwd)', '@import "https://evil.test/a.css"',
     'position:fixed', 'position: sticky', 'behavior:url(x.htc)', 'width:expression(alert(1))', 'background:url(data:image/svg+xml;base64,AAAA)',
     'background:url(data:text/html;base64,AAAA)', 'background:url(blob:x) url(https://evil.test)', 'font-family:"unterminated',
+    'position:var(--p)', 'position: Var( --p, fixed )', 'position:absolute fixed',
   ])('treats %s as unsafe CSS', css => expect(unsafeDocxCss(css)).toBe(true))
   it.each([
     'color:red', 'background:url(blob:papermind/1)', 'background:url("data:image/png;base64,iVBORw0KGgo=")', 'content:"url(https://text.example)"',
@@ -315,6 +316,42 @@ describe('DOCX render policy', () => {
     expect(css).toContain('.docx-wrapper{padding: 30px;}')
     expect(css).toContain('blob:papermind/7')
     expect(sanitizeDocxCss('.docx p { color: red')).not.toMatch(/evil/)
+    // A custom property must not smuggle a positioning scheme or a renderer-owned selector.
+    const smuggled = sanitizeDocxCss('.docx p{position:var(--p);--p:fixed;color:red} .docx-document-flow{display:none} .docx td{position:relative}')
+    expect(smuggled).not.toMatch(/position:\s*var|docx-document/)
+    expect(smuggled).toContain('color: red')
+    expect(smuggled).toContain('.docx td{position: relative;}')
+  })
+
+  it('keeps the structural attributes a rendered document depends on', () => {
+    const tree = document.createElement('div')
+    tree.innerHTML = '<section class="docx" lang="zh-CN" dir="rtl"><table><tr><td colspan="2" rowspan="3" title="it&#39;s 2">A</td></tr></table><ol start="4"><li value="7">x</li></ol>'
+      + '<svg width="120" height="40" viewBox="0 0 120 40"><rect x="1" y="2" width="30" height="10" fill="#f00" stroke-width="2"/><path d="M0 0L10 10" fill="url(#local)"/></svg>'
+      + '<math display="block"><mfrac linethickness="2"><mi mathvariant="bold">x</mi><mn>2</mn></mfrac></math></section>'
+    sanitizeDocxTree(tree)
+    const attributes = (selector: string) => Object.fromEntries(Array.from(tree.querySelector(selector)!.attributes, item => [item.name, item.value]))
+    expect(attributes('td')).toEqual({ colspan: '2', rowspan: '3', title: "it's 2" })
+    expect(attributes('section')).toMatchObject({ lang: 'zh-CN', dir: 'rtl' })
+    expect(attributes('ol')).toEqual({ start: '4' })
+    expect(attributes('li')).toEqual({ value: '7' })
+    expect(attributes('svg')).toMatchObject({ width: '120', height: '40', viewBox: '0 0 120 40' })
+    expect(attributes('rect')).toEqual({ x: '1', y: '2', width: '30', height: '10', fill: '#f00', 'stroke-width': '2' })
+    expect(attributes('path')).toEqual({ d: 'M0 0L10 10', fill: 'url(#local)' })
+    expect(attributes('mfrac')).toEqual({ linethickness: '2' })
+    expect(attributes('math')).toEqual({ display: 'block' })
+  })
+
+  it('removes every attribute that could name a resource outside the package', () => {
+    const tree = document.createElement('div')
+    tree.innerHTML = '<section class="docx"><img src="//evil.test/a.png"><img src="relative.png"><img src="/abs.png"><img src="https://evil.test/b.png"><img src="blob:papermind/ok">'
+      + '<svg><image href="//evil.test/c.png"/><image xlink:href="relative.png"/><rect mask="url(https://evil.test/m.svg#m)" fill="url(//evil.test/p.svg#p)" filter="url( \'https://evil.test/f.svg#f\' )" width="5"/><a href="//evil.test/x">s</a></svg>'
+      + '<table background="//evil.test/bg.png"><tr><td background="x.png">c</td></tr></table><a href="//evil.test/y">l</a><q cite="https://evil.test/q">q</q></section>'
+    const result = sanitizeDocxTree(tree)
+    expect(tree.innerHTML).not.toMatch(/evil\.test|relative\.png|abs\.png|x\.png/)
+    expect(result.missingImages).toBe(true)
+    expect(tree.querySelectorAll('img')).toHaveLength(1)
+    expect(tree.querySelector('rect')!.getAttribute('width')).toBe('5')
+    expect(tree.querySelectorAll('.document-image-unavailable')).toHaveLength(4)
   })
 
   it('removes active markup, foreign resources and forged renderer markers from a tree', () => {

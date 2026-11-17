@@ -115,7 +115,8 @@ surfaces. Do not describe them as the active parsed-summary storage path.
 - Import and repair read bytes only from the native picker; the renderer
   cannot supply bytes or paths.
 - DOCX packages are rejected before import for traversal names, external
-  relationships other than hyperlinks, altChunks, DTD/entity declarations,
+  relationships other than hyperlinks and attached-template paths, altChunks,
+  DTD/entity declarations in any part the renderer parses as markup,
   encryption, overlapping entries, or any exceeded budget. Budgets are
   constants in `docxPreflight.ts`; callers may tighten but never widen them.
 - Markdown images must be regular PNG/JPEG/WebP/GIF files inside the source

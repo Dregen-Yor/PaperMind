@@ -21,7 +21,7 @@ const paragraph = (text: string, style = 'Body') => `<w:p><w:pPr><w:pStyle w:val
 const drawing = `<w:p><w:r><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><wp:extent cx="952500" cy="952500"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rImage"/></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="952500"/></a:xfrm></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`
 const cell = (text: string) => `<w:tc><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:tc>`
 const body = paragraph('Field Report', 'Heading1') + paragraph('A locally rendered Word document with styles, a table, an image and a link.')
-  + drawing + `<w:tbl><w:tr>${cell('Dataset')}${cell('Result')}</w:tr><w:tr>${cell('Study A')}${cell('92.4%')}</w:tr></w:tbl>`
+  + drawing + `<w:tbl><w:tr>${cell('Dataset')}${cell('Result')}</w:tr><w:tr>${cell('Study A')}${cell('92.4%')}</w:tr><w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Merged note</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
   + `<w:p><w:hyperlink r:id="rLink"><w:r><w:t>Project site</w:t></w:r></w:hyperlink></w:p>`
   + Array.from({ length: 12 }, (_, index) => paragraph(`Observation ${index + 1}`, 'Heading2')
     + paragraph(`Paragraph ${index + 1}. ${'The measured result stays readable while the reader changes type size and width. '.repeat(6)}`)
@@ -110,7 +110,9 @@ app.whenReady().then(async () => {
     expect(result.violations).toEqual([])
     expect(result.outline).toEqual([['Field Report', 1], ...Array.from({ length: 12 }, (_, index) => [`Observation ${index + 1}`, 2])])
     expect(result.image).toEqual({ width: 8, protocol: 'blob:' })
-    expect(result.cells).toBe(4)
+    expect(result.cells).toBe(5)
+    // Merged cells keep their span through sanitization in a real engine.
+    expect(result.mergedSpan).toBe(2)
     expect(result.lightDomChildren).toBe(0)
     expect(Number(result.headingWeight)).toBeGreaterThanOrEqual(600)
     expect(parseFloat(result.headingSize)).toBeGreaterThan(20)

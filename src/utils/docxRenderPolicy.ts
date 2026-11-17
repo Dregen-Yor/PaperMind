@@ -28,6 +28,8 @@ export const DOCX_RENDER_OPTIONS: Partial<Options> = {
   renderComments: false,
   renderChanges: false,
   useBase64URL: false,
+  // Parse exactly the text the main-process preflight inspected.
+  trimXmlDeclaration: false,
   experimental: false,
   debug: false,
 }
@@ -37,7 +39,7 @@ const SAFE_CSS_URL = /url\(\s*(?:"(?:blob:[^\s"'()\\]+|data:image\/(?:png|jpeg|g
 const CSS_STRING = /"(?:[^"\\\n]|\\[^\n])*"|'(?:[^'\\\n]|\\[^\n])*'/g
 // After package-owned image URLs and inert strings are removed, nothing that
 // can name a resource or hide one behind an escape may remain.
-const ACTIVE_CSS = /\\|["']|url\s*\(|image-set\s*\(|image\s*\(|src\s*\(|element\s*\(|paint\s*\(|expression\s*\(|@import|behavior\s*:|-moz-binding|position\s*:\s*(?:fixed|sticky)/i
+const ACTIVE_CSS = /\\|["']|url\s*\(|image-set\s*\(|image\s*\(|src\s*\(|element\s*\(|paint\s*\(|expression\s*\(|@import|behavior\s*:|-moz-binding|position\s*:[^;}]*(?:fixed|sticky|var\s*\()/i
 
 /** True when CSS text can load, reference or overlay anything outside the document. */
 export function unsafeDocxCss(text: string) {
@@ -58,8 +60,9 @@ function sanitizeRules(rules: CSSRuleList, output: string[]) {
     if ('selectorText' in rule && 'style' in rule) {
       const selector = String(rule.selectorText)
       // Every selector must be confined to rendered document content.
-      const confined = selector.split(',').every(part => /\.docx[\w-]*/.test(part))
-        && !/:host|:root|::part|::slotted|(?:^|[\s>+~,(])(?:html|body)(?![\w-])|\*|\\/i.test(selector)
+      // Each selector starts at a document class and never names a renderer-owned one.
+      const confined = selector.split(',').every(part => /^\s*[a-z0-9]*\.docx/i.test(part))
+        && !/docx-document|:host|:root|::part|::slotted|(?:^|[\s>+~,(])(?:html|body)(?![\w-])|\*|\\/i.test(selector)
       const declarations = confined ? sanitizeDeclarations(rule.style as CSSStyleDeclaration) : ''
       if (declarations) output.push(`${selector}{${declarations}}`)
     } else if ('media' in rule && 'cssRules' in rule) {
@@ -130,12 +133,15 @@ export function sanitizeDocxTree(detached: HTMLElement): SanitizedDocxTree {
     link.removeAttribute('href')
   }
   DOMPurify.sanitize(detached, {
-    // Package images arrive as object or data URLs; nothing else may load.
-    ALLOWED_URI_REGEXP: /^(?:blob:|data:image\/)/i,
+    // No scheme except the object URLs of package images. The remaining
+    // alternatives accept values that are not URLs at all (numbers, keywords,
+    // geometry), which table, SVG and MathML attributes need; the pass below
+    // decides what a URL-bearing attribute may hold.
+    ALLOWED_URI_REGEXP: /^(?:blob:|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
     IN_PLACE: true,
     USE_PROFILES: { html: true, svg: true, svgFilters: false, mathMl: true },
     FORBID_TAGS: FORBIDDEN_TAGS,
-    FORBID_ATTR: ['srcset', 'sizes', 'ping', 'download', 'target', 'rel', 'action', 'formaction', 'background', 'poster', 'usemap', 'contenteditable', 'autofocus', 'is', 'slot', 'part'],
+    FORBID_ATTR: ['srcset', 'sizes', 'ping', 'download', 'target', 'rel', 'action', 'formaction', 'background', 'poster', 'usemap', 'cite', 'longdesc', 'data', 'codebase', 'manifest', 'profile', 'lowsrc', 'dynsrc', 'contenteditable', 'autofocus', 'is', 'slot', 'part'],
     ALLOW_UNKNOWN_PROTOCOLS: false,
   })
   let missingImages = false
@@ -176,6 +182,12 @@ export function sanitizeDocxTree(detached: HTMLElement): SanitizedDocxTree {
       for (const attribute of ['href', 'xlink:href', 'src']) {
         const value = element.getAttribute(attribute)
         if (value !== null && !IMAGE_URL.test(value)) element.removeAttribute(attribute)
+      }
+    }
+    for (const attribute of Array.from(element.attributes)) {
+      // Presentation attributes may reference a fragment of this document only.
+      if (attribute.name !== 'style' && /url\s*\(|\\/i.test(attribute.value) && !/^\s*url\(\s*#[\w-]+\s*\)\s*$/i.test(attribute.value)) {
+        element.removeAttribute(attribute.name)
       }
     }
     if (element.hasAttribute('style')) {

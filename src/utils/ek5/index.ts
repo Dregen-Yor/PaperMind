@@ -35,6 +35,9 @@ export async function buildEk5Index(paperId: string, doc: ExtractedPdfDocument, 
 export function parseEk5Index(raw: string, pages: string[], embedderId: string): Ek5Index | undefined {
   try {
     const x = JSON.parse(raw) as Ek5Index
+    // A backup round trip stores the owner under the document-domain key.
+    const owner = (x as { documentId?: unknown }).documentId
+    if (x.paperId === undefined && typeof owner === 'string') x.paperId = owner
     requireThat(x.version === 'ek5-product-v1' && x.embedderId === embedderId && x.sourceSha256 === hashCanonical(pages), 'stale index')
     requireThat(x.groups.version === 'leaf-groups-v1' && x.groups.sourceSha256 === x.sourceSha256 && x.groups.groups.length > 0, 'invalid groups')
     requireThat(x.vectors.length === x.groups.groups.length && x.vectors.every(v => validVector(v, x.vectors[0]?.length)), 'invalid vectors')

@@ -155,14 +155,13 @@ function readEntry(bytes: Buffer, entry: Entry) {
 }
 
 function decodeXml(data: Buffer) {
+  // The renderer reads every part as UTF-8, so nothing else may be inspected
+  // under a different decoding than the one that will be rendered.
   let text = ''
-  try {
-    const encoding = data[0] === 0xff && data[1] === 0xfe ? 'utf-16le' : data[0] === 0xfe && data[1] === 0xff ? 'utf-16be' : 'utf-8'
-    text = new TextDecoder(encoding, { fatal: true }).decode(data)
-  } catch { corrupt() }
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(data) } catch { corrupt() }
   if (text.includes('\0')) corrupt()
   const declared = /^\s*<\?xml\s[^?]*?encoding\s*=\s*["']([^"']*)["']/.exec(text)?.[1]
-  if (declared !== undefined && !/^utf-(?:8|16)$/i.test(declared)) corrupt()
+  if (declared !== undefined && !/^utf-8$/i.test(declared)) corrupt()
   return text
 }
 
@@ -182,39 +181,64 @@ function attributes(source: string) {
   const pattern = /([^\s=/]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
   for (let match = pattern.exec(source); match; match = pattern.exec(source)) {
     // A repeated attribute is malformed, and readers disagree on which wins.
-    if (result.has(match[1])) corrupt()
-    result.set(match[1], decodeAttribute(match[2] ?? match[3]))
+    if (match[1] === 'xmlns' || match[1].startsWith('xmlns:')) continue
+    // The renderer reads attributes by local name, so a prefix must not hide one.
+    const name = match[1].slice(match[1].indexOf(':') + 1)
+    if (result.has(name)) corrupt()
+    result.set(name, decodeAttribute(match[2] ?? match[3]))
   }
   return result
 }
 
 const PACKAGE_ORIGIN = 'http://package.invalid'
-function inspectRelationship(tag: string, partName: string) {
+// Relationship types whose target the renderer parses as markup.
+const MARKUP_RELATIONSHIP = /\/(?:officeDocument|fontTable|numbering|styles|stylesWithEffects|theme|settings|webSettings|footnotes|endnotes|footer|header|comments|commentsExtended|extended-properties|core-properties|custom-properties)$/
+// External targets that are only ever text: a link the reader may choose to
+// open, and the template path Word records for documents based on one.
+const EXTERNAL_TEXT_RELATIONSHIP = /\/(?:hyperlink|attachedTemplate)$/
+function inspectRelationship(tag: string, partName: string, markupTargets: Set<string>) {
   const values = attributes(tag)
   const type = values.get('Type') ?? ''
   const target = values.get('Target') ?? ''
   const mode = values.get('TargetMode')
   if (/\/aFChunk$/i.test(type)) corrupt()
   if (mode === 'External') {
-    // A hyperlink target is only text the reader may later choose to open; any
-    // other external relationship would make the renderer fetch something.
-    if (!/\/hyperlink$/.test(type)) corrupt()
+    // Any other external relationship could make a renderer fetch something.
+    if (!EXTERNAL_TEXT_RELATIONSHIP.test(type)) corrupt()
     return
   }
   if (mode !== undefined && mode !== 'Internal') corrupt()
   if (/[\\\x00-\x1f]/.test(target) || /^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith('//')) corrupt()
   // Resolve like the renderer does; an internal target must stay a package part.
   const owner = partName.replace(/(^|\/)_rels\/[^/]*$/i, '$1')
+  let resolved = ''
   try {
-    if (new URL(target, `${PACKAGE_ORIGIN}/${owner}`).origin !== PACKAGE_ORIGIN) corrupt()
+    const url = new URL(target, `${PACKAGE_ORIGIN}/${owner}`)
+    if (url.origin !== PACKAGE_ORIGIN) corrupt()
+    resolved = url.toString().slice(PACKAGE_ORIGIN.length + 1)
   } catch { corrupt() }
+  if (MARKUP_RELATIONSHIP.test(type)) {
+    // Whatever such a relationship names is parsed as markup, whatever its
+    // extension or leading bytes; the package root uses the target as written.
+    markupTargets.add(resolved)
+    markupTargets.add(target.replace(/^\//, ''))
+  }
 }
 
 /**
  * Walks markup without expanding entities or building a tree. Any DTD or
  * entity declaration is refused before elements are counted.
  */
-function inspectXml(text: string, partName: string, limits: DocxLimits) {
+function inspectXml(source: string, partName: string, limits: DocxLimits, markupTargets: Set<string>) {
+  inspectMarkup(source, partName, limits, markupTargets)
+  // The renderer may drop everything between the first "<?" and the last "?>"
+  // on that line before parsing. Whatever survives that must pass as well, so
+  // nothing can hide behind a declaration-like span.
+  const trimmed = source.replace(/<[?].*[?]>/, '')
+  if (trimmed !== source.replace(/<[?][^]*?[?]>/, '')) inspectMarkup(trimmed, partName, limits, markupTargets)
+}
+
+function inspectMarkup(text: string, partName: string, limits: DocxLimits, markupTargets: Set<string>) {
   const relationships = /\.rels$/i.test(partName)
   let depth = 0
   let elements = 0
@@ -254,20 +278,13 @@ function inspectXml(text: string, partName: string, limits: DocxLimits) {
         if (++elements > limits.xmlElements) tooLarge()
         const local = name.slice(name.indexOf(':') + 1)
         if (local === 'altChunk') corrupt()
-        if (relationships && local === 'Relationship') inspectRelationship(tag.slice(name.length), partName)
+        if (relationships && local === 'Relationship') inspectRelationship(tag.slice(name.length), partName, markupTargets)
         if (text[end - 1] !== '/' && ++depth > limits.xmlDepth) tooLarge()
       }
     }
     index = text.indexOf('<', next)
   }
   if (depth || !elements) corrupt()
-}
-
-function looksLikeXml(data: Buffer) {
-  if ((data[0] === 0xff && data[1] === 0xfe) || (data[0] === 0xfe && data[1] === 0xff)) return true
-  let offset = data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf ? 3 : 0
-  while (offset < data.length && (data[offset] === 0x20 || data[offset] === 0x09 || data[offset] === 0x0a || data[offset] === 0x0d)) offset++
-  return data[offset] === 0x3c
 }
 
 function effectiveLimits(overrides: Partial<DocxLimits>): DocxLimits {
@@ -292,15 +309,23 @@ export function preflightDocxSync(input: Uint8Array, overrides: Partial<DocxLimi
   const entries = inspectZipCentralDirectory(bytes, limits)
   const names = new Set(entries.map(entry => entry.name))
   if (!names.has('[Content_Types].xml') || !names.has('word/document.xml')) corrupt()
+  const markupTargets = new Set<string>()
+  const inspect = (entry: Entry, data: Buffer) => {
+    if (data.length > limits.xmlBytes) tooLarge()
+    inspectXml(decodeXml(data), entry.name, limits, markupTargets)
+  }
+  const other: Array<[Entry, Buffer]> = []
   for (const entry of entries) {
     if (ACTIVE_PART.test(entry.name)) corrupt()
+    // Every entry is inflated under its bound and CRC-checked, markup or not.
     const data = readEntry(bytes, entry)
-    // A relationship can point the renderer at any part, so the extension
-    // alone does not decide what gets parsed as markup.
-    if (!/\.(?:xml|rels)$/i.test(entry.name) && !looksLikeXml(data)) continue
-    if (data.length > limits.xmlBytes) tooLarge()
-    inspectXml(decodeXml(data), entry.name, limits)
+    if (/\.(?:xml|rels)$/i.test(entry.name)) inspect(entry, data)
+    else other.push([entry, data])
   }
+  // A relationship can point the renderer at any part, so the extension does
+  // not decide what gets parsed as markup. Media and embedded objects that no
+  // markup relationship names are only ever handled as opaque bytes.
+  for (const [entry, data] of other) if (markupTargets.has(entry.name)) inspect(entry, data)
   return { warnings: [], partNames: entries.map(entry => entry.name) }
 }
 

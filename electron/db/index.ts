@@ -167,8 +167,9 @@ export const chatApi = {
     }))
   },
   createConversation: (conv: { id: string; title: string; documentIds: string[]; createdAt: number }) => {
+    const documents = JSON.stringify(conversationDocuments(conv?.documentIds))
     db.prepare('INSERT INTO conversations (id, title, document_ids, created_at) VALUES (?, ?, ?, ?)')
-      .run(conv.id, conv.title, JSON.stringify(conversationDocuments(conv.documentIds)), conv.createdAt)
+      .run(conv.id, conv.title, documents, conv.createdAt)
     return { ...conv, messages: [] }
   },
   updateConversation: (id: string, patch: { title?: string; documentIds?: string[] }) => {
@@ -220,11 +221,17 @@ export const highlightApi = {
     }))
   },
   create: (h: { id: string; documentId: string; text: string; pageNum: number; color: string; note: string; startOffset?: number; endOffset?: number; createdAt: number }) => {
+    const documentId = requirePdfDocument(h?.documentId, '高亮')
     db.prepare('INSERT INTO highlights (id, document_id, text, page_num, color, note, start_offset, end_offset, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(h.id, requirePdfDocument(h?.documentId, '高亮'), h.text, h.pageNum, h.color, h.note, h.startOffset ?? 0, h.endOffset ?? 0, h.createdAt)
+      .run(h.id, documentId, h.text, h.pageNum, h.color, h.note, h.startOffset ?? 0, h.endOffset ?? 0, h.createdAt)
     return { ...h, startOffset: h.startOffset ?? 0, endOffset: h.endOffset ?? 0 }
   },
-  remove: (id: string) => db.prepare('DELETE FROM highlights WHERE id = ?').run(id),
+  remove: (id: string) => {
+    const owner = db.prepare('SELECT document_id FROM highlights WHERE id = ?').pluck().get(id)
+    if (owner === undefined) return
+    requirePdfDocument(owner, '高亮')
+    db.prepare('DELETE FROM highlights WHERE id = ?').run(id)
+  },
   update: (id: string, patch: { note?: string }) => {
     const cur = db.prepare('SELECT * FROM highlights WHERE id = ?').get(id) as any
     if (!cur) return

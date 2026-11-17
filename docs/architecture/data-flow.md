@@ -48,20 +48,20 @@ DOCX 在写入任何文档行或受管文件之前，由主进程 `electron/docx
 - 条目名是绝对路径、含反斜杠、盘符、NUL、空段、`.` 或 `..`，或者仅大小写不同的重名；
 - 加密条目、deflate/stored 以外的压缩方式、ZIP64 或分卷、条目重叠、中央目录与本地头不一致、目录前后藏有数据、注释里藏第二个结束记录；
 - 缺少 `[Content_Types].xml` 或 `word/document.xml`；
-- 任何 XML 部件含 DTD 或实体声明、不是 UTF-8/UTF-16、标签不配对；是否按 XML 检查由内容决定，不只看扩展名；
-- 关系部件里除超链接以外的 `TargetMode="External"`、未声明模式却指向 URL 或网络路径的目标、重复属性；
+- 任何 `.xml`/`.rels` 部件，以及被文档、样式、编号、页眉页脚、脚注尾注、主题、设置、批注或属性类关系指向的部件（不论扩展名），含 DTD 或实体声明、不是 UTF-8、标签不配对；渲染库在解析前可能删去首个 `<?` 到同一行最后一个 `?>` 之间的内容，删去后的文本同样要通过检查；
+- 关系部件里除超链接和附加模板路径以外的 `TargetMode="External"`、未声明模式却指向 URL 或网络路径的目标、重复或带前缀重名的属性；
 - altChunk 关系、`altChunk` 元素，或 HTML/MHT/RTF 部件。
 
 错误只带错误码，不含条目名、路径或内容片段。调用方可以收紧预算，但不能放宽。预算属于安全策略，修改时需要配套的边界测试。
 
 ### DOCX 渲染
 
-`DocxDocumentRenderer` 从 `papermind-document://<id>/source` 读取字节，核对 SHA-256 与大小后才渲染，因此显示的正是主进程预检过的那份内容。`docx-preview@0.4.1` 只通过公开的 `renderAsync` 调用，并固定关闭 altChunk、批注、修订和实验特性，不加载内嵌字体。
+`DocxDocumentRenderer` 从 `papermind-document://<id>/source` 读取字节，核对 SHA-256 与大小后才渲染，因此显示的正是主进程预检过的那份内容。`docx-preview@0.4.1` 只通过公开的 `renderAsync` 调用，并固定关闭 altChunk、批注、修订、实验特性和 XML 声明裁剪，不加载内嵌字体。
 
-渲染先写入不挂在任何文档上的游离节点。净化完成之前不会有图片加载、样式生效或处理器运行：
+渲染先写入不挂在任何文档上的游离节点。游离节点上样式不生效、处理器不运行，渲染库放入的图片只指向包内字节的 object URL：
 
 - 样式表按解析后的规则重新序列化，只保留选择器限定在文档内容内的样式规则，丢弃 `@import`、`@font-face` 和其他 at 规则，去掉包内图片以外的 `url()`、转义和 `position: fixed/sticky`；
-- DOM 经 DOMPurify 处理并移除表单、脚本、iframe、`use`、`foreignObject`、所有 `on*` 与 `data-*` 属性；图片只接受包内生成的 `blob:` 或位图 `data:` 地址，否则替换为固定的“图片不可用”占位；
+- DOM 经 DOMPurify 处理并移除表单、脚本、iframe、`use`、`foreignObject`、所有 `on*` 与 `data-*` 属性；图片只接受包内生成的 `blob:` 或位图 `data:` 地址，否则替换为固定的“图片不可用”占位；表格跨行跨列、SVG 几何和 MathML 等不含 URL 的属性保留，属性里的 `url()` 只允许指向本文档内的片段；
 - 链接的 `href` 在净化前取出并移除：无凭据的 HTTPS 地址变成由点击或 Enter 触发、经 `document.openExternalUrl` 打开的标记，文内书签在阅读器内滚动，其余链接保持不可用。
 
 净化后的节点和样式放进阅读器自有的 shadow root，文档样式不会影响应用界面。路由切换或卸载时终止 fetch、清空 shadow root 并撤销为图片创建的全部 object URL；渲染在适配器退役之后才完成时，结果不会写入 DOM。Word 中 HTML 无法等价表达的构造会被省略，不伪造内容。

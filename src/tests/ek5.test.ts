@@ -26,6 +26,9 @@ describe('product E-k5', () => {
     expect(parseEk5Index(JSON.stringify(index), ['changed'], embedder.id)).toBeUndefined()
     expect(parseEk5Index(JSON.stringify(index), pages, 'another-model')).toBeUndefined()
     expect(parseEk5Index('{"version":2}', pages, embedder.id)).toBeUndefined()
+    // A backup round trip renames the owner key; the index must stay usable.
+    const { paperId, ...rest } = index
+    expect(parseEk5Index(JSON.stringify({ ...rest, documentId: paperId }), pages, embedder.id)?.paperId).toBe('p')
     index.vectors[0] = [0, 0]
     expect(parseEk5Index(JSON.stringify(index), pages, embedder.id)).toBeUndefined()
   })

@@ -377,6 +377,20 @@ describe('PDF-only intelligence boundary', () => {
     expect(await invoke('index:get', 'never-imported')).toBeNull()
     await expect(invoke('index:set', 'never-imported', '{}', '[]')).rejects.toThrow('仅 PDF 支持索引')
     for (const id of ['../escape', { id: pdf }, null]) await expect(invoke('index:get', id)).rejects.toThrow('仅 PDF 支持索引')
+    // Malformed payloads are refused by the gate itself, not by an incidental TypeError.
+    for (const payload of [null, undefined, 'text', {}]) {
+      await expect(invoke('highlight:create', payload)).rejects.toThrow('仅 PDF 支持高亮')
+      await expect(invoke('chat:createConversation', payload)).rejects.toThrow('仅 PDF 支持问答')
+    }
+    // A highlight row that ended up on a non-PDF document cannot be edited or removed through the PDF path.
+    const direct = new Database(join(appPath.userData, 'papermind.db'))
+    try {
+      direct.prepare('INSERT INTO highlights (id, document_id, text, page_num, color, note, created_at) VALUES (?,?,?,?,?,?,?)').run('stray', word, 'x', 1, '', '', 1)
+      await expect(invoke('highlight:remove', 'stray')).rejects.toThrow('仅 PDF 支持高亮')
+      await expect(invoke('highlight:update', 'stray', { note: 'n' })).rejects.toThrow('仅 PDF 支持高亮')
+      expect(direct.prepare('SELECT note FROM highlights WHERE id=?').pluck().get('stray')).toBe('')
+    } finally { direct.close() }
+    await invoke('highlight:remove', 'missing-highlight')
     await invoke('highlight:remove', 'mark')
     expect(await invoke('highlight:listByDocument', pdf)).toEqual([])
   })

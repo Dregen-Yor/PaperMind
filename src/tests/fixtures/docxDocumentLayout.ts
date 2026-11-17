@@ -73,7 +73,7 @@ const result = (async () => {
               outline: outline.map(item => [item.title, item.level]), results: found.length,
               image: image ? { width: image.naturalWidth, protocol: new URL(image.src).protocol } : null,
               headingWeight: headingStyle.fontWeight, headingSize: headingStyle.fontSize,
-              cells: root.querySelectorAll('td').length, lightDomChildren: root.host.children.length,
+              cells: root.querySelectorAll('td').length, mergedSpan: root.querySelector<HTMLTableCellElement>('td[colspan]')?.colSpan ?? 0, lightDomChildren: root.host.children.length,
               pageBackground: getComputedStyle(root.querySelector('section.docx')!).backgroundColor,
               bodyLineHeight: getComputedStyle(body).lineHeight,
             })

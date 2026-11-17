@@ -96,8 +96,9 @@ async function load(source: DocumentDescriptor, _generation: number, nextContext
   // The main process preflighted exactly these bytes at import.
   if (hash !== source.sourceHash || buffer.byteLength !== source.sourceSize) throw new Error('文档内容已改变')
   const bytes = new Uint8Array(buffer)
-  // Render into a tree that is attached to nothing: no image loads, no style
-  // applies and no handler can run until the sanitized result is activated.
+  // Render into a tree that is attached to nothing: no style applies and no
+  // handler can run there. Images the library creates point at object URLs of
+  // package bytes; everything is sanitized before it is activated.
   const detached = document.createElement('div')
   let headings = new Map<string, number>()
   try {
