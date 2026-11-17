@@ -5,9 +5,7 @@ import { isParsedDocument, MAX_IMAGE_BYTES, ASSET_ID_PATTERN } from '../../src/u
 import { documentResourceExtension } from '../documentFiles'
 import { preflightDocxSync } from '../docxPreflight'
 import { imageIdentity } from './docling'
-import { isSafePaperId } from '../paperProtocol'
 import { createHash } from 'crypto'
-import type { PaperCreateInput } from '../../src/types/ipcContract'
 import type { ChatMessageWrite, ChatMessagePatch } from '../../src/types/chatRun'
 import type { WebQaBackup } from '../../src/types/webQa'
 import { canonicalWebPageUrl } from '../../src/utils/webPageUrl'
@@ -47,7 +45,8 @@ function optionalString(value: unknown, detail: string) {
 }
 
 function paperId(value: unknown, detail: string): string {
-  if (!isSafePaperId(value)) invalid(detail)
+  // Identifier format of the pre-document paper library.
+  if (typeof value !== 'string' || value.length > 128 || !/^[A-Za-z0-9:_-]+$/.test(value)) invalid(detail)
   return value
 }
 
@@ -238,20 +237,6 @@ export function normalizeWebQaBackup(value: unknown): WebQaBackup {
 
 export function validateWebQaBackup(value: unknown): void {
   normalizeWebQaBackup(value)
-}
-
-export function validatePaperCreateInput(value: unknown): asserts value is PaperCreateInput {
-  const paper = object(value, '论文')
-  paperId(paper.id, '论文 ID')
-  string(paper.knowledgeBaseId, '论文知识库 ID')
-  if (typeof paper.title !== 'string' || typeof paper.abstract !== 'string' || typeof paper.fileName !== 'string') invalid('论文元数据')
-  if (!Array.isArray(paper.authors) || !paper.authors.every(item => typeof item === 'string')) invalid('论文作者')
-  if (!Array.isArray(paper.tags) || !paper.tags.every(item => typeof item === 'string')) invalid('论文标签')
-  if (!Number.isSafeInteger(paper.year) || !Number.isSafeInteger(paper.addedAt)) invalid('论文时间或年份')
-  if (paper.status !== 'unread' && paper.status !== 'reading' && paper.status !== 'done') invalid('论文状态')
-  optionalString(paper.fileHash, '论文文件指纹')
-  const fileData = string(paper.fileData, 'PDF 内容')
-  if (fileData.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(fileData)) invalid('PDF 内容不是有效的 base64')
 }
 
 export function validateChatMessageWrite(value: unknown): asserts value is ChatMessageWrite {

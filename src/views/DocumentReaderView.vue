@@ -31,10 +31,10 @@
       <ChatPanel ref="chatPanel" :conversation="activeConversation" @create="createConversation" @open-source="openSource" />
     </template>
     <template v-if="isPdf" #summary>
-      <PaperAbstractPanel :paper-id="documentId" @open-source="openSource" />
+      <PaperAbstractPanel :document-id="documentId" @open-source="openSource" />
     </template>
     <template v-if="isPdf" #notes="{ navigate }">
-      <NotesPanel :paper-id="documentId" @jump="page => navigate({ position: { mode: 'page', page } })" />
+      <NotesPanel :document-id="documentId" @jump="page => navigate({ position: { mode: 'page', page } })" />
     </template>
   </DocumentReaderShell>
 </template>
@@ -76,7 +76,7 @@ const registry = createDocumentRendererRegistry([
   { type: 'docx', load: () => import('../components/document/DocxDocumentRenderer.vue') },
 ])
 const activeConversationId = ref('')
-const conversations = computed(() => chatStore.conversations.filter(conversation => isPdf.value && conversation.paperIds.includes(documentId.value)))
+const conversations = computed(() => chatStore.conversations.filter(conversation => isPdf.value && conversation.documentIds.includes(documentId.value)))
 const activeConversation = computed(() => conversations.value.find(conversation => conversation.id === activeConversationId.value) ?? null)
 const conversationNotice = computed(() => typeof route.query.conversation === 'string' && !conversations.value.some(conversation => conversation.id === route.query.conversation)
   ? '此会话已不存在或不属于当前论文，已回到当前论文的可用对话。' : '')
@@ -94,7 +94,7 @@ const openSource = computed(() => {
   const id = documentId.value
   return (ref: SourceRef) => {
     if (generation !== routeGeneration.value || !isPdf.value) return
-    const targetId = ref.documentId ?? ref.paperId
+    const targetId = ref.documentId
     if (!targetId || !Number.isSafeInteger(ref.startPage) || ref.startPage! < 0) return
     if (targetId === id) void reader.value?.navigate(locationFor(ref))
     else void router.push({ path: '/library/' + encodeURIComponent(targetId), query: sourceRouteQuery(ref) })

@@ -5,7 +5,8 @@ import PdfViewer from '../components/PdfViewer.vue'
 import PdfDocumentRenderer from '../components/document/PdfDocumentRenderer.vue'
 import type { DocumentRendererExpose } from '../composables/useDocumentReader'
 import NotesPanel from '../components/NotesPanel.vue'
-import { usePaperStore, type Highlight } from '../stores/paper'
+import { useHighlightStore } from '../stores/highlight'
+import type { Highlight } from '../types/document'
 
 vi.mock('element-plus', () => ({ ElMessageBox: { confirm: vi.fn().mockResolvedValue('confirm') } }))
 
@@ -28,7 +29,7 @@ vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({
 }))
 
 const first: Highlight = {
-  id: 'h1', paperId: 'p1', pageNum: 1, text: 'First line', startOffset: 0, endOffset: 10,
+  id: 'h1', documentId: 'p1', pageNum: 1, text: 'First line', startOffset: 0, endOffset: 10,
   color: '#ffe66a', note: '', createdAt: 1,
 }
 const adjacent: Highlight = { ...first, id: 'h2', text: 'of text', startOffset: 10, endOffset: 18, createdAt: 2 }
@@ -41,7 +42,7 @@ beforeEach(() => {
   vi.useFakeTimers()
   pinia = createPinia()
   stored = [{ ...first }, { ...adjacent }]
-  db.listByPaper.mockImplementation(async (paperId: string) => stored.filter(h => h.paperId === paperId).map(h => ({ ...h })))
+  db.listByDocument.mockImplementation(async (documentId: string) => stored.filter(h => h.documentId === documentId).map(h => ({ ...h })))
   db.remove.mockReset().mockImplementation(async (id: string) => { stored = stored.filter(h => h.id !== id) })
   db.create.mockReset().mockImplementation(async (h: Highlight) => { stored.push({ ...h }); return h })
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
@@ -85,7 +86,7 @@ afterEach(() => {
 
 async function openViewer() {
   wrapper = mount(PdfViewer, {
-    props: { src: '/fixture.pdf', paperId: 'p1' },
+    props: { src: '/fixture.pdf', documentId: 'p1' },
     attachTo: document.body,
     global: {
       plugins: [pinia],
@@ -131,7 +132,7 @@ describe('PDF highlight cancellation', () => {
     await openViewer()
     const canvas = wrapper!.get('canvas').element
     const notes = mount(NotesPanel, {
-      props: { paperId: 'p1' },
+      props: { documentId: 'p1' },
       global: {
         plugins: [pinia],
         stubs: {
@@ -161,8 +162,8 @@ describe('PDF highlight cancellation', () => {
   it('paints highlights created through the store without reopening the PDF', async () => {
     stored = []
     await openViewer()
-    await usePaperStore(pinia).addHighlight({
-      paperId: 'p1', text: 'First line', pageNum: 1, color: '#ffe66a',
+    await useHighlightStore(pinia).addHighlight({
+      documentId: 'p1', text: 'First line', pageNum: 1, color: '#ffe66a',
       note: '', startOffset: 0, endOffset: 10,
     })
     await flushPromises()
@@ -176,10 +177,10 @@ describe('PDF highlight cancellation', () => {
     stored = []
     await openViewer()
     const canvas = wrapper!.get('canvas').element
-    await (wrapper!.vm as any).scrollToEvidence({ label: 'p1', paperId: 'p1', startPage: 0,
+    await (wrapper!.vm as any).scrollToEvidence({ label: 'p1', documentId: 'p1', startPage: 0,
       region: { x: 0.2, y: 0.5, width: 0.6, height: 0.2 } })
     const evidence = wrapper!.get('.pdf-evidence-outline').element
-    const store = usePaperStore(pinia)
+    const store = useHighlightStore(pinia)
     await store.restoreHighlight(first)
     await flushPromises()
     expect(wrapper!.findAll('.pdf-highlight-overlay')).toHaveLength(1)
@@ -239,7 +240,7 @@ describe('PDF highlight cancellation', () => {
 
   it('frames the quoted sentence instead of the whole Docling paragraph region', async () => {
     await openViewer()
-    await (wrapper!.vm as any).scrollToEvidence({ label: 'p1', paperId: 'p1', startPage: 0, endPage: 0,
+    await (wrapper!.vm as any).scrollToEvidence({ label: 'p1', documentId: 'p1', startPage: 0, endPage: 0,
       region: { x: 0, y: 0.1, width: 0.9, height: 0.1 }, quote: 'First line of text' })
     const frame = wrapper!.get('.pdf-evidence-outline').element as HTMLElement
     expect(frame.style.left).toBe('20px')
@@ -249,7 +250,7 @@ describe('PDF highlight cancellation', () => {
 
   it('frames the table region when an exact value cannot be found in the text layer', async () => {
     await openViewer()
-    await (wrapper!.vm as any).scrollToEvidence({ label: 'p1', paperId: 'p1', startPage: 0, endPage: 0,
+    await (wrapper!.vm as any).scrollToEvidence({ label: 'p1', documentId: 'p1', startPage: 0, endPage: 0,
       region: { x: 0.2, y: 0.5, width: 0.6, height: 0.2 }, quote: '74.7' })
     const frame = wrapper!.get('.pdf-evidence-outline').element as HTMLElement
     expect(frame.style.left).toBe('120px')
@@ -258,13 +259,13 @@ describe('PDF highlight cancellation', () => {
   })
   it('keeps the evidence frame after a zoom redraw and clears it for an old page-only source', async () => {
     await openViewer()
-    await (wrapper!.vm as any).scrollToEvidence({ label: 'p1', paperId: 'p1', startPage: 0,
+    await (wrapper!.vm as any).scrollToEvidence({ label: 'p1', documentId: 'p1', startPage: 0,
       region: { x: 0.2, y: 0.5, width: 0.6, height: 0.2 } })
     expect(wrapper!.findAll('.pdf-evidence-outline')).toHaveLength(1)
     await wrapper!.get('[aria-label="放大论文"]').trigger('click')
     await flushPromises()
     expect(wrapper!.findAll('.pdf-evidence-outline')).toHaveLength(1)
-    await (wrapper!.vm as any).scrollToEvidence({ label: 'p1', paperId: 'p1', startPage: 0 })
+    await (wrapper!.vm as any).scrollToEvidence({ label: 'p1', documentId: 'p1', startPage: 0 })
     expect(wrapper!.findAll('.pdf-evidence-outline')).toHaveLength(0)
   })
   it('cancels only the clicked record and restores the same record on undo, without rerendering the PDF', async () => {
@@ -458,8 +459,8 @@ describe('PDF highlight cancellation', () => {
     document.getSelection()!.addRange(range)
     await wrapper!.get('.text-layer').trigger('mouseup', { button: 0, clientX: 55, clientY: 110 })
     await button('高亮').trigger('click')
-    stored.push({ ...first, id: 'other', paperId: 'p2', text: 'Other paper selection' })
-    await wrapper!.setProps({ paperId: 'p2', src: '/other.pdf' })
+    stored.push({ ...first, id: 'other', documentId: 'p2', text: 'Other paper selection' })
+    await wrapper!.setProps({ documentId: 'p2', src: '/other.pdf' })
     await flushPromises()
     finish()
     await flushPromises()
@@ -467,7 +468,7 @@ describe('PDF highlight cancellation', () => {
     await clickMark()
     await button('发送到对话').trigger('click')
     expect(wrapper!.emitted('select-text')).toEqual([['Other paper selection']])
-    expect(usePaperStore(pinia).highlights.map(h => h.id)).toEqual(['other'])
+    expect(useHighlightStore(pinia).highlightsByDocument.p2.map(h => h.id)).toEqual(['other'])
   })
 
   it('does not apply a pending undo to a different document', async () => {
@@ -480,8 +481,8 @@ describe('PDF highlight cancellation', () => {
       finish = () => { stored.push(record); resolve(record) }
     }))
     await button('撤销').trigger('click')
-    stored.push({ ...first, id: 'other', paperId: 'p2', text: 'other paper' })
-    await wrapper!.setProps({ paperId: 'p2', src: '/other.pdf' })
+    stored.push({ ...first, id: 'other', documentId: 'p2', text: 'other paper' })
+    await wrapper!.setProps({ documentId: 'p2', src: '/other.pdf' })
     await flushPromises()
     finish()
     await flushPromises()
@@ -500,8 +501,8 @@ describe('PDF highlight cancellation', () => {
     }))
     await clickMark()
     await button('取消高亮').trigger('click')
-    stored.push({ ...first, id: 'other', paperId: 'p2' })
-    await wrapper!.setProps({ paperId: 'p2', src: '/other.pdf' })
+    stored.push({ ...first, id: 'other', documentId: 'p2' })
+    await wrapper!.setProps({ documentId: 'p2', src: '/other.pdf' })
     await flushPromises()
     finish()
     await flushPromises()
@@ -515,10 +516,10 @@ describe('PDF highlight cancellation', () => {
 
   it('retains the latest document if an earlier highlight load finishes late', async () => {
     let finish!: (rows: Highlight[]) => void
-    db.listByPaper.mockImplementationOnce(() => new Promise<Highlight[]>(resolve => { finish = resolve }))
+    db.listByDocument.mockImplementationOnce(() => new Promise<Highlight[]>(resolve => { finish = resolve }))
     await openViewer()
-    stored.push({ ...first, id: 'other', paperId: 'p2', text: 'other paper' })
-    await wrapper!.setProps({ paperId: 'p2', src: '/other.pdf' })
+    stored.push({ ...first, id: 'other', documentId: 'p2', text: 'other paper' })
+    await wrapper!.setProps({ documentId: 'p2', src: '/other.pdf' })
     await flushPromises()
     finish([{ ...first }])
     await flushPromises()
@@ -589,7 +590,7 @@ describe('PDF reading position and direct page entry', () => {
     await openViewer()
     expect((wrapper!.get('.pdf-scroll').element as HTMLElement).scrollTop).toBe(1046)
     expect((wrapper!.get('input[aria-label="跳转到页码"]').element as HTMLInputElement).value).toBe('2')
-    await wrapper!.setProps({ paperId: 'p2', src: '/other.pdf' })
+    await wrapper!.setProps({ documentId: 'p2', src: '/other.pdf' })
     await flushPromises()
     expect((wrapper!.get('.pdf-scroll').element as HTMLElement).scrollTop).toBe(0)
   })

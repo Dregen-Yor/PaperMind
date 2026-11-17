@@ -1,12 +1,13 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { usePaperStore, type Highlight } from '../stores/paper'
+import { useHighlightStore } from '../stores/highlight'
+import type { Highlight } from '../types/document'
 
 const first: Highlight = {
-  id: 'a-note', paperId: 'a', text: 'Paper A', pageNum: 1, color: '#ffe66a',
+  id: 'a-note', documentId: 'a', text: 'Paper A', pageNum: 1, color: '#ffe66a',
   note: 'initial note', startOffset: 0, endOffset: 5, createdAt: 1,
 }
-const second: Highlight = { ...first, id: 'b-note', paperId: 'b', text: 'Paper B' }
+const second: Highlight = { ...first, id: 'b-note', documentId: 'b', text: 'Paper B' }
 const { id: _id, createdAt: _createdAt, ...firstInput } = first
 const db = (globalThis as any).mockDb.highlight
 let stored: Highlight[]
@@ -20,8 +21,8 @@ function deferred<T>() {
 beforeEach(() => {
   setActivePinia(createPinia())
   stored = [{ ...first }, { ...second }]
-  db.listByPaper.mockReset().mockImplementation(async (paperId: string) =>
-    stored.filter(h => h.paperId === paperId).map(h => ({ ...h })))
+  db.listByDocument.mockReset().mockImplementation(async (documentId: string) =>
+    stored.filter(h => h.documentId === documentId).map(h => ({ ...h })))
   db.remove.mockReset().mockImplementation(async (id: string) => { stored = stored.filter(h => h.id !== id) })
   db.create.mockReset().mockImplementation(async (h: Highlight) => { stored.push({ ...h }); return h })
   db.update.mockReset().mockImplementation(async (id: string, patch: { note: string }) => {
@@ -29,71 +30,71 @@ beforeEach(() => {
   })
 })
 
-describe('paper-scoped highlight synchronization', () => {
-  it('treats a paper ID matching an object property as an empty pending bucket', async () => {
-    const store = usePaperStore()
+describe('document-scoped highlight synchronization', () => {
+  it('treats a document ID matching an object property as an empty pending bucket', async () => {
+    const store = useHighlightStore()
     const read = deferred<Highlight[]>()
-    db.listByPaper.mockImplementationOnce(() => read.promise)
+    db.listByDocument.mockImplementationOnce(() => read.promise)
     const pending = store.loadHighlights('constructor')
-    expect(store.highlights).toEqual([])
+    expect((store.highlightsByDocument['constructor'] ?? [])).toEqual([])
     read.resolve([])
     await pending
-    expect(store.highlights).toEqual([])
+    expect((store.highlightsByDocument['constructor'] ?? [])).toEqual([])
   })
 
-  it('exposes a directly created first mark through the legacy highlights view', async () => {
-    const store = usePaperStore()
+  it('publishes a directly created first mark under its document', async () => {
+    const store = useHighlightStore()
     await store.addHighlight(firstInput)
-    expect(store.highlights.map(h => h.text)).toEqual(['Paper A'])
+    expect((store.highlightsByDocument.a ?? []).map(h => h.text)).toEqual(['Paper A'])
   })
 
-  it('exposes a directly restored first mark through the legacy highlights view', async () => {
+  it('publishes a directly restored first mark under its document', async () => {
     stored = []
-    const store = usePaperStore()
+    const store = useHighlightStore()
     await store.restoreHighlight(first)
-    expect(store.highlights).toEqual([first])
+    expect((store.highlightsByDocument.a ?? [])).toEqual([first])
   })
 
   it('does not resurrect a deleted mark from a read started before deletion', async () => {
-    const store = usePaperStore()
+    const store = useHighlightStore()
     await store.loadHighlights('a')
     const stale = deferred<Highlight[]>()
-    db.listByPaper.mockImplementationOnce(() => stale.promise)
+    db.listByDocument.mockImplementationOnce(() => stale.promise)
     const loading = store.loadHighlights('a')
     await store.removeHighlight(first.id)
     stale.resolve([{ ...first }])
     await loading
-    expect(store.highlights).toEqual([])
-    expect(await store.getHighlights('a')).toEqual([])
+    expect((store.highlightsByDocument.a ?? [])).toEqual([])
+    expect(await store.loadHighlights('a')).toEqual([])
   })
 
   it('does not lose a restored mark to an older empty read', async () => {
     stored = [{ ...second }]
-    const store = usePaperStore()
+    const store = useHighlightStore()
     await store.loadHighlights('a')
     const stale = deferred<Highlight[]>()
-    db.listByPaper.mockImplementationOnce(() => stale.promise)
+    db.listByDocument.mockImplementationOnce(() => stale.promise)
     const loading = store.loadHighlights('a')
     await store.restoreHighlight(first)
     stale.resolve([])
     await loading
-    expect(store.highlights).toEqual([first])
+    expect((store.highlightsByDocument.a ?? [])).toEqual([first])
   })
 
   it('does not overwrite a saved note with a read started before the update', async () => {
-    const store = usePaperStore()
+    const store = useHighlightStore()
     await store.loadHighlights('a')
     const stale = deferred<Highlight[]>()
-    db.listByPaper.mockImplementationOnce(() => stale.promise)
+    db.listByDocument.mockImplementationOnce(() => stale.promise)
     const loading = store.loadHighlights('a')
     await store.updateHighlight(first.id, { note: 'saved note' })
     stale.resolve([{ ...first }])
     await loading
-    expect(store.highlights[0].note).toBe('saved note')
+    expect((store.highlightsByDocument.a ?? [])[0].note).toBe('saved note')
   })
 
   it.each(['create', 'restore', 'remove', 'update'] as const)('keeps a pending A %s scoped to A after B loads', async (operation) => {
-    const store = usePaperStore()
+    const store = useHighlightStore()
     await store.loadHighlights('a')
     const write = deferred<void>()
     if (operation === 'create' || operation === 'restore') {
@@ -113,39 +114,39 @@ describe('paper-scoped highlight synchronization', () => {
     await store.loadHighlights('b')
     write.resolve()
     await pending
-    expect(store.highlights).toEqual([second])
-    const aRows = await store.getHighlights('a')
+    expect((store.highlightsByDocument.b ?? [])).toEqual([second])
+    const aRows = await store.loadHighlights('a')
     if (operation === 'remove') expect(aRows).toEqual([])
     else if (operation === 'update') expect(aRows[0].note).toBe('New A note')
     else expect(aRows).toHaveLength(2)
   })
 
   it('shares a pending read between simultaneous consumers of one paper', async () => {
-    const store = usePaperStore()
+    const store = useHighlightStore()
     const read = deferred<Highlight[]>()
-    db.listByPaper.mockImplementationOnce(() => read.promise)
-    const one = store.getHighlights('a')
+    db.listByDocument.mockImplementationOnce(() => read.promise)
+    const one = store.loadHighlights('a')
     const two = store.loadHighlights('a')
     read.resolve([{ ...first }])
     expect(await one).toEqual([first])
     expect(await two).toEqual([first])
-    expect(db.listByPaper).toHaveBeenCalledTimes(1)
+    expect(db.listByDocument).toHaveBeenCalledTimes(1)
   })
 
   it('leaves cached records intact after failed deletion or restore', async () => {
-    const store = usePaperStore()
+    const store = useHighlightStore()
     await store.loadHighlights('a')
     db.remove.mockRejectedValueOnce(new Error('disk failure'))
     await expect(store.removeHighlight(first.id)).rejects.toThrow('disk failure')
     db.create.mockRejectedValueOnce(new Error('disk failure'))
     await expect(store.restoreHighlight({ ...first, id: 'new' })).rejects.toThrow('disk failure')
-    expect(store.highlights).toEqual([first])
+    expect((store.highlightsByDocument.a ?? [])).toEqual([first])
   })
 })
 
 it.each(['docx', 'markdown', 'unknown'] as const)('rejects deletion for a %s highlight owner before IPC', async type => {
-  const store = usePaperStore()
-  if (type !== 'unknown') store.highlightsByPaper.bad = [{ ...first, paperId: 'bad' }]
+  const store = useHighlightStore()
+  if (type !== 'unknown') store.highlightsByDocument.bad = [{ ...first, documentId: 'bad' }]
   const { useDocumentStore } = await import('../stores/document')
   const documents = useDocumentStore()
   if (type !== 'unknown') documents.documents = [{

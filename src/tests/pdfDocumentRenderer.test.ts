@@ -56,7 +56,7 @@ describe('PDF document adapter', () => {
     expect(adapter.capabilities).toMatchObject({ paginated: true, zoom: true, qa: true })
     expect(getDocument).toHaveBeenCalledWith({ url: 'papermind-document://pdf-a/source' })
     expect(wrapper!.find('.pdf-toolbar').exists()).toBe(false)
-    expect(window.db.paper.readFile).not.toHaveBeenCalled()
+    expect(window.db.document.readPdfSource).not.toHaveBeenCalled()
     expect(window.db.docling.convert).not.toHaveBeenCalled()
     expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
   })

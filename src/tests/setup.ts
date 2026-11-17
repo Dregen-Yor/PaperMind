@@ -15,6 +15,7 @@ const mockDb = {
     selectAndImport: vi.fn().mockResolvedValue([]),
     remove: vi.fn().mockResolvedValue(undefined),
     sourceUrl: vi.fn().mockResolvedValue(null),
+    readPdfSource: vi.fn().mockResolvedValue(null),
     resources: vi.fn().mockResolvedValue([]),
     repair: vi.fn().mockResolvedValue(null),
     openSource: vi.fn().mockResolvedValue(undefined),
@@ -73,16 +74,6 @@ const mockDb = {
     create: vi.fn().mockImplementation(kb => Promise.resolve(kb)),
     remove: vi.fn().mockResolvedValue(undefined),
   },
-  paper: {
-    list: vi.fn().mockResolvedValue([]),
-    get: vi.fn().mockResolvedValue(null),
-    create: vi.fn().mockImplementation(p => Promise.resolve(p)),
-    update: vi.fn().mockResolvedValue(undefined),
-    remove: vi.fn().mockResolvedValue(undefined),
-    readFile: vi.fn().mockResolvedValue(null),
-    contentUrl: vi.fn().mockResolvedValue(null),
-    restoreFile: vi.fn().mockResolvedValue(undefined),
-  },
   chat: {
     listConversations: vi.fn().mockResolvedValue([]),
     createConversation: vi.fn().mockImplementation(c => Promise.resolve({ ...c, messages: [] })),
@@ -92,7 +83,7 @@ const mockDb = {
     updateMessage: vi.fn().mockResolvedValue(undefined),
   },
   highlight: {
-    listByPaper: vi.fn().mockResolvedValue([]),
+    listByDocument: vi.fn().mockResolvedValue([]),
     create: vi.fn().mockImplementation(h => Promise.resolve(h)),
     remove: vi.fn().mockResolvedValue(undefined),
     update: vi.fn().mockResolvedValue(undefined),

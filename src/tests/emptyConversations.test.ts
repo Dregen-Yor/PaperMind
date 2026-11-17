@@ -24,8 +24,8 @@ describe('空对话清理（#15）', () => {
 
   it('init 清理历史遗留的 0 消息对话', async () => {
     mockDb().chat.listConversations.mockResolvedValue([
-      { id: 'e1', title: '对话 1', paperIds: ['p1'], createdAt: 0, messages: [] },
-      { id: 'n1', title: '正常', paperIds: [], createdAt: 1, messages: [{ id: 'm', role: 'user', content: 'hi', sources: [], timestamp: 1 }] },
+      { id: 'e1', title: '对话 1', documentIds: ['p1'], createdAt: 0, messages: [] },
+      { id: 'n1', title: '正常', documentIds: [], createdAt: 1, messages: [{ id: 'm', role: 'user', content: 'hi', sources: [], timestamp: 1 }] },
     ])
     const store = useChatStore()
     await store.init()

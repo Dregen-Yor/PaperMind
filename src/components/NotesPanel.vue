@@ -36,22 +36,23 @@
 import { computed, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { EditPen } from '@element-plus/icons-vue'
-import { usePaperStore, type Highlight } from '../stores/paper'
+import { useHighlightStore } from '../stores/highlight'
+import type { Highlight } from '../types/document'
 
-const props = defineProps<{ paperId: string }>()
+const props = defineProps<{ documentId: string }>()
 const emit = defineEmits<{ (e: 'jump', page: number): void }>()
 
-const paperStore = usePaperStore()
-const highlights = computed(() => paperStore.highlightsByPaper[props.paperId] ?? [])
+const highlightStore = useHighlightStore()
+const highlights = computed(() => highlightStore.highlightsByDocument[props.documentId] ?? [])
 const draftNotes = ref<Record<string, string>>(Object.create(null))
 const error = ref('')
 let generation = 0
 
-watch(() => props.paperId, async (id) => {
+watch(() => props.documentId, async (id) => {
   const current = ++generation
   error.value = ''
   try {
-    await paperStore.loadHighlights(id)
+    await highlightStore.loadHighlights(id)
   } catch {
     if (current === generation) error.value = '加载高亮失败，请重新打开论文'
   }
@@ -62,7 +63,7 @@ async function save(h: Highlight) {
   const note = draftNotes.value[h.id] ?? h.note
   error.value = ''
   try {
-    await paperStore.updateHighlight(h.id, { note }, h.paperId)
+    await highlightStore.updateHighlight(h.id, { note }, h.documentId)
     if (current === generation && draftNotes.value[h.id] === note) delete draftNotes.value[h.id]
   } catch {
     if (current === generation) error.value = '保存笔记失败，请重试'
@@ -70,14 +71,14 @@ async function save(h: Highlight) {
 }
 
 async function del(h: Highlight) {
-  const { id, paperId } = h
+  const { id, documentId } = h
   const current = generation
   try {
     await ElMessageBox.confirm('删除这条高亮？', '删除', { type: 'warning' })
     if (current === generation) error.value = ''
   } catch { return }
   try {
-    await paperStore.removeHighlight(id, paperId)
+    await highlightStore.removeHighlight(id, documentId)
   } catch {
     if (current === generation) error.value = '删除高亮失败，请重试'
   }

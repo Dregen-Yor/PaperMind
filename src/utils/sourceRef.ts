@@ -4,8 +4,6 @@ import { validateDocumentId } from './documentValidation'
 export interface SourceRef {
   label: string
   documentId?: string
-  /** Legacy references remain readable during the domain migration. */
-  paperId?: string
   startPage?: number
   endPage?: number
   region?: EvidenceRegion
@@ -22,8 +20,8 @@ export function validEvidenceRegion(value: unknown): value is EvidenceRegion {
     && x + width <= 1.00001 && y + height <= 1.00001
 }
 
-export function evidenceHref(paperId: string, page: number, region?: EvidenceRegion, quote = '', endPage = page): string {
-  const base = `paper-source:${encodeURIComponent(paperId)}:${page}${Number.isSafeInteger(endPage) && endPage > page ? `-${endPage}` : ''}`
+export function evidenceHref(documentId: string, page: number, region?: EvidenceRegion, quote = '', endPage = page): string {
+  const base = `paper-source:${encodeURIComponent(documentId)}:${page}${Number.isSafeInteger(endPage) && endPage > page ? `-${endPage}` : ''}`
   if (!validEvidenceRegion(region) && !quote) return base
   const box = validEvidenceRegion(region) ? [region.x, region.y, region.width, region.height].map(n => Number(n.toFixed(4))).join(',') : '-'
   // Markdown destinations treat parentheses as syntax, but encodeURIComponent leaves them bare.
@@ -32,19 +30,19 @@ export function evidenceHref(paperId: string, page: number, region?: EvidenceReg
   return `${base}:${box}:${encodedQuote}`
 }
 
-export function parseEvidenceHref(href: string): Pick<SourceRef, 'paperId' | 'startPage' | 'endPage' | 'region' | 'quote'> | null {
+export function parseEvidenceHref(href: string): Pick<SourceRef, 'documentId' | 'startPage' | 'endPage' | 'region' | 'quote'> | null {
   const match = /^paper-source:([^:]+):(\d+(?:-\d+)?)(?::([\d.,-]+):([^:]*))?$/.exec(href)
   if (!match) return null
   try {
-    const paperId = decodeURIComponent(match[1])
+    const documentId = decodeURIComponent(match[1])
     const [page, endPage = page] = match[2].split('-').map(Number)
-    if (!paperId || !Number.isSafeInteger(page) || page < 0 || !Number.isSafeInteger(endPage) || endPage < page) return null
+    if (!documentId || !Number.isSafeInteger(page) || page < 0 || !Number.isSafeInteger(endPage) || endPage < page) return null
     const values = match[3]?.split(',').map(Number)
     const region = values?.length === 4 ? { x: values[0], y: values[1], width: values[2], height: values[3] } : undefined
     if (match[3] && match[3] !== '-' && !validEvidenceRegion(region)) return null
     const quote = match[4] ? decodeURIComponent(match[4]) : ''
     if (quote.length > MAX_EVIDENCE_QUOTE || /[\u0000-\u001f]/.test(quote)) return null
-    return { paperId, startPage: page, endPage, ...(region ? { region } : {}), ...(quote ? { quote } : {}) }
+    return { documentId, startPage: page, endPage, ...(region ? { region } : {}), ...(quote ? { quote } : {}) }
   } catch { return null }
 }
 
@@ -56,10 +54,10 @@ export function sourceRouteQuery(ref: SourceRef): Record<string, string> {
   return query
 }
 
-export function sourceFromRouteQuery(paperId: string, query: Record<string, unknown>): SourceRef | null {
+export function sourceFromRouteQuery(documentId: string, query: Record<string, unknown>): SourceRef | null {
   const page = typeof query.page === 'string' ? Number(query.page) : NaN
   if (!Number.isSafeInteger(page) || page < 1) return null
-  const ref: SourceRef = { label: `p${page}`, paperId, startPage: page - 1, endPage: page - 1 }
+  const ref: SourceRef = { label: `p${page}`, documentId, startPage: page - 1, endPage: page - 1 }
   const endPage = typeof query.endPage === 'string' ? Number(query.endPage) : page
   if (Number.isSafeInteger(endPage) && endPage >= page) ref.endPage = endPage - 1
   if (typeof query.region === 'string') {
@@ -81,11 +79,12 @@ export function normalizeSourceList(raw: unknown): SourceRef[] {
       continue
     }
     if (item && typeof item === 'object' && typeof (item as any).label === 'string' && (item as any).label) {
-      const { label, documentId, paperId, startPage, endPage, region, quote } = item as any
+      const { label, startPage, endPage, region, quote } = item as any
+      // Messages saved before the document domain used `paperId`.
+      const documentId = typeof (item as any).documentId === 'string' ? (item as any).documentId : (item as any).paperId
       refs.push({
         label,
         ...(typeof documentId === 'string' ? { documentId } : {}),
-        ...(typeof paperId === 'string' ? { paperId } : {}),
         ...(typeof startPage === 'number' ? { startPage } : {}),
         ...(typeof endPage === 'number' ? { endPage } : {}),
         ...(validEvidenceRegion(region) ? { region } : {}),
@@ -98,7 +97,7 @@ export function normalizeSourceList(raw: unknown): SourceRef[] {
 
 /** 芯片是否可跳页。 */
 export function isJumpable(ref: SourceRef): boolean {
-  return (typeof ref.documentId === 'string' || typeof ref.paperId === 'string') && typeof ref.startPage === 'number'
+  return typeof ref.documentId === 'string' && typeof ref.startPage === 'number'
 }
 
 /** Normalize structured legacy references without editing free-form text or unrelated keys. */

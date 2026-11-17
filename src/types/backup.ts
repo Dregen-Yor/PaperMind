@@ -1,5 +1,5 @@
 import type { LocalDocument } from './document'
-import type { KnowledgeBase } from './paper'
+import type { KnowledgeBase } from './document'
 import type { ChatMessageWrite } from './chatRun'
 import type { WebQaBackup } from './webQa'
 import type { DocumentSummaryRecord, DocumentSummarySourceKind } from './documentSummary'

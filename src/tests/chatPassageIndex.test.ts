@@ -20,7 +20,7 @@ beforeEach(() => {
     id, title: index ? 'Paper B' : 'Paper A', type: 'pdf', knowledgeBaseId: 'default', creators: [], description: '',
     year: 0, tags: [], status: 'unread', sourceName: `${id}.pdf`, sourceHash: 'a'.repeat(64), sourceSize: 3, addedAt: 0, updatedAt: 0,
   })))
-  vi.mocked(window.db.paper.readFile).mockResolvedValue('PDF')
+  vi.mocked(window.db.document.readPdfSource).mockResolvedValue('PDF')
   vi.mocked(window.db.index.get).mockImplementation(async id => records.get(id) ?? null as any)
   vi.mocked(window.db.index.set).mockImplementation(async (id, indexJson, pagesJson) => { records.set(id, { indexJson, pagesJson }) })
   vi.mocked(window.db.settings.get).mockResolvedValue(null)
@@ -92,7 +92,7 @@ describe('E-k5 product index lifecycle', () => {
     expect(body.messages[0].content).toContain('[Paper: Paper A]')
     expect(body.messages[0].content).toContain('[Paper: Paper B]')
     const sources = conv.messages.at(-1)!.sources!
-    expect(new Set(sources.map(s => s.paperId))).toEqual(new Set(['p', 'q']))
+    expect(new Set(sources.map(s => s.documentId))).toEqual(new Set(['p', 'q']))
     expect(sources.every(s => typeof s.startPage === 'number' && typeof s.endPage === 'number')).toBe(true)
     expect(fetch).toHaveBeenCalledTimes(1)
   })
@@ -142,9 +142,9 @@ it('keeps sources bound to the submitted paper selection while indexing is pendi
   const store = useChatStore(), conv = await store.newConversation('t', ['p'])
   const collecting = store.collectIndexedPapers(conv)
   await vi.waitFor(() => expect(extractPdfDocument).toHaveBeenCalledTimes(1))
-  await store.syncPaperIds(conv.id, ['q'])
+  await store.syncDocumentIds(conv.id, ['q'])
   release(ek5Doc)
   const result = await collecting
-  expect(result.paperIds).toEqual(['p'])
+  expect(result.documentIds).toEqual(['p'])
   expect(result.papers[0].ek5!.paperId).toBe('p')
 })

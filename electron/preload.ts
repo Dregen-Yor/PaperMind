@@ -13,6 +13,7 @@ const db: DbApi = {
     selectAndImport: knowledgeBaseId => invoke('document:selectAndImport', knowledgeBaseId),
     remove: id => invoke('document:remove', id),
     sourceUrl: id => invoke('document:sourceUrl', id),
+    readPdfSource: id => invoke('document:readPdfSource', id),
     resources: id => invoke('document:resources', id),
     repair: id => invoke('document:repair', id),
     openSource: id => invoke('document:openSource', id),
@@ -46,33 +47,23 @@ const db: DbApi = {
     remove: id => invoke('webQa:remove', id),
   },
   docling: {
-    convert: (paperId: string) => invoke('docling:convert', paperId),
-    save: (paperId, record) => invoke('docling:save', paperId, record),
+    convert: (documentId: string) => invoke('docling:convert', documentId),
+    save: (documentId, record) => invoke('docling:save', documentId, record),
     readAsset: (id: string) => invoke('docling:readAsset', id),
     testConnection: credentials => invoke('docling:testConnection', credentials),
   },
   abstractCheckpoint: {
-    get: (paperId: string, runKey: string, stage: string, position: number) => invoke('abstractCheckpoint:get', paperId, runKey, stage, position),
-    save: (paperId: string, runKey: string, stage: string, position: number, content: string) => invoke('abstractCheckpoint:save', paperId, runKey, stage, position, content),
+    get: (documentId: string, runKey: string, stage: string, position: number) => invoke('abstractCheckpoint:get', documentId, runKey, stage, position),
+    save: (documentId: string, runKey: string, stage: string, position: number, content: string) => invoke('abstractCheckpoint:save', documentId, runKey, stage, position, content),
   },
   paperAbstract: {
-    get: (paperId: string) => invoke('paperAbstract:get', paperId),
+    get: (documentId: string) => invoke('paperAbstract:get', documentId),
     save: report => invoke('paperAbstract:save', report),
   },
   kb: {
     list: () => invoke('kb:list'),
     create: kb => invoke('kb:create', kb),
     remove: (id: string) => invoke('kb:remove', id),
-  },
-  paper: {
-    list: () => invoke('paper:list'),
-    get: (id: string) => invoke('paper:get', id),
-    create: paper => invoke('paper:create', paper),
-    update: (id, patch) => invoke('paper:update', id, patch),
-    remove: (id: string) => invoke('paper:remove', id),
-    readFile: (id: string) => invoke('paper:readFile', id),
-    contentUrl: (id: string) => invoke('paper:contentUrl', id),
-    restoreFile: (id: string, fileData: string) => invoke('paper:restoreFile', id, fileData),
   },
   chat: {
     listConversations: () => invoke('chat:listConversations'),
@@ -83,7 +74,7 @@ const db: DbApi = {
     updateMessage: (id, patch) => invoke('chat:updateMessage', id, patch),
   },
   highlight: {
-    listByPaper: (paperId: string) => invoke('highlight:listByPaper', paperId),
+    listByDocument: (documentId: string) => invoke('highlight:listByDocument', documentId),
     create: h => invoke('highlight:create', h),
     remove: (id: string) => invoke('highlight:remove', id),
     update: (id, patch) => invoke('highlight:update', id, patch),
@@ -100,14 +91,14 @@ const db: DbApi = {
   },
   index: {
     list: () => invoke('index:list'),
-    get: (paperId: string) => invoke('index:get', paperId),
-    set: (paperId: string, indexJson: string, pagesJson: string) => invoke('index:set', paperId, indexJson, pagesJson),
+    get: (documentId: string) => invoke('index:get', documentId),
+    set: (documentId: string, indexJson: string, pagesJson: string) => invoke('index:set', documentId, indexJson, pagesJson),
   },
   tree: {
     list: filter => invoke('tree:list', filter),
-    get: (paperId: string) => invoke('tree:get', paperId),
-    set: (paperId, record) => invoke('tree:set', paperId, record),
-    remove: (paperId: string) => invoke('tree:remove', paperId),
+    get: (documentId: string) => invoke('tree:get', documentId),
+    set: (documentId, record) => invoke('tree:set', documentId, record),
+    remove: (documentId: string) => invoke('tree:remove', documentId),
   },
 }
 

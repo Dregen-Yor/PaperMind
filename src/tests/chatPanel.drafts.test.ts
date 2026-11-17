@@ -18,7 +18,7 @@ const deferred = <T,>() => {
   const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
   return { promise, resolve, reject }
 }
-const conversation = (id: string): Conversation => ({ id, title: '新对话', paperIds: [], messages: [], createdAt: 0 })
+const conversation = (id: string): Conversation => ({ id, title: '新对话', documentIds: [], messages: [], createdAt: 0 })
 const answer = () => ({ ok: true, status: 200, body: new Response('data: {"choices":[{"delta":{"content":"答复"}}]}\n\ndata: [DONE]\n\n').body })
 async function panel(conv: Conversation) {
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div />' } }] })

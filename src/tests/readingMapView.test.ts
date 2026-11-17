@@ -6,7 +6,7 @@ import ReadingMapView from '../views/ReadingMapView.vue'
 let wrapper: VueWrapper | undefined
 const page = { id: 'web-1', title: 'Local article', canonicalUrl: 'https://example.org', createdAt: 1, lastOpenedAt: 2, latestSnapshotId: 's', snapshotCount: 1, sessionCount: 0, totalBytes: 10 }
 beforeEach(() => {
-  vi.mocked(window.db.paper.list).mockResolvedValue([])
+  vi.mocked(window.db.document.list).mockResolvedValue([])
   vi.mocked(window.db.webQa.listPages).mockResolvedValue([])
   vi.mocked(window.db.chat.listConversations).mockResolvedValue([])
 })

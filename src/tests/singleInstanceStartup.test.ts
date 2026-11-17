@@ -51,11 +51,10 @@ vi.mock('electron', () => ({
   net: { fetch: vi.fn() },
   shell: { openExternal: vi.fn() },
 }))
-vi.mock('../../electron/db', () => ({ initDb: startup.initDb, paperApi: { filePath: vi.fn() } }))
+vi.mock('../../electron/db', () => ({ initDb: startup.initDb, getDocumentRepository: vi.fn(), getDocumentsRoot: vi.fn() }))
 vi.mock('../../electron/ipc', () => ({ registerIpc: startup.registerIpc }))
 vi.mock('../../electron/branding', () => ({ configureIdentity: vi.fn(), getIconPath: () => '/icon.png' }))
 vi.mock('../../electron/webPreview', () => ({ registerPreviewWindow: vi.fn(), unregisterPreviewWindow: vi.fn() }))
-vi.mock('../../electron/paperProtocol', () => ({ servePaperRequest: vi.fn() }))
 
 let finishReady: () => void
 beforeEach(() => {
@@ -106,7 +105,8 @@ describe('single instance main process startup', () => {
     expect(startup.requestLock).toHaveBeenCalledOnce()
     expect(startup.initDb).not.toHaveBeenCalled()
     expect(startup.windows).toHaveLength(0)
-    expect(startup.registerSchemes).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ scheme: 'papermind-document' })]))
+    // The managed document protocol is the only privileged local scheme.
+    expect(startup.registerSchemes).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ scheme: 'papermind-document' })])
     expect(startup.registerSchemes.mock.invocationCallOrder[0]).toBeLessThan(startup.whenReady.mock.invocationCallOrder[0])
 
     await ready()
@@ -114,8 +114,7 @@ describe('single instance main process startup', () => {
     expect(startup.quit).not.toHaveBeenCalled()
     expect(startup.initDb).toHaveBeenCalledOnce()
     expect(startup.registerIpc).toHaveBeenCalledOnce()
-    expect(startup.handleProtocol).toHaveBeenCalledWith('papermind-paper', expect.any(Function))
-    expect(startup.handleProtocol).toHaveBeenCalledWith('papermind-document', expect.any(Function))
+    expect(startup.handleProtocol).toHaveBeenCalledExactlyOnceWith('papermind-document', expect.any(Function))
     expect(startup.initDb.mock.invocationCallOrder[0]).toBeLessThan(startup.handleProtocol.mock.invocationCallOrder[0])
     expect(startup.windows).toHaveLength(1)
     expect(startup.requestLock.mock.invocationCallOrder[0]).toBeLessThan(startup.whenReady.mock.invocationCallOrder[0])

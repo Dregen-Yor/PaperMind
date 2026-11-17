@@ -23,9 +23,8 @@ export interface Message {
 export interface Conversation {
   id: string
   title: string
-  /** Legacy field retained until chat repository initialization switches domains. */
-  paperIds: string[]
-  documentIds?: string[]
+  /** PDF documents this conversation can retrieve from. */
+  documentIds: string[]
   messages: Message[]
   createdAt: number
 }

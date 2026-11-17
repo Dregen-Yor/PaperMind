@@ -46,8 +46,8 @@ function sourceType(name: string): LocalDocumentType {
 }
 function validateBytes(bytes: Buffer, type: LocalDocumentType, limit: number) {
   if (bytes.length > limit) throw new BoundaryError('SIZE_LIMIT_EXCEEDED')
-  // Latin-1 preserves all byte values; ASCII decoding masks the high bit.
-  if (type === 'pdf' && !bytes.subarray(0, 1024).toString('latin1').match(/%PDF-\d\.\d/)) throw new BoundaryError('INVALID_SIGNATURE')
+  // Same rule PDF readers apply: the header marker may start anywhere in the first 1024 bytes.
+  if (type === 'pdf' && !bytes.subarray(0, 1024).includes('%PDF-', 0, 'latin1')) throw new BoundaryError('INVALID_SIGNATURE')
   // Only the container signature; the importer runs the full package preflight.
   if (type === 'docx' && !bytes.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 3, 4]))) throw new BoundaryError('INVALID_SIGNATURE')
   if (type === 'markdown') {
@@ -182,6 +182,9 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
         const document = repository.get(id)
         if (!document) throw new BoundaryError('DOCUMENT_NOT_FOUND')
         name = document.sourceName
+        // An interrupted transaction may still own this path; settle it before
+        // deciding whether the source is really missing.
+        files.recover()
         const target = documentSourcePath(root, document)
         if (fileStat(target)) throw new BoundaryError('ACCESS_DENIED')
         const [selected] = await deps.selectFiles({ repair: true })

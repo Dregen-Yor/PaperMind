@@ -207,7 +207,7 @@ it('moves and deletes non-PDF documents through the document boundary', async ()
   await vm.deletePaper(store.documents[0])
   await vi.advanceTimersByTimeAsync(5000)
   expect(store.documents).toEqual([])
-  expect(window.db.paper.remove).not.toHaveBeenCalled()
+  expect(window.db.document.remove).toHaveBeenCalledExactlyOnceWith('Word-ID')
 })
 
 function deferred<T>() {

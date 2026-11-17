@@ -49,7 +49,8 @@
 import { ref, onMounted, onBeforeUnmount, computed, nextTick, watch } from 'vue'
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs'
 import { ArrowUp, ArrowDown, ZoomIn, ZoomOut, ChatLineSquare, EditPen, Delete } from '@element-plus/icons-vue'
-import { usePaperStore, type Highlight } from '../stores/paper'
+import { useHighlightStore } from '../stores/highlight'
+import type { Highlight } from '../types/document'
 import { mergeSegments, type HighlightSegment } from '../utils/highlightMerge'
 import { getHighlightRects, getTextNodes, type HighlightRect } from '../utils/pdfHighlight'
 import { readReadingPosition, saveReadingPosition, type ReadingPosition } from '../utils/readingPosition'
@@ -58,8 +59,8 @@ import { validEvidenceRegion, type SourceRef } from '../utils/sourceRef'
 import type { DocumentLocation, DocumentPosition, DocumentSelection } from '../types/document'
 import type { DocumentOutlineItem, DocumentSearchResult } from '../composables/useDocumentReader'
 
-const props = defineProps<{ src: string; paperId: string; managed?: boolean }>()
-const paperStore = usePaperStore()
+const props = defineProps<{ src: string; documentId: string; managed?: boolean }>()
+const highlightStore = useHighlightStore()
 const emit = defineEmits<{
   'select-text': [text: string]
   'position-change': []
@@ -109,7 +110,7 @@ let loadingTask: any = null
 interface PageLayout { num: number; top: number; height: number; div: HTMLElement }
 let pageLayouts: PageLayout[] = []
 let layoutReady = false
-let loadedPaperId = ''
+let loadedDocumentId = ''
 let positionTimer: ReturnType<typeof setTimeout> | undefined
 let navigationVersion = 0
 let pageQueue: number[] = []
@@ -122,7 +123,7 @@ const PAGE_TOP = 24
 const MAX_RENDERED_PAGES = 8
 let selectedRange: Range | null = null
 const selectionPopup = ref({ visible: false, x: 0, y: 0 })
-const highlights = computed(() => paperStore.highlightsByPaper[props.paperId] ?? [])
+const highlights = computed(() => highlightStore.highlightsByDocument[props.documentId] ?? [])
 const activeHighlight = ref<Highlight | null>(null)
 const undoHighlight = ref<Highlight | null>(null)
 const highlightBusy = ref(false)
@@ -268,7 +269,7 @@ async function renderPdf() {
     if (n === 1 && !preservePosition) queuePage(1, true)
   }
   layoutReady = true
-  const position = preservePosition ? anchor : props.managed ? null : readReadingPosition(loadedPaperId, totalPages.value)
+  const position = preservePosition ? anchor : props.managed ? null : readReadingPosition(loadedDocumentId, totalPages.value)
   if (position && scrollRef.value) {
     const layout = pageLayouts[position.page - 1]
     if (layout) {
@@ -410,9 +411,9 @@ function persistPosition() {
   if (positionTimer !== undefined) clearTimeout(positionTimer)
   positionTimer = undefined
   const position = layoutReady ? capturePosition() : null
-  if (loadedPaperId && position) {
+  if (loadedDocumentId && position) {
     if (props.managed) emit('position-change')
-    else saveReadingPosition(loadedPaperId, position)
+    else saveReadingPosition(loadedDocumentId, position)
   }
 }
 
@@ -482,7 +483,7 @@ async function scrollToPage(num: number, offset: number | { flash?: boolean; y?:
 }
 
 async function scrollToEvidence(source: SourceRef) {
-  if (source.paperId !== props.paperId || source.startPage === undefined) return
+  if (source.documentId !== props.documentId || source.startPage === undefined) return
   const generation = documentGeneration
   const page = Math.min(source.startPage + 1, totalPages.value || source.startPage + 1)
   activeEvidence = source.region || source.quote ? source : null
@@ -631,7 +632,7 @@ async function cancelHighlight() {
   highlightBusy.value = true
   highlightError.value = ''
   try {
-    await paperStore.removeHighlight(snapshot.id, snapshot.paperId)
+    await highlightStore.removeHighlight(snapshot.id, snapshot.documentId)
     if (generation !== documentGeneration) return
     closePopup()
     repaintHighlights(snapshot.pageNum)
@@ -652,7 +653,7 @@ async function restoreLastHighlight() {
   highlightBusy.value = true
   highlightError.value = ''
   try {
-    await paperStore.restoreHighlight(snapshot)
+    await highlightStore.restoreHighlight(snapshot)
     if (generation !== documentGeneration) return
     closePopup()
     repaintHighlights(snapshot.pageNum)
@@ -670,7 +671,7 @@ async function restoreLastHighlight() {
 async function highlightSelection() {
   if (!selectedRange || highlightBusy.value) return
   const generation = documentGeneration
-  const paperId = props.paperId
+  const documentId = props.documentId
   const text = selectedText.value
   const pages = Array.from(pagesRef.value?.querySelectorAll<HTMLElement>('.pdf-page') ?? [])
   const additions: HighlightSegment[] = []
@@ -711,8 +712,8 @@ async function highlightSelection() {
   try {
     for (const segment of additions) {
       if (generation !== documentGeneration) return
-      await paperStore.addHighlight({
-        paperId,
+      await highlightStore.addHighlight({
+        documentId,
         text,
         pageNum: segment.page,
         color: '#ffe66a',
@@ -733,7 +734,7 @@ async function highlightSelection() {
 async function loadDocument() {
   if (disposed) return
   persistPosition()
-  loadedPaperId = props.paperId
+  loadedDocumentId = props.documentId
   layoutReady = false
   const generation = ++documentGeneration
   renderGeneration++
@@ -760,7 +761,7 @@ async function loadDocument() {
   activeEvidence = null
   fitOnNextRender = fitMode
   try {
-    await paperStore.getHighlights(props.paperId)
+    await highlightStore.loadHighlights(props.documentId)
     if (generation !== documentGeneration) return
   } catch {
     if (generation !== documentGeneration) return
@@ -789,7 +790,7 @@ watch(highlights, (rows, previous) => {
   if (activeHighlight.value && !rows.some(h => h.id === activeHighlight.value?.id)) closePopup()
 })
 
-watch(() => [props.src, props.paperId], () => { if (!props.managed) void loadDocument() })
+watch(() => [props.src, props.documentId], () => { if (!props.managed) void loadDocument() })
 
 onMounted(() => {
   if (!props.managed) void loadDocument()
@@ -863,7 +864,7 @@ function getSelection(): DocumentSelection | null {
 async function navigate(location: DocumentLocation) {
   if (location.position.mode !== 'page') return
   if (location.quote || location.region) {
-    await scrollToEvidence({ label: `p${location.position.page}`, paperId: props.paperId,
+    await scrollToEvidence({ label: `p${location.position.page}`, documentId: props.documentId,
       startPage: location.position.page - 1, quote: location.quote, region: location.region })
   } else await restorePosition(location.position)
 }

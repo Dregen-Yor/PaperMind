@@ -34,7 +34,8 @@ vi.mock('../../electron/doclingClient', async importOriginal => ({
   testDoclingConnection: vi.fn(async () => 'Docling 官方服务连接成功'),
 }))
 
-import { clearAll, exportAll, getWebQaRepository, getDocumentSummaryRepository, importAll, initDb, paperApi } from '../../electron/db'
+import { clearAll, exportAll, getWebQaRepository, getDocumentSummaryRepository, getDocumentRepository, importAll, initDb } from '../../electron/db'
+import { pdfLibrary } from './fixtures/pdfLibrary'
 import { registerIpc } from '../../electron/ipc'
 
 const trustedSender = { mainFrame: appPath.frame }
@@ -134,12 +135,13 @@ describe('same backup import task before and after IPC boundary changes', () => 
     expect(exportAll().documents.some((paper: { id: string }) => paper.id === 'paper-1')).toBe(true)
   })
 
-  it('rejects an incomplete paper before writing its PDF', () => {
-    expect(() => paperApi.create({
+  it('rejects an incomplete document record before writing its source', () => {
+    expect(() => pdfLibrary.create({
       id: 'incomplete-paper', knowledgeBaseId: 'default', fileName: 'paper.pdf',
       fileData: Buffer.from('%PDF-1.7').toString('base64'), addedAt: 1,
     } as never)).toThrow()
-    expect(existsSync(join(appPath.userData, 'papers', 'incomplete-paper.pdf'))).toBe(false)
+    expect(existsSync(join(appPath.userData, 'documents', 'incomplete-paper'))).toBe(false)
+    expect(pdfLibrary.get('incomplete-paper')).toBeNull()
   })
 
   it('rejects a bad chat run state at the IPC handler before writing a message', () => {
@@ -187,7 +189,7 @@ describe('same backup import task before and after IPC boundary changes', () => 
     try {
       direct.prepare('UPDATE documents SET source_name = ? WHERE id = ?').run(protectedFile, 'paper-empty-label')
     } finally { direct.close() }
-    paperApi.remove('paper-empty-label')
+    pdfLibrary.remove('paper-empty-label')
     expect(existsSync(protectedFile)).toBe(true)
   })
 
@@ -310,5 +312,79 @@ describe('native document IPC boundary', () => {
     await invoke('document:remove', document.id)
     expect(await invoke('document:get', document.id)).toBeNull()
     expect(existsSync(join(appPath.userData, 'documents', document.id))).toBe(false)
+  })
+})
+
+describe('PDF-only intelligence boundary', () => {
+  const invoke = (channel: string, ...args: unknown[]) => Promise.resolve().then(() => appPath.handlers.get(channel)!(trustedEvent, ...args))
+  function seed(type: 'pdf' | 'docx' | 'markdown', id = `gate-${type}`) {
+    getDocumentRepository().create({ id, knowledgeBaseId: 'default', type, title: id, creators: [], description: '', year: 0, tags: [],
+      status: 'unread', sourceName: `${id}.${type}`, sourceHash: 'a'.repeat(64), sourceSize: 1, addedAt: 1, updatedAt: 1 })
+    return id
+  }
+  const highlight = (documentId: string, id = `highlight-${documentId}`) => ({ id, documentId, text: 'Quote', pageNum: 1, color: '#c9a84c', note: '', startOffset: 0, endOffset: 5, createdAt: 1 })
+
+  it.each(['docx', 'markdown'] as const)('rejects %s IDs at every PDF intelligence boundary', async type => {
+    initDb()
+    registerIpc()
+    clearAll()
+    const id = seed(type)
+    const record = { treeJson: '{}', blocksJson: '[]', schemaVersion: 1, promptVersion: 'p', buildModel: 'm', sourceHash: 'h' }
+    for (const [channel, ...args] of [
+      ['index:get', id], ['index:set', id, '{}', '[]'],
+      ['tree:get', id], ['tree:set', id, record], ['tree:remove', id],
+    ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow('仅 PDF 支持索引')
+    for (const [channel, ...args] of [
+      ['documentSummary:parse', 'paper', id], ['documentSummary:get', 'paper', id, 'report'],
+      ['documentSummary:save', { kind: 'paper', sourceId: id, slot: 'report', payload: '{}', sourceHash: 'h', parserKey: 'k' }],
+      ['documentSummary:saveAsset', 'paper', id, 'AAAA'],
+      ['abstractCheckpoint:get', id, 'run', 'stage', 0], ['abstractCheckpoint:save', id, 'run', 'stage', 0, 'text'],
+      ['paperAbstract:get', id], ['paperAbstract:save', { documentId: id, content: 'text', sources: [], truncated: false }],
+    ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow('仅 PDF 支持摘要')
+    for (const [channel, ...args] of [
+      ['highlight:listByDocument', id], ['highlight:create', highlight(id)],
+    ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow('仅 PDF 支持高亮')
+    for (const [channel, ...args] of [
+      ['docling:convert', id], ['docling:save', id, { document: {}, sourceHash: 'h', configHash: 'c', cached: false }],
+    ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow('仅 PDF 支持解析')
+    for (const [channel, ...args] of [
+      ['document:readPdfSource', id],
+      ['chat:createConversation', { id: `chat-${type}`, title: 'Chat', documentIds: [id], createdAt: 1 }],
+    ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow()
+    const direct = new Database(join(appPath.userData, 'papermind.db'), { readonly: true })
+    try {
+      for (const table of ['document_indexes', 'document_trees', 'highlights', 'document_abstracts', 'abstract_checkpoints', 'document_summary_records', 'document_parses', 'conversations']) {
+        expect(direct.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get(), table).toEqual({ n: 0 })
+      }
+    } finally { direct.close() }
+  })
+
+  it('keeps PDF intelligence working and refuses to move a conversation or highlight onto a non-PDF document', async () => {
+    initDb()
+    registerIpc()
+    clearAll()
+    const pdf = seed('pdf')
+    const word = seed('docx')
+    await invoke('index:set', pdf, '{"a":1}', '["page"]')
+    expect(await invoke('index:get', pdf)).toEqual({ indexJson: '{"a":1}', pagesJson: '["page"]' })
+    expect(await invoke('index:list')).toEqual([pdf])
+    await invoke('highlight:create', highlight(pdf, 'mark'))
+    expect(await invoke('highlight:listByDocument', pdf)).toMatchObject([{ id: 'mark', documentId: pdf }])
+    await invoke('highlight:update', 'mark', { note: 'Note' })
+    await invoke('chat:createConversation', { id: 'chat', title: 'Chat', documentIds: [pdf], createdAt: 1 })
+    await expect(invoke('chat:updateConversation', 'chat', { documentIds: [pdf, word] })).rejects.toThrow('仅 PDF 支持问答')
+    expect((await invoke('chat:listConversations') as Array<{ documentIds: string[] }>)[0].documentIds).toEqual([pdf])
+    expect(await invoke('index:get', 'never-imported')).toBeNull()
+    await expect(invoke('index:set', 'never-imported', '{}', '[]')).rejects.toThrow('仅 PDF 支持索引')
+    for (const id of ['../escape', { id: pdf }, null]) await expect(invoke('index:get', id)).rejects.toThrow('仅 PDF 支持索引')
+    await invoke('highlight:remove', 'mark')
+    expect(await invoke('highlight:listByDocument', pdf)).toEqual([])
+  })
+
+  it('exposes no paper storage channel or protocol to the renderer', () => {
+    initDb()
+    registerIpc()
+    expect([...appPath.handlers.keys()].filter(channel => channel.startsWith('paper:'))).toEqual([])
+    expect(existsSync(join(__dirname, '../../electron/paperProtocol.ts'))).toBe(false)
   })
 })

@@ -8,7 +8,8 @@ import { tmpdir } from 'os'
 
 const environment = vi.hoisted(() => ({ userData: '' }))
 vi.mock('electron', () => ({ app: { getPath: () => environment.userData } }))
-import { chatApi, exportAll, importAll, initDb, paperApi, settingsApi } from '../../electron/db'
+import { chatApi, exportAll, importAll, initDb, settingsApi } from '../../electron/db'
+import { pdfLibrary } from './fixtures/pdfLibrary'
 import { normalizeBackupToDocuments } from '../../electron/db/backupValidation'
 import { docx, documentXml } from './fixtures/docxPackage'
 
@@ -141,7 +142,7 @@ describe('portable document backups', () => {
       docx({ 'word/document.xml': documentXml('<w:altChunk r:id="rId1"/>') })]) {
       expect(() => importAll(word(unsafe))).toThrow('备份文件内容无效：DOCX 源文件内容')
     }
-    expect(paperApi.list().map(row => row.id)).toEqual(['paper-1'])
+    expect(pdfLibrary.list().map(row => row.id)).toEqual(['paper-1'])
     importAll(word(safe))
     expect(exportAll().documents).toEqual([expect.objectContaining({ id: 'word', type: 'docx', sourceData: safe.toString('base64') })])
   })
@@ -204,7 +205,7 @@ describe('portable document backups', () => {
   })
 
   it('exports retained chat text and labels without dangling deleted-document references', () => {
-    paperApi.remove('paper-1')
+    pdfLibrary.remove('paper-1')
     const saved = exportAll()
     expect(saved.conversations[0].documentIds).toEqual([])
     expect(saved.conversations[0].messages[0].content).toBe('Answer')

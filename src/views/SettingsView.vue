@@ -136,7 +136,7 @@
       <el-dialog :model-value="!!restorePreview" title="从备份恢复：替换现有数据" width="540px" :close-on-click-modal="false" :close-on-press-escape="!restoreBusy" :show-close="!restoreBusy" @close="cancelRestore">
         <div v-if="restorePreview" data-test="restore-preview" class="restore-preview">
           <p><strong>这会替换全部现有资料和配置，不会合并。</strong>未包含在备份中的现有论文、笔记、对话与网页也会被移除。</p>
-          <p>当前：{{ paperStore.papers.length }} 篇论文、{{ chatStore.conversations.length }} 段对话、{{ paperStore.knowledgeBases.length }} 个知识库。</p>
+          <p>当前：{{ documentStore.documents.length }} 份文档、{{ chatStore.conversations.length }} 段对话、{{ documentStore.knowledgeBases.length }} 个知识库。</p>
           <p>备份：{{ restorePreview.papers }} 篇论文、{{ restorePreview.conversations }} 段对话、{{ restorePreview.knowledgeBases }} 个知识库、{{ restorePreview.highlights }} 条高亮、{{ restorePreview.webPages }} 个网页。</p>
           <p v-if="restorePreview.missingPdfs">其中 {{ restorePreview.missingPdfs }} 篇缺少 PDF；恢复后需要补回原文件才能阅读。</p>
           <p>模型和解析服务配置也会被替换；备份可能未包含 API Key。建议先导出当前资料再继续。</p>
@@ -260,7 +260,7 @@ import {
   type LLMProfile,
 } from '../stores/chat'
 import { storeToRefs } from 'pinia'
-import { usePaperStore } from '../stores/paper'
+import { useDocumentStore } from '../stores/document'
 import { previewBackup, type BackupPreview } from '../utils/backupPreview'
 import type { DoclingCredentials } from '../types/doclingConfig'
 import { OFFICIAL_DOCLING_CONFIG } from '../utils/doclingConfig'
@@ -268,7 +268,7 @@ import { OFFICIAL_DOCLING_CONFIG } from '../utils/doclingConfig'
 const paperMindMark = new URL('../../assets/brand/papermind-mark.svg', import.meta.url).href
 
 const chatStore = useChatStore()
-const paperStore = usePaperStore()
+const documentStore = useDocumentStore()
 const { profiles, chatProfileId, doclingCredentials } =
   storeToRefs(chatStore)
 

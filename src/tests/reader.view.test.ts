@@ -12,7 +12,6 @@ import PaperAbstractPanel from '../components/PaperAbstractPanel.vue'
 import NotesPanel from '../components/NotesPanel.vue'
 import PdfViewer from '../components/PdfViewer.vue'
 import { useDocumentStore } from '../stores/document'
-import { usePaperStore } from '../stores/paper'
 import { useChatStore, type Conversation } from '../stores/chat'
 import type { LocalDocument } from '../types/document'
 
@@ -22,7 +21,7 @@ const pdf = {
   restorePosition: vi.fn(async () => {}), setZoom: vi.fn(async () => {}), fitToWidth: vi.fn(async () => {}), getPageCount: () => 8,
   pageState: reactive({ page: 1, total: 8, scale: 1 }),
 }
-const PdfStub = defineComponent({ name: 'PdfViewer', props: ['src', 'paperId', 'managed'], emits: ['select-text', 'position-change'], setup: () => pdf, template: '<div class="pdf-viewport" />' })
+const PdfStub = defineComponent({ name: 'PdfViewer', props: ['src', 'documentId', 'managed'], emits: ['select-text', 'position-change'], setup: () => pdf, template: '<div class="pdf-viewport" />' })
 const addContext = vi.fn()
 const ChatStub = defineComponent({ name: 'ChatPanel', props: ['conversation'], emits: ['open-source', 'create'], setup: () => ({ addContext }), template: '<div class="chat-panel" />' })
 const documents: LocalDocument[] = ['a', 'b'].map(id => ({
@@ -43,7 +42,7 @@ async function open(path = '/library/a', configure?: (chats: ReturnType<typeof u
   const pinia = createPinia()
   const chats = useChatStore(pinia), store = useDocumentStore(pinia)
   chats.loaded = true
-  chats.conversations = [{ id: 'existing', title: 'Existing', paperIds: ['a'], messages: [], createdAt: 0 }]
+  chats.conversations = [{ id: 'existing', title: 'Existing', documentIds: ['a'], messages: [], createdAt: 0 }]
   configure?.(chats, store)
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/library/:documentId', component: DocumentReaderView }, { path: '/library', component: { template: '<div />' } }] })
   await router.push(path)
@@ -63,10 +62,9 @@ describe('unified PDF reader route', () => {
     await vi.waitFor(() => expect(wrapper!.findComponent(PdfViewer).exists()).toBe(true))
     expect(wrapper!.findComponent(PdfViewer).props('src')).toBe('papermind-document://a/source')
     expect(store.getDocument('a')?.status).toBe('reading')
-    expect(usePaperStore(pinia).getPaper('a')?.title).toBe('Paper a')
+    expect(useDocumentStore(pinia).pdfDocuments.find(document => document.id === 'a')?.title).toBe('Paper a')
     expect(window.db.document.update).toHaveBeenCalledWith('a', { status: 'reading' })
-    expect(window.db.paper.contentUrl).not.toHaveBeenCalled()
-    expect(window.db.paper.readFile).not.toHaveBeenCalled()
+    expect(window.db.document.readPdfSource).not.toHaveBeenCalled()
   })
   it('uses current metadata after a delayed source URL and preserves a user status change', async () => {
     let saved = { ...documents[0], status: 'unread' as LocalDocument['status'] }
@@ -124,17 +122,17 @@ describe('unified PDF reader route', () => {
   })
   it('restores quote and normalized evidence region and generates cross-PDF citation routes', async () => {
     const { router } = await open('/library/a?page=3&region=0.1,0.2,0.4,0.08&quote=Measured%20score')
-    expect(pdf.scrollToEvidence).toHaveBeenCalledWith(expect.objectContaining({ paperId: 'a', startPage: 2, region: { x: 0.1, y: 0.2, width: 0.4, height: 0.08 }, quote: 'Measured score' }))
+    expect(pdf.scrollToEvidence).toHaveBeenCalledWith(expect.objectContaining({ documentId: 'a', startPage: 2, region: { x: 0.1, y: 0.2, width: 0.4, height: 0.08 }, quote: 'Measured score' }))
     wrapper!.findComponent(ChatPanel).vm.$emit('open-source', { label: 'Source', documentId: 'b', startPage: 4, quote: 'Other score' })
     await flushPromises()
     expect(router.currentRoute.value.fullPath).toBe('/library/b?page=5&quote=Other+score')
-    expect(pdf.scrollToEvidence).toHaveBeenLastCalledWith(expect.objectContaining({ paperId: 'b', startPage: 4, quote: 'Other score' }))
+    expect(pdf.scrollToEvidence).toHaveBeenLastCalledWith(expect.objectContaining({ documentId: 'b', startPage: 4, quote: 'Other score' }))
   })
   it('mounts unchanged questions, summary, and note panels through shell slots and forwards selected text', async () => {
     await open()
     expect(wrapper!.findAll('[data-extension]').map(tab => tab.text())).toEqual(['论文问答', '论文摘要', '阅读笔记'])
     await wrapper!.get('[data-extension="summary"]').trigger('click')
-    expect(wrapper!.findComponent(PaperAbstractPanel).props('paperId')).toBe('a')
+    expect(wrapper!.findComponent(PaperAbstractPanel).props('documentId')).toBe('a')
     await wrapper!.get('[data-extension="notes"]').trigger('click')
     wrapper!.findComponent(NotesPanel).vm.$emit('jump', 4)
     await flushPromises()
@@ -148,9 +146,9 @@ describe('unified PDF reader route', () => {
   it('restores requested conversations and rejects foreign query conversations', async () => {
     const { router } = await open('/library/a?conversation=recent', chats => {
       chats.conversations = [
-        { id: 'old', title: 'Old', paperIds: ['a'], createdAt: 1, messages: [{ id: 'm1', role: 'user', content: 'Old', timestamp: 2 }] },
-        { id: 'recent', title: 'Recent', paperIds: ['a'], createdAt: 0, messages: [{ id: 'm2', role: 'user', content: 'Recent', timestamp: 20 }] },
-        { id: 'foreign', title: 'Foreign', paperIds: ['b'], createdAt: 99, messages: [] },
+        { id: 'old', title: 'Old', documentIds: ['a'], createdAt: 1, messages: [{ id: 'm1', role: 'user', content: 'Old', timestamp: 2 }] },
+        { id: 'recent', title: 'Recent', documentIds: ['a'], createdAt: 0, messages: [{ id: 'm2', role: 'user', content: 'Recent', timestamp: 20 }] },
+        { id: 'foreign', title: 'Foreign', documentIds: ['b'], createdAt: 99, messages: [] },
       ]
     })
     expect(wrapper!.findComponent(ChatPanel).props('conversation')?.id).toBe('recent')
@@ -164,16 +162,16 @@ describe('unified PDF reader route', () => {
     const pending: Array<() => void> = []
     const { router } = await open('/library/a', chats => {
       chats.conversations = []
-      vi.spyOn(chats, 'newConversation').mockImplementation((title, paperIds) => new Promise(resolve => {
-        const conversation: Conversation = { id: 'conv-' + paperIds[0], title, paperIds, messages: [], createdAt: 0 }
+      vi.spyOn(chats, 'newConversation').mockImplementation((title, documentIds) => new Promise(resolve => {
+        const conversation: Conversation = { id: 'conv-' + documentIds[0], title, documentIds, messages: [], createdAt: 0 }
         pending.push(() => { chats.conversations.push(conversation); resolve(conversation) })
       }))
     })
     await router.push('/library/b'); await flushPromises()
     pending[1](); await flushPromises()
     pending[0](); await flushPromises()
-    expect(wrapper!.findComponent(ChatPanel).props('conversation')?.paperIds).toEqual(['b'])
-    expect(wrapper!.findComponent(PdfViewer).props('paperId')).toBe('b')
+    expect(wrapper!.findComponent(ChatPanel).props('conversation')?.documentIds).toEqual(['b'])
+    expect(wrapper!.findComponent(PdfViewer).props('documentId')).toBe('b')
   })
   it('repairs a missing source using the native exact-hash operation without file bytes in the renderer', async () => {
     vi.mocked(window.db.document.sourceUrl).mockResolvedValueOnce(null)
@@ -183,8 +181,7 @@ describe('unified PDF reader route', () => {
     await wrapper!.get('[data-action="repair"]').trigger('click'); await flushPromises()
     expect(window.db.document.repair).toHaveBeenCalledWith('a')
     expect(wrapper!.findComponent(PdfViewer).props('src')).toBe('papermind-document://a/source')
-    expect(window.db.paper.restoreFile).not.toHaveBeenCalled()
-    expect(window.db.paper.readFile).not.toHaveBeenCalled()
+    expect(window.db.document.readPdfSource).not.toHaveBeenCalled()
   })
   it('preserves current canonical metadata when repair returns an older descriptor', async () => {
     vi.mocked(window.db.document.sourceUrl).mockResolvedValueOnce(null)
@@ -231,7 +228,7 @@ describe('unified PDF reader route', () => {
     expect(wrapper!.findComponent(PdfViewer).props('src')).toBe('papermind-document://b/source')
     const handler = wrapper!.findComponent(ChatPanel).vm.$.vnode.props!.onOpenSource as (source: unknown) => void
     await router.push('/library/a'); await flushPromises()
-    handler({ paperId: 'b', startPage: 1 })
+    handler({ documentId: 'b', startPage: 1 })
     await flushPromises()
     expect(router.currentRoute.value.fullPath).toBe('/library/a')
   })

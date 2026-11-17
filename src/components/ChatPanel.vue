@@ -4,8 +4,8 @@
       <div v-if="!conversation || conversation.messages.length === 0" class="chat-empty">
         <img class="empty-visual" :src="paperMindMark" alt="" />
         <h2 class="font-display">{{ conversation ? '读到这里，想问些什么？' : '与论文展开对话' }}</h2>
-        <p>{{ conversation?.paperIds.length ? '从一个问题开始，理解论文背后的思路。\n也可以选中原文，把具体段落带入对话。' : '选择感兴趣的论文，梳理观点、比较方法，\n或从一个研究问题开始探索。' }}</p>
-        <div v-if="conversation?.paperIds.length" class="starter-questions">
+        <p>{{ conversation?.documentIds.length ? '从一个问题开始，理解论文背后的思路。\n也可以选中原文，把具体段落带入对话。' : '选择感兴趣的论文，梳理观点、比较方法，\n或从一个研究问题开始探索。' }}</p>
+        <div v-if="conversation?.documentIds.length" class="starter-questions">
           <button v-for="starter in starterQuestions" :key="starter.label" type="button" class="starter-question" @click="choosePrompt(starter.question)">
             <span>{{ starter.label }}</span><el-icon aria-hidden="true"><ArrowRight /></el-icon>
           </button>
@@ -145,7 +145,7 @@ const pendingContext = computed(() => props.conversation
 const preparationLabel = computed(() => {
   const abstract = props.conversation && chatStore.abstractProgress[props.conversation.id]
   if (abstract) return abstract
-  const preparing = props.conversation?.paperIds.some(id => chatStore.indexingPapers.has(id))
+  const preparing = props.conversation?.documentIds.some(id => chatStore.indexingPapers.has(id))
   if (!preparing) return '正在生成回答'
   return chatStore.vectorModelState === 'loading'
     ? '正在加载本地检索模型，首次使用需要下载…'

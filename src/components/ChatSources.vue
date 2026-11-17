@@ -7,11 +7,11 @@
           <button v-if="collapsible" type="button" class="source-close" aria-label="关闭参考文献面板" @click="emit('close')"><el-icon aria-hidden="true"><Close /></el-icon></button>
         </div>
         <el-select :model-value="activeKbId" @update:model-value="emit('update:activeKbId', $event)" aria-label="选择知识库" style="width:100%">
-          <el-option v-for="kb in paperStore.knowledgeBases" :key="kb.id" :label="kb.name" :value="kb.id" />
+          <el-option v-for="kb in documentStore.knowledgeBases" :key="kb.id" :label="kb.name" :value="kb.id" />
         </el-select>
       </div>
-      <div class="left-subheader"><span>选择本次问答的论文</span><span class="selected-count tabular-nums">{{ selectedPaperIds.length }} 已选</span></div>
-      <section v-if="selectedPaperIds.length" class="selected-papers" aria-label="已选论文">
+      <div class="left-subheader"><span>选择本次问答的论文</span><span class="selected-count tabular-nums">{{ selectedDocumentIds.length }} 已选</span></div>
+      <section v-if="selectedDocumentIds.length" class="selected-papers" aria-label="已选论文">
         <h3>已选论文（所有知识库）</h3>
         <ul>
           <li v-for="paper in selectedPapers" :key="paper.id">
@@ -21,17 +21,17 @@
         </ul>
       </section>
       <el-scrollbar class="paper-list">
-        <div v-for="p in kbPapers" :key="p.id" class="paper-list-item" :class="{ selected: selectedPaperIds.includes(p.id) }">
-          <el-checkbox :model-value="selectedPaperIds.includes(p.id)" :aria-label="'选择论文 ' + (p.title || p.fileName)" @change="emit('toggle-paper', p.id)">
+        <div v-for="p in kbPapers" :key="p.id" class="paper-list-item" :class="{ selected: selectedDocumentIds.includes(p.id) }">
+          <el-checkbox :model-value="selectedDocumentIds.includes(p.id)" :aria-label="'选择论文 ' + (p.title || p.sourceName)" @change="emit('toggle-paper', p.id)">
             <span class="pli-info">
-              <span class="pli-title">{{ p.title || p.fileName }}</span>
-              <span class="pli-meta">{{ p.authors?.[0] || '作者待补充' }}<span v-if="p.year">, {{ p.year }}</span></span>
+              <span class="pli-title">{{ p.title || p.sourceName }}</span>
+              <span class="pli-meta">{{ p.creators?.[0] || '作者待补充' }}<span v-if="p.year">, {{ p.year }}</span></span>
             </span>
           </el-checkbox>
           <div class="pli-index">
             <el-tooltip v-if="chatStore.indexedPapers.has(p.id)" content="已建立索引" placement="right"><el-icon class="index-done" aria-label="已建立索引"><CircleCheck /></el-icon></el-tooltip>
             <el-icon v-else-if="chatStore.indexingPapers.has(p.id)" class="index-loading is-loading" aria-label="正在建立索引"><Loading /></el-icon>
-            <el-tooltip v-else content="建立索引以检索论文内容" placement="right"><el-button size="small" text @click="emit('index-paper', p.id)" :aria-label="'为论文建立索引：' + (p.title || p.fileName)"><el-icon aria-hidden="true"><Download /></el-icon></el-button></el-tooltip>
+            <el-tooltip v-else content="建立索引以检索论文内容" placement="right"><el-button size="small" text @click="emit('index-paper', p.id)" :aria-label="'为论文建立索引：' + (p.title || p.sourceName)"><el-icon aria-hidden="true"><Download /></el-icon></el-button></el-tooltip>
           </div>
         </div>
         <div v-if="kbPapers.length === 0" class="sources-empty"><p>这个知识库还没有论文。</p><router-link to="/library">去文献库导入 PDF</router-link></div>
@@ -55,12 +55,12 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { ChatLineRound, Close, Files, CircleCheck, Loading, Download } from '@element-plus/icons-vue'
-import { usePaperStore } from '../stores/paper'
+import { useDocumentStore } from '../stores/document'
 import { useChatStore, type Conversation } from '../stores/chat'
 
 const props = defineProps<{
   activeKbId: string
-  selectedPaperIds: string[]
+  selectedDocumentIds: string[]
   activeConvId: string
   collapsible?: boolean
 }>()
@@ -72,13 +72,13 @@ const emit = defineEmits<{
   (e: 'delete-conversation', id: string): void
   (e: 'close'): void
 }>()
-const paperStore = usePaperStore()
+const documentStore = useDocumentStore()
 const chatStore = useChatStore()
-const selectedPapers = computed(() => props.selectedPaperIds.map(id => {
-  const paper = paperStore.papers.find(record => record.id === id)
-  return { id, title: paper ? paper.title || paper.fileName || id : `论文记录已缺失（${id}）` }
+const selectedPapers = computed(() => props.selectedDocumentIds.map(id => {
+  const paper = documentStore.pdfDocuments.find(record => record.id === id)
+  return { id, title: paper ? paper.title || paper.sourceName || id : `论文记录已缺失（${id}）` }
 }))
-const kbPapers = computed(() => paperStore.getPapersByKb(props.activeKbId).value)
+const kbPapers = computed(() => documentStore.pdfDocuments.filter(document => document.knowledgeBaseId === props.activeKbId))
 const allConversations = computed(() => chatStore.conversations)
 </script>
 

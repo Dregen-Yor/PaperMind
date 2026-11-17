@@ -55,7 +55,7 @@ async function refresh() {
   loading.value = true
   error.value = ''
   try {
-    const [papers, pages, conversations] = await Promise.all([window.db.paper.list(), window.db.webQa.listPages(), window.db.chat.listConversations()])
+    const [papers, pages, conversations] = await Promise.all([window.db.document.list().then(documents => documents.filter(document => document.type === 'pdf')), window.db.webQa.listPages(), window.db.chat.listConversations()])
     if (version === generation) stars.value = buildReadingMap(papers, pages, conversations)
   } catch (cause) {
     if (version === generation) error.value = cause instanceof Error ? cause.message : '本地资料读取失败'
@@ -68,7 +68,7 @@ async function openStar(star: ReadingStar) {
   opening.value = true
   error.value = ''
   try {
-    const exists = star.source === 'pdf' ? await window.db.paper.get(star.sourceId)
+    const exists = star.source === 'pdf' ? await window.db.document.get(star.sourceId)
       : (await window.db.webQa.listPages()).find(page => page.id === star.sourceId)
     if (version !== generation) return
     if (!exists) throw new Error('这份资料已不存在，刷新星图后重试。')

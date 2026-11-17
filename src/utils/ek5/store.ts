@@ -30,7 +30,7 @@ export function createEk5Store(getEmbedder: () => Promise<Embedder | undefined>)
           }
         } catch { /* Rebuild legacy or damaged records from the PDF. */ }
       }
-      const base64 = await window.db.paper.readFile(paperId)
+      const base64 = await window.db.document.readPdfSource(paperId)
       if (!base64) throw new Error('论文文件缺失，请重新导入 PDF。')
       const doc = await extractPdfDocument(base64)
       const index = await buildEk5Index(paperId, doc, embedder)

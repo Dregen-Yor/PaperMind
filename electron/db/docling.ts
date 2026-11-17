@@ -2,9 +2,9 @@ import type Database from 'better-sqlite3'
 import { createHash } from 'node:crypto'
 import { ASSET_ID_PATTERN, IMAGE_DATA_PATTERN, MAX_IMAGE_BYTES, assignTypedDocumentIds, isParsedDocument, type DoclingRecord } from '../../src/utils/doclingDocument'
 
-export function imageIdentity(paperId: string, data: string): string {
+export function imageIdentity(documentId: string, data: string): string {
   const { mime, bytes } = decodeImage(data)
-  return createHash('sha256').update(paperId).update('\0').update(`data:${mime};base64,${bytes.toString('base64')}`).digest('hex')
+  return createHash('sha256').update(documentId).update('\0').update(`data:${mime};base64,${bytes.toString('base64')}`).digest('hex')
 }
 function decodeImage(data: string) {
   if (!IMAGE_DATA_PATTERN.test(data)) throw new Error('Docling 图片必须是嵌入的 PNG/JPEG/WebP')
@@ -21,19 +21,19 @@ export function createDoclingRepository(db: Database.Database) {
     if (!row || !['image/png', 'image/jpeg', 'image/webp'].includes(row.mime) || row.bytes.length > MAX_IMAGE_BYTES) return null
     return `data:${row.mime};base64,${row.bytes.toString('base64')}`
   }
-  const get = (paperId: string, sourceHash: string, configHash: string): DoclingRecord | null => {
-    const row = db.prepare('SELECT document_json FROM document_parses WHERE document_id = ? AND source_hash = ? AND config_hash = ?').get(paperId, sourceHash, configHash) as { document_json: string } | undefined
+  const get = (documentId: string, sourceHash: string, configHash: string): DoclingRecord | null => {
+    const row = db.prepare('SELECT document_json FROM document_parses WHERE document_id = ? AND source_hash = ? AND config_hash = ?').get(documentId, sourceHash, configHash) as { document_json: string } | undefined
     if (!row) return null
     try {
       const document: unknown = JSON.parse(row.document_json)
       if (!isParsedDocument(document)) return null
       for (const item of document.items) for (const image of item.images) {
-        if (!image.assetId || image.data || !db.prepare('SELECT id FROM document_assets WHERE id = ? AND document_id = ?').get(image.assetId, paperId)) return null
+        if (!image.assetId || image.data || !db.prepare('SELECT id FROM document_assets WHERE id = ? AND document_id = ?').get(image.assetId, documentId)) return null
       }
       return { document: assignTypedDocumentIds(document), sourceHash, configHash, cached: true }
     } catch { return null }
   }
-  const save = (paperId: string, record: DoclingRecord): DoclingRecord => {
+  const save = (documentId: string, record: DoclingRecord): DoclingRecord => {
     if (!record || !ASSET_ID_PATTERN.test(record.sourceHash) || !ASSET_ID_PATTERN.test(record.configHash) || !isParsedDocument(record.document)) throw new Error('Docling 解析缓存格式无效')
     const document = JSON.parse(JSON.stringify(record.document)) as DoclingRecord['document']
     if (new Set(document.items.map(i => i.id)).size !== document.items.length) throw new Error('Docling 素材编号重复')
@@ -42,11 +42,11 @@ export function createDoclingRepository(db: Database.Database) {
       for (const item of document.items) for (const image of item.images) {
         if (image.data) {
           const { mime, bytes } = decodeImage(image.data)
-          const id = imageIdentity(paperId, image.data)
-          db.prepare('INSERT OR IGNORE INTO document_assets (id, document_id, mime, bytes) VALUES (?, ?, ?, ?)').run(id, paperId, mime, bytes)
+          const id = imageIdentity(documentId, image.data)
+          db.prepare('INSERT OR IGNORE INTO document_assets (id, document_id, mime, bytes) VALUES (?, ?, ?, ?)').run(id, documentId, mime, bytes)
           image.assetId = id
           delete image.data
-        } else if (!image.assetId || !db.prepare('SELECT id FROM document_assets WHERE id = ? AND document_id = ?').get(image.assetId, paperId)) {
+        } else if (!image.assetId || !db.prepare('SELECT id FROM document_assets WHERE id = ? AND document_id = ?').get(image.assetId, documentId)) {
           throw new Error('Docling 原文素材不存在，请重新解析')
         }
       }
@@ -54,7 +54,7 @@ export function createDoclingRepository(db: Database.Database) {
         VALUES (?, ?, ?, ?, ?) ON CONFLICT(document_id) DO UPDATE SET
         source_hash=excluded.source_hash, config_hash=excluded.config_hash,
         document_json=excluded.document_json, created_at=excluded.created_at`)
-        .run(paperId, record.sourceHash, record.configHash, JSON.stringify(document), Date.now())
+        .run(documentId, record.sourceHash, record.configHash, JSON.stringify(document), Date.now())
     })()
     return { ...record, document, cached: true }
   }

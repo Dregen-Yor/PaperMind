@@ -180,14 +180,14 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
       if (generationQueues.get(key) === task) generationQueues.delete(key)
     }
   }
-  async function preparePaper(paperId: string, _profile?: LLMProfile) {
-    return parseSource('paper', paperId)
+  async function preparePaper(documentId: string, _profile?: LLMProfile) {
+    return parseSource('paper', documentId)
   }
-  async function generatePaper(paperId: string, profile: LLMProfile, force = false, previous = '') {
-    const key = keyOf('paper', paperId), revision = revisions.get(key) ?? 0, state = stateFor(key)
+  async function generatePaper(documentId: string, profile: LLMProfile, force = false, previous = '') {
+    const key = keyOf('paper', documentId), revision = revisions.get(key) ?? 0, state = stateFor(key)
     state.generating = true
     try {
-      const input = await parseSource('paper', paperId)
+      const input = await parseSource('paper', documentId)
       check(key, revision)
       return await generate(input, profile, force, previous)
     } catch (cause) {

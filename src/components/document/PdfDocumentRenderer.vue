@@ -1,5 +1,5 @@
 <template>
-  <PdfViewer ref="viewer" :src="source.sourceUrl" :paper-id="source.id" managed @select-text="select" @position-change="positionChanged" />
+  <PdfViewer ref="viewer" :src="source.sourceUrl" :document-id="source.id" managed @select-text="select" @position-change="positionChanged" />
 </template>
 
 <script setup lang="ts">
@@ -27,7 +27,7 @@ async function load(source: DocumentDescriptor, _generation: number, nextContext
   if (!current()) return
   if (source.id !== props.source.id || source.sourceHash !== props.source.sourceHash || source.sourceUrl !== props.source.sourceUrl || source.type !== 'pdf') throw new Error('PDF source identity changed')
   const url = new URL(source.sourceUrl)
-  if (!['papermind-document:', 'papermind-paper:'].includes(url.protocol) || url.username || url.password) throw new Error('PDF source must use the managed protocol')
+  if (url.protocol !== 'papermind-document:' || url.username || url.password) throw new Error('PDF source must use the managed protocol')
   context.signal.addEventListener('abort', abort, { once: true })
   await viewer.value!.loadDocument()
   if (!current()) return
@@ -47,7 +47,7 @@ async function dispose() {
 async function navigate(location: DocumentLocation) {
   if (!current() || !ready || location.position.mode !== 'page') return
   if (location.region || location.quote) {
-    await viewer.value?.scrollToEvidence({ label: `p${location.position.page}`, paperId: props.source.id,
+    await viewer.value?.scrollToEvidence({ label: `p${location.position.page}`, documentId: props.source.id,
       startPage: location.position.page - 1, quote: location.quote, region: location.region })
   } else await viewer.value?.scrollToPage(location.position.page, location.position.y ?? 0)
 }

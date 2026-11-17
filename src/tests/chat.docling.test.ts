@@ -19,7 +19,7 @@ const configure = async () => {
 beforeEach(() => {
   setActivePinia(createPinia())
   vi.mocked(renderSummaryPdf).mockReset().mockResolvedValue([{ page: 0, width: 100, height: 100, data: 'data:image/png;base64,YQ==' }])
-  db().paper.readFile.mockReset().mockResolvedValue('YQ==')
+  db().document.readPdfSource.mockReset().mockResolvedValue('YQ==')
   db().documentSummary.get.mockReset().mockImplementation(async (_kind: string, _id: string, slot: string) => slot === 'materials' ? {
     sourceHash: 'visual-test-hash', payload: JSON.stringify({ version: 1, sourceHash: 'visual-test-hash', protocol: 'visual-materials-v2-padded-crops', items: [], coveredPages: [0], usage: [] }),
   } : null)
@@ -32,7 +32,7 @@ beforeEach(() => {
   db().chat.listConversations.mockResolvedValue([])
   db().index.list.mockResolvedValue([])
   db().index.get.mockClear()
-  db().paper.get.mockImplementation(async (id: string) => ({ id, title: id }))
+  db().document.get.mockImplementation(async (id: string) => ({ id, type: 'pdf', knowledgeBaseId: 'default', title: id, creators: [], description: '', year: 0, tags: [], status: 'unread', sourceName: `${id}.pdf`, sourceHash: 'a'.repeat(64), sourceSize: 3, addedAt: 0, updatedAt: 0 }))
   db().docling.convert.mockReset().mockResolvedValue({ document: normalizeDoclingDocument({ texts: [{ text: 'Original evidence', prov: [{ page_no: 2 }] }] }), sourceHash: 'a'.repeat(64), configHash: 'b'.repeat(64), cached: true })
   db().docling.save.mockClear()
   db().abstractCheckpoint.get.mockReset().mockResolvedValue(null)
@@ -44,7 +44,7 @@ beforeEach(() => {
 describe('native /abstract parsed-material integration', () => {
   it('reuses a saved single-paper summary without a configured model or Docling service', async () => {
     db().paperAbstract.get.mockResolvedValue({
-      paperId: 'paper', content: '# Existing report', sources: [{ label: '文1', paperId: 'paper' }],
+      documentId: 'paper', content: '# Existing report', sources: [{ label: '文1', documentId: 'paper' }],
       truncated: false, updatedAt: 1,
     })
     global.fetch = vi.fn()
@@ -61,7 +61,7 @@ describe('native /abstract parsed-material integration', () => {
     db().paperAbstract.get.mockImplementation(async (id: string) => reports.get(id) ?? null)
     db().paperAbstract.save.mockImplementation(async (report: any) => {
       const saved = { ...report, updatedAt: 1 }
-      reports.set(report.paperId, saved)
+      reports.set(report.documentId, saved)
       return saved
     })
     global.fetch = vi.fn().mockResolvedValue(ok('# First report {{cite:text-1}}'))
@@ -87,7 +87,7 @@ describe('native /abstract parsed-material integration', () => {
     expect(body.messages[1].content).toContain('Original evidence')
     expect(body.messages[1].content).toContain('\"pages\":[2]')
     expect(db().documentSummary.parse).toHaveBeenCalledWith('paper', 'paper')
-    expect(conv.messages.at(-1)?.sources).toEqual([{ label: 'paper', paperId: 'paper' }])
+    expect(conv.messages.at(-1)?.sources).toEqual([{ label: 'paper', documentId: 'paper' }])
     expect(store.abstractProgress[conv.id]).toBeUndefined()
     expect(db().index.get).not.toHaveBeenCalled()
     expect(db().docling.convert).not.toHaveBeenCalled()
@@ -118,7 +118,7 @@ describe('native /abstract parsed-material integration', () => {
     const store = await configure(); const conv = await store.newConversation('t', ['paper'])
     await store.sendMessage(conv.id, '/abstract')
     const target = conv.messages.at(-1)!
-    conv.paperIds = ['another-paper']
+    conv.documentIds = ['another-paper']
     global.fetch = vi.fn().mockResolvedValue(ok(' Continued {{cite:text-1}}'))
     await store.continueMessage(conv.id, target.id)
     expect(db().documentSummary.parse).toHaveBeenLastCalledWith('paper', 'paper')
@@ -126,7 +126,7 @@ describe('native /abstract parsed-material integration', () => {
     expect(target.content).toContain('Continued')
     expect(target.truncated).toBe(false)
     expect(db().paperAbstract.save).toHaveBeenLastCalledWith(expect.objectContaining({
-      paperId: 'paper', content: target.content, truncated: false,
+      documentId: 'paper', content: target.content, truncated: false,
     }))
     expect(db().index.get).not.toHaveBeenCalled()
   })
@@ -136,7 +136,7 @@ describe('native /abstract parsed-material integration', () => {
     await store.sendMessage(conv.id, '/abstract')
     expect(conv.messages.at(-1)?.content).toContain('## first')
     expect(conv.messages.at(-1)?.content).toContain('## second')
-    expect(conv.messages.at(-1)?.sources?.map(s => s.paperId)).toEqual(['first', 'second'])
+    expect(conv.messages.at(-1)?.sources?.map(s => s.documentId)).toEqual(['first', 'second'])
   })
   it('keeps completed papers when truncated and resumes the remaining original selection', async () => {
     global.fetch = vi.fn().mockResolvedValueOnce(ok('First complete {{cite:text-1}}'))
@@ -147,9 +147,9 @@ describe('native /abstract parsed-material integration', () => {
     expect(target.content).toContain('First complete')
     expect(target.content).toContain('Second partial')
     expect(target.truncated).toBe(true)
-    expect(JSON.parse(target.context!)).toMatchObject({ paperIds: ['first', 'second', 'third'], index: 1 })
+    expect(JSON.parse(target.context!)).toMatchObject({ documentIds: ['first', 'second', 'third'], index: 1 })
     expect(db().chat.updateMessage).toHaveBeenCalledWith(target.id, expect.objectContaining({ context: target.context, runStatus: 'completed' }))
-    conv.paperIds = ['changed-selection']
+    conv.documentIds = ['changed-selection']
     global.fetch = vi.fn().mockResolvedValueOnce(ok('Second continued {{cite:text-1}}'))
       .mockResolvedValueOnce(ok('Third complete {{cite:text-1}}'))
     await store.continueMessage(conv.id, target.id)
@@ -193,7 +193,7 @@ describe('/abstract run ownership', () => {
     const conv = await store.newConversation('t', ['paper'])
     await expect(store.sendMessage(conv.id, '/abstract')).rejects.toThrow()
     const target = conv.messages.at(-1)!
-    conv.paperIds = ['changed']
+    conv.documentIds = ['changed']
     global.fetch = vi.fn().mockResolvedValue(ok('Recovered'))
     await store.retryMessage(conv.id, target.id)
     expect(db().documentSummary.parse).toHaveBeenLastCalledWith('paper', 'paper')
@@ -233,7 +233,7 @@ it('keeps completed papers when a later paper fails and continues from that pape
   await expect(store.sendMessage(conv.id, '/abstract')).rejects.toThrow('second failed')
   const target = conv.messages.at(-1)!
   expect(target.content).toContain('First complete')
-  expect(JSON.parse(target.context!)).toMatchObject({ index: 1, paperIds: ['first', 'second'] })
+  expect(JSON.parse(target.context!)).toMatchObject({ index: 1, documentIds: ['first', 'second'] })
   global.fetch = vi.fn().mockResolvedValue(ok('Second completed'))
   await store.continueMessage(conv.id, target.id)
   expect(target.content).toContain('First complete')
@@ -242,12 +242,12 @@ it('keeps completed papers when a later paper fails and continues from that pape
 })
 
 it('retries even a completed cached summary against its original selection', async () => {
-  db().paperAbstract.get.mockResolvedValue({ paperId: 'paper', content: 'Cached', sources: [], truncated: false, updatedAt: 1 })
+  db().paperAbstract.get.mockResolvedValue({ documentId: 'paper', content: 'Cached', sources: [], truncated: false, updatedAt: 1 })
   const store = await configure()
   const conv = await store.newConversation('t', ['paper'])
   await store.sendMessage(conv.id, '/abstract')
   const target = conv.messages.at(-1)!
-  conv.paperIds = ['changed']
+  conv.documentIds = ['changed']
   global.fetch = vi.fn().mockResolvedValue(ok('Regenerated'))
   await store.retryMessage(conv.id, target.id)
   expect(db().documentSummary.parse).toHaveBeenLastCalledWith('paper', 'paper')

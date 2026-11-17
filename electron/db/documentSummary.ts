@@ -48,13 +48,13 @@ export interface DocumentSummaryBackup {
   assets: Array<{ id: string; kind: SummarySourceKind; sourceId: string; data: string }>
 }
 
-export function validateDocumentSummaryBackup(value: unknown, paperIds?: Set<string>, snapshotIds?: Set<string>): asserts value is DocumentSummaryBackup | undefined {
+export function validateDocumentSummaryBackup(value: unknown, documentIds?: Set<string>, snapshotIds?: Set<string>): asserts value is DocumentSummaryBackup | undefined {
   if (value === undefined) return
   const backup = value as DocumentSummaryBackup | null
   if (!backup || !Array.isArray(backup.records) || !Array.isArray(backup.assets)) throw new Error('摘要备份格式无效')
   const exists = (kind: SummarySourceKind, sourceId: string) => {
     source(kind, sourceId)
-    const ids = kind === 'paper' ? paperIds : snapshotIds
+    const ids = kind === 'paper' ? documentIds : snapshotIds
     if (ids && !ids.has(sourceId)) throw new Error('摘要备份来源不存在')
   }
   const records = new Set<string>()

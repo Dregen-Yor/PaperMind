@@ -1,8 +1,6 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import type { LocalDocument, DocumentMetadataPatch } from '../types/document'
-import type { KnowledgeBase } from '../types/paper'
-import { usePaperStore } from './paper'
+import type { KnowledgeBase, LocalDocument, DocumentMetadataPatch } from '../types/document'
 import { useVisualSummaryStore } from './visualSummary'
 
 export const useDocumentStore = defineStore('document', () => {
@@ -21,20 +19,8 @@ export const useDocumentStore = defineStore('document', () => {
       knowledgeBases.value = bases
       documents.value = rows
       loaded.value = true
-      projectPdfs()
     })()
     try { await loading } finally { loading = undefined }
-  }
-  function projectPdfs() {
-    const legacy = usePaperStore()
-    legacy.loaded = loaded.value
-    legacy.knowledgeBases = knowledgeBases.value
-    legacy.papers = pdfDocuments.value.map(document => ({
-      id: document.id, knowledgeBaseId: document.knowledgeBaseId, title: document.title,
-      authors: document.creators, abstract: document.description, year: document.year,
-      tags: document.tags, status: document.status, fileName: document.sourceName,
-      fileHash: document.sourceHash, addedAt: document.addedAt,
-    }))
   }
   function getDocument(id: string) { return documents.value.find(document => document.id === id) }
   function acceptDocument(document: LocalDocument) {
@@ -42,7 +28,6 @@ export const useDocumentStore = defineStore('document', () => {
     const index = documents.value.findIndex(row => row.id === document.id)
     if (index < 0) documents.value.unshift(document)
     else documents.value[index] = document
-    projectPdfs()
   }
   async function reconcileDocument(id: string) {
     const revision = revisions.get(id) ?? 0
@@ -56,7 +41,6 @@ export const useDocumentStore = defineStore('document', () => {
     if (getDocument(id)) {
       revise(id)
       documents.value = documents.value.filter(document => document.id !== id)
-      projectPdfs()
     }
     return null
   }
@@ -71,13 +55,11 @@ export const useDocumentStore = defineStore('document', () => {
     await window.db.document.remove(id)
     revise(id)
     documents.value = documents.value.filter(document => document.id !== id)
-    projectPdfs()
   }
   async function addKnowledgeBase(name: string, description: string, color: string) {
     const kb = { id: crypto.randomUUID(), name, description, color, createdAt: Date.now() }
     await window.db.kb.create(kb)
     knowledgeBases.value.push(kb)
-    projectPdfs()
     return kb
   }
   async function removeKnowledgeBase(id: string) {
@@ -89,7 +71,6 @@ export const useDocumentStore = defineStore('document', () => {
     for (const document of documents.value.filter(row => row.knowledgeBaseId === id)) revise(document.id)
     documents.value = documents.value.filter(document => document.knowledgeBaseId !== id)
     knowledgeBases.value = knowledgeBases.value.filter(kb => kb.id !== id)
-    projectPdfs()
   }
   return { documents, pdfDocuments, knowledgeBases, loaded, init, getDocument, acceptDocument, reconcileDocument, updateDocument, removeDocument, addKnowledgeBase, removeKnowledgeBase }
 })

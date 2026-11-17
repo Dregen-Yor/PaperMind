@@ -74,7 +74,8 @@ vi.mock('fs', async () => {
   return { ...wrapped, default: wrapped }
 })
 
-import { chatApi, clearAll, exportAll, importAll, initDb, kbApi, paperApi, settingsApi } from '../../electron/db'
+import { chatApi, clearAll, exportAll, importAll, initDb, kbApi, settingsApi } from '../../electron/db'
+import { pdfLibrary } from './fixtures/pdfLibrary'
 
 const taskRoot = mkdtempSync(join(tmpdir(), 'papermind-database-recovery-'))
 let direct: Database.Database
@@ -103,7 +104,7 @@ function replacementBackup() {
 }
 
 function assertOriginalState() {
-  expect(paperApi.list().map(row => row.id).sort()).toEqual(['original-a', 'original-b'])
+  expect(pdfLibrary.list().map(row => row.id).sort()).toEqual(['original-a', 'original-b'])
   expect(existsSync(paperPath('original-a'))).toBe(true)
   expect(existsSync(paperPath('original-b'))).toBe(true)
   expect(readFileSync(paperPath('original-a'), 'utf8')).toBe('%PDF-1.7\noriginal PDF A')
@@ -132,9 +133,9 @@ beforeEach(() => {
   initDb()
   direct = new Database(join(environment.userData, 'papermind.db'))
   kbApi.create({ id: 'library', name: 'Original library', description: 'Keep this library', color: '#123456', createdAt: 1 })
-  paperApi.create(paper('original-a', 'original PDF A'))
-  paperApi.create(paper('original-b', 'original PDF B'))
-  chatApi.createConversation({ id: 'original-chat', title: 'Keep this chat', paperIds: ['original-a'], createdAt: 2 })
+  pdfLibrary.create(paper('original-a', 'original PDF A'))
+  pdfLibrary.create(paper('original-b', 'original PDF B'))
+  chatApi.createConversation({ id: 'original-chat', title: 'Keep this chat', documentIds: ['original-a'], createdAt: 2 })
   chatApi.addMessage({ id: 'original-message', conversationId: 'original-chat', role: 'assistant', content: 'Keep this answer', sources: [], timestamp: 3 })
   settingsApi.set('huggingface_token', 'original-token')
   before = exportAll({ includeApiKey: true })
@@ -165,7 +166,7 @@ describe('database and PDF recovery consistency', () => {
     writeFileSync(join(legacyRoot, 'legacy.pdf'), '%PDF-1.7\nold')
     direct.exec('ALTER TABLE papers DROP COLUMN file_hash; ALTER TABLE highlights DROP COLUMN start_offset; ALTER TABLE highlights DROP COLUMN end_offset; ALTER TABLE paper_trees DROP COLUMN build_config_hash; ALTER TABLE paper_abstracts DROP COLUMN pipeline_version; DROP TABLE abstract_checkpoints')
     initDb()
-    expect(paperApi.readFile('legacy')).toBe(Buffer.from('%PDF-1.7\nold').toString('base64'))
+    expect(pdfLibrary.readFile('legacy')).toBe(Buffer.from('%PDF-1.7\nold').toString('base64'))
     expect(direct.prepare("SELECT version FROM papermind_schema_versions WHERE domain='document-domain'").pluck().get()).toBe(1)
     expect(direct.prepare('SELECT source_size FROM documents WHERE id=?').pluck().get('legacy')).toBe(12)
     expect(existsSync(join(legacyRoot, 'legacy.pdf'))).toBe(false)
@@ -235,7 +236,7 @@ describe('database and PDF recovery consistency', () => {
 
     // SQLite rolled back, but the failed rollback deliberately leaves the
     // original PDF in its journal until the next operation can restore it.
-    expect(paperApi.list().map(row => row.id).sort()).toEqual(['original-a', 'original-b'])
+    expect(pdfLibrary.list().map(row => row.id).sort()).toEqual(['original-a', 'original-b'])
     expect(normalizeLegacyDocumentReferences(chatApi.listConversations())).toEqual(before.conversations)
     expect(settingsApi.get('huggingface_token')).toBe('original-token')
     expect(existsSync(paperPath('original-a'))).toBe(false)
@@ -246,7 +247,7 @@ describe('database and PDF recovery consistency', () => {
 
     environment.recoveryFailureStage = 'idle'
     clearAll()
-    expect(paperApi.list()).toEqual([])
+    expect(pdfLibrary.list()).toEqual([])
     expect(chatApi.listConversations()).toEqual([])
     expect(settingsApi.get('huggingface_token')).toBeNull()
     expect(existsSync(paperPath('original-a'))).toBe(false)
@@ -295,7 +296,7 @@ describe('database and PDF recovery consistency', () => {
     expect(readFileSync(paperPath('original-a'), 'utf8')).toBe(committed
       ? '%PDF-1.7\ncommitted replacement PDF'
       : '%PDF-1.7\noriginal PDF A')
-    expect(paperApi.get('original-a')?.title).toBe(committed ? 'Committed title' : 'Title original-a')
+    expect(pdfLibrary.get('original-a')?.title).toBe(committed ? 'Committed title' : 'Title original-a')
     expect(readFileSync(paperPath('original-b'), 'utf8')).toBe('%PDF-1.7\noriginal PDF B')
     expect(normalizeLegacyDocumentReferences(chatApi.listConversations())).toEqual(before.conversations)
     expect(settingsApi.get('huggingface_token')).toBe('original-token')
@@ -307,18 +308,18 @@ describe('database and PDF recovery consistency', () => {
     const backup = replacementBackup()
     const missingPaper = { ...paper('original-a'), fileData }
     importAll({ ...backup, papers: [missingPaper] })
-    expect(paperApi.get('original-a')?.title).toBe('Title original-a')
-    expect(paperApi.readFile('original-a')).toBeNull()
-    expect(paperApi.filePath('original-a')).toBeNull()
+    expect(pdfLibrary.get('original-a')?.title).toBe('Title original-a')
+    expect(pdfLibrary.readFile('original-a')).toBeNull()
+    expect(pdfLibrary.filePath('original-a')).toBeNull()
     expect(existsSync(paperPath('original-a'))).toBe(false)
     expect(existsSync(paperPath('original-b'))).toBe(false)
   })
 
   it.each([null, undefined])('restores a new-ID paper without a PDF when fileData is %s', fileData => {
     importAll({ ...replacementBackup(), papers: [{ ...paper('new-paper'), fileData }], conversations: [] })
-    expect(paperApi.get('new-paper')?.title).toBe('Title new-paper')
-    expect(paperApi.readFile('new-paper')).toBeNull()
-    expect(paperApi.filePath('new-paper')).toBeNull()
+    expect(pdfLibrary.get('new-paper')?.title).toBe('Title new-paper')
+    expect(pdfLibrary.readFile('new-paper')).toBeNull()
+    expect(pdfLibrary.filePath('new-paper')).toBeNull()
     expect(existsSync(paperPath('new-paper'))).toBe(false)
   })
 
@@ -343,11 +344,11 @@ describe('database and PDF recovery consistency', () => {
       }
     }
     rejectDeletes('documents', "OLD.id = 'original-a'")
-    expect(() => paperApi.remove('original-a')).toThrow('injected SQL failure')
+    expect(() => pdfLibrary.remove('original-a')).toThrow('injected SQL failure')
     expect(readFileSync(paperPath('original-a'), 'utf8')).toBe('%PDF-1.7\noriginal PDF A')
     expect(visibleRowCounts).toEqual([])
     direct.exec('DROP TRIGGER reject_delete')
-    paperApi.remove('original-a')
+    pdfLibrary.remove('original-a')
     expect(visibleRowCounts).toEqual([0])
     expect(existsSync(join(environment.userData, 'documents', 'original-a'))).toBe(false)
   })
@@ -359,7 +360,7 @@ describe('database and PDF recovery consistency', () => {
     expect(() => {
       if (operation === 'knowledge base') kbApi.remove('library')
       else if (operation === 'all data') clearAll()
-      else paperApi.remove('original-a')
+      else pdfLibrary.remove('original-a')
     }).toThrow('injected SQL failure')
     assertOriginalState()
   })
@@ -369,7 +370,7 @@ describe('database and PDF recovery consistency', () => {
     writeFileSync(paperPath('orphan'), '%PDF-1.7\norphan')
     const backup = replacementBackup()
     importAll(backup)
-    expect(paperApi.list().map(row => row.id).sort()).toEqual(['new-paper', 'original-a'])
+    expect(pdfLibrary.list().map(row => row.id).sort()).toEqual(['new-paper', 'original-a'])
     expect(readFileSync(paperPath('original-a'), 'utf8')).toBe('%PDF-1.7\nreplacement PDF')
     expect(readFileSync(paperPath('new-paper'), 'utf8')).toBe('%PDF-1.7\nreplacement PDF')
     expect(existsSync(paperPath('original-b'))).toBe(false)
@@ -381,7 +382,7 @@ describe('database and PDF recovery consistency', () => {
 
   it('successfully removes a knowledge base and its PDFs while preserving unrelated chat and settings', () => {
     kbApi.remove('library')
-    expect(paperApi.list()).toEqual([])
+    expect(pdfLibrary.list()).toEqual([])
     expect(kbApi.list().map(row => row.id)).toEqual(['default'])
     expect(existsSync(paperPath('original-a'))).toBe(false)
     expect(existsSync(paperPath('original-b'))).toBe(false)
@@ -391,7 +392,7 @@ describe('database and PDF recovery consistency', () => {
 
   it('successfully clears all data and creates a fresh default knowledge base', () => {
     clearAll()
-    expect(paperApi.list()).toEqual([])
+    expect(pdfLibrary.list()).toEqual([])
     expect(chatApi.listConversations()).toEqual([])
     expect(settingsApi.get('huggingface_token')).toBeNull()
     expect(kbApi.list().map(row => row.id)).toEqual(['default'])

@@ -94,3 +94,24 @@ export type DocumentImportResult =
 export type DocumentMetadataPatch = Partial<Pick<LocalDocument,
   'title' | 'creators' | 'description' | 'year' | 'tags' | 'status' | 'knowledgeBaseId'
 >>
+
+export interface KnowledgeBase {
+  id: string
+  name: string
+  description: string
+  color: string
+  createdAt: number
+}
+
+/** A highlight or note on a page of a PDF document. */
+export interface Highlight {
+  id: string
+  documentId: string
+  text: string
+  pageNum: number
+  color: string
+  note: string
+  startOffset: number
+  endOffset: number
+  createdAt: number
+}

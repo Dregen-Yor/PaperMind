@@ -15,7 +15,7 @@ const response = (content: string, reason = 'stop') => ({ ok: true, json: async 
 
 beforeEach(() => {
   setActivePinia(createPinia())
-  db().paper.readFile.mockResolvedValue('YQ==')
+  db().document.readPdfSource.mockResolvedValue('YQ==')
   db().documentSummary.get.mockReset().mockImplementation(async (_kind: string, _id: string, slot: string) => slot === 'materials' ? {
     sourceHash: 'visual-test-hash', payload: JSON.stringify({ version: 1, sourceHash: 'visual-test-hash', protocol: 'visual-materials-v2-padded-crops', items: [], coveredPages: [0], usage: [] }),
   } : null)
@@ -27,7 +27,7 @@ beforeEach(() => {
   db().settings.get.mockResolvedValue(null)
   db().chat.listConversations.mockResolvedValue([])
   db().index.list.mockResolvedValue([])
-  db().paper.get.mockResolvedValue({ id: 'paper', title: 'A paper' })
+  db().document.get.mockImplementation(async (id: string) => ({ id, type: 'pdf', knowledgeBaseId: 'default', title: 'A paper', creators: [], description: '', year: 0, tags: [], status: 'unread', sourceName: `${id}.pdf`, sourceHash: 'a'.repeat(64), sourceSize: 3, addedAt: 0, updatedAt: 0 }))
   db().paperAbstract.get.mockReset().mockResolvedValue(null)
   db().paperAbstract.save.mockReset().mockImplementation(async (report: Omit<PaperAbstractReport, 'updatedAt'>) => ({ ...report, updatedAt: 1 }))
   db().chat.addMessage.mockClear()
@@ -39,7 +39,7 @@ beforeEach(() => {
 
 describe('paper summary tab generation', () => {
   it('uses a saved report without invoking Docling or the model', async () => {
-    const saved = { paperId: 'paper', content: '# Cached', sources: [], truncated: false, updatedAt: 1 }
+    const saved = { documentId: 'paper', content: '# Cached', sources: [], truncated: false, updatedAt: 1 }
     db().paperAbstract.get.mockResolvedValue(saved)
     const store = useChatStore()
     await store.init()
@@ -49,7 +49,7 @@ describe('paper summary tab generation', () => {
   })
 
   it('regenerates a saved report when explicitly requested', async () => {
-    db().paperAbstract.get.mockResolvedValue({ paperId: 'paper', content: '# Old report', sources: [], truncated: false, updatedAt: 1 })
+    db().paperAbstract.get.mockResolvedValue({ documentId: 'paper', content: '# Old report', sources: [], truncated: false, updatedAt: 1 })
     const store = useChatStore()
     await store.init()
     await store.updateProfile(store.chatProfileId, { apiKey: 'test', model: 'summary-model' })
@@ -68,13 +68,13 @@ describe('paper summary tab generation', () => {
     const result = await store.generatePaperAbstract('paper')
     expect(result.content).toContain('Evidence')
     expect(db().docling.convert).not.toHaveBeenCalled()
-    expect(db().paperAbstract.save).toHaveBeenCalledWith(expect.objectContaining({ paperId: 'paper', truncated: false }))
+    expect(db().paperAbstract.save).toHaveBeenCalledWith(expect.objectContaining({ documentId: 'paper', truncated: false }))
     expect(db().chat.addMessage).not.toHaveBeenCalled()
     expect(store.abstractProgress['paper-abstract:paper']).toBeUndefined()
   })
 
   it('does not reuse a native report after the original PDF changes', async () => {
-    db().paperAbstract.get.mockResolvedValue({ paperId: 'paper', content: '# Stale source', sources: [], truncated: false, updatedAt: 1 })
+    db().paperAbstract.get.mockResolvedValue({ documentId: 'paper', content: '# Stale source', sources: [], truncated: false, updatedAt: 1 })
     const nativeGet = db().documentSummary.get.getMockImplementation()
     db().documentSummary.get.mockImplementation(async (kind: string, id: string, slot: string) => slot === 'report'
       ? { sourceHash: 'old-source-hash', payload: JSON.stringify({ content: '# Stale source', sourceHash: 'old-source-hash', truncated: false }) }
@@ -102,7 +102,7 @@ describe('paper summary tab generation', () => {
   })
   it('keeps the full historical report in its first native continuation cache', async () => {
     const full = '# ORIGINAL OPENING\n' + 'Historical evidence. '.repeat(700)
-    db().paperAbstract.get.mockResolvedValue({ paperId: 'paper', content: full, sources: [], truncated: true, updatedAt: 1 })
+    db().paperAbstract.get.mockResolvedValue({ documentId: 'paper', content: full, sources: [], truncated: true, updatedAt: 1 })
     const store = useChatStore(); await store.init()
     await store.updateProfile(store.chatProfileId, { apiKey: 'test', model: 'summary-model' })
     global.fetch = vi.fn().mockResolvedValue(response('New ending'))
@@ -117,7 +117,7 @@ describe('paper summary tab generation', () => {
     expect(global.fetch).toHaveBeenCalledOnce()
   })
   it('keeps a partial cache intact when continuation fails', async () => {
-    const partial = { paperId: 'paper', content: '# Beginning', sources: [], truncated: true, updatedAt: 1 }
+    const partial = { documentId: 'paper', content: '# Beginning', sources: [], truncated: true, updatedAt: 1 }
     db().paperAbstract.get.mockResolvedValue(partial)
     const store = useChatStore()
     await store.init()

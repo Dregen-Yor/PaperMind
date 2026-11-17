@@ -12,7 +12,7 @@ const source: DocumentDescriptor = {
 }
 Object.assign(window, { db: {
   document: { get: async () => source },
-  highlight: { listByPaper: async () => [] },
+  highlight: { listByDocument: async () => [] },
 } })
 const registry = createDocumentRendererRegistry([{ type: 'pdf', load: async () => PdfDocumentRenderer }])
 const reader = ref<InstanceType<typeof DocumentReaderShell>>()

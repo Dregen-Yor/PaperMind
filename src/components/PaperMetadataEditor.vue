@@ -19,15 +19,14 @@
 import { ref } from 'vue'
 import type { LocalDocument } from '../types/document'
 import { useDocumentStore } from '../stores/document'
-import { usePaperStore, type Paper } from '../stores/paper'
 
-const props = defineProps<{ paper: Paper | LocalDocument }>()
+const props = defineProps<{ paper: LocalDocument }>()
 const emit = defineEmits<{ close: [] }>()
-const store = usePaperStore()
 const documents = useDocumentStore()
-const localDocument = 'type' in props.paper ? props.paper : null
-const title = ref(props.paper.title || (localDocument ? localDocument.sourceName : (props.paper as Paper).fileName) || '')
-const authors = ref(((localDocument ? localDocument.creators : (props.paper as Paper).authors) ?? []).join('\n'))
+// PDFs keep the wording users know; other formats are plain documents.
+const localDocument = props.paper.type !== 'pdf'
+const title = ref(props.paper.title || props.paper.sourceName || '')
+const authors = ref((props.paper.creators ?? []).join('\n'))
 const year = ref<string | number>(props.paper.year ? String(props.paper.year) : '')
 const tags = ref((props.paper.tags ?? []).join('，'))
 const saving = ref(false)
@@ -49,12 +48,9 @@ async function save() {
   }
   saving.value = true
   try {
-    if (!(localDocument ? documents.getDocument(props.paper.id) : store.getPaper(props.paper.id))) throw new Error('文档已不存在，请关闭编辑窗口')
-    if (localDocument) await documents.updateDocument(props.paper.id, {
+    if (!documents.getDocument(props.paper.id)) throw new Error('文档已不存在，请关闭编辑窗口')
+    await documents.updateDocument(props.paper.id, {
       title: title.value.trim(), creators: entries(authors.value), year: numericYear, tags: entries(tags.value),
-    })
-    else await store.updatePaper(props.paper.id, {
-      title: title.value.trim(), authors: entries(authors.value), year: numericYear, tags: entries(tags.value),
     })
     emit('close')
   } catch (cause) {

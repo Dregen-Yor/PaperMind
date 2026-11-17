@@ -2,11 +2,10 @@ import type Database from 'better-sqlite3'
 import fs from 'fs'
 import { randomUUID } from 'crypto'
 import { dirname, join, resolve } from 'path'
-import { isSafePaperId } from '../paperProtocol'
 
-export interface PaperFileChange {
-  id: string
-  data: Uint8Array | null
+/** Identifier format of the pre-document paper library. */
+function isSafePaperId(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 128 && /^[A-Za-z0-9:_-]+$/.test(value)
 }
 
 interface ManifestEntry {
@@ -45,17 +44,6 @@ function directory(path: string, create = false) {
   if (!value?.isDirectory()) throw new Error(`论文事务目录无效: ${path}`)
 }
 
-function writeDurable(path: string, data: Uint8Array | string) {
-  fs.writeFileSync(path, data, { flag: 'wx' })
-  // Windows FlushFileBuffers requires a handle opened with write access.
-  const fd = fs.openSync(path, 'r+')
-  try {
-    fs.fsyncSync(fd)
-  } finally {
-    fs.closeSync(fd)
-  }
-}
-
 function readManifest(path: string, id: string, fileKey: (id: string) => string): Manifest {
   const value = JSON.parse(fs.readFileSync(path, 'utf8'))
   if (!value || value.version !== 1 || value.id !== id || !Array.isArray(value.entries)) {
@@ -73,15 +61,14 @@ function readManifest(path: string, id: string, fileKey: (id: string) => string)
 }
 
 /**
- * A synchronous coordinator for the app's single SQLite/file writer.
- * The SQL marker is committed with the mutation; manifests contain IDs only.
- * Call recover at startup before exposing DB APIs. Do not wrap run in a SQL
- * transaction: a savepoint release is not a durable commit.
+ * Finishes or rolls back a paper-file transaction that an older version left
+ * interrupted under `userData/papers`. It runs once before those files are
+ * migrated into document storage; nothing writes this journal format any more.
+ * A committed SQL marker means the new files stand, otherwise originals return.
  */
-export function createPaperFileTransactions(db: Database.Database, papersDir: string) {
+export function recoverLegacyPaperFiles(db: Database.Database, papersDir: string) {
   const paperRoot = resolve(papersDir)
   const journalRoot = join(dirname(paperRoot), '.paper-file-transactions')
-  let running = false
   let caseInsensitive: boolean | undefined
   const fileKey = (id: string) => caseInsensitive ? id.toLowerCase() : id
   const target = (id: string) => join(paperRoot, `${id}.pdf`)
@@ -168,7 +155,7 @@ export function createPaperFileTransactions(db: Database.Database, papersDir: st
   }
 
   function recover() {
-    if (running || db.inTransaction) throw new Error('论文文件恢复必须在独立事务外执行')
+    if (db.inTransaction) throw new Error('论文文件恢复必须在独立事务外执行')
     try {
       directory(paperRoot)
       directory(journalRoot, true)
@@ -223,65 +210,5 @@ export function createPaperFileTransactions(db: Database.Database, papersDir: st
     }
   }
 
-  function run<T>(changes: PaperFileChange[], mutate: () => T): T {
-    recover()
-    const seen = new Set<string>()
-    const entries = changes.map(change => {
-      if (!isSafePaperId(change.id) || seen.has(fileKey(change.id))) throw new Error('论文 ID 无效或重复（文件路径别名）')
-      if (change.data !== null && !(change.data instanceof Uint8Array)) throw new Error('论文文件数据无效')
-      seen.add(fileKey(change.id))
-      return { id: change.id, hadOriginal: fileExists(target(change.id)), hasReplacement: change.data !== null }
-    })
-    const id = randomUUID()
-    const dir = join(journalRoot, id)
-    const manifest: Manifest = { version: 1, id, entries }
-    let prepared = false
-    running = true
-    let result: T
-    try {
-      fs.mkdirSync(dir)
-      fs.mkdirSync(join(dir, 'new'))
-      fs.mkdirSync(join(dir, 'old'))
-      for (const change of changes) {
-        if (change.data !== null) writeDurable(staged(dir, 'new', change.id), change.data)
-      }
-      // Publish the complete manifest atomically; no managed file has moved yet.
-      writeDurable(join(dir, 'manifest.tmp'), JSON.stringify(manifest))
-      fs.renameSync(join(dir, 'manifest.tmp'), join(dir, 'manifest.json'))
-      prepared = true
-      result = db.transaction(() => {
-        const value = mutate()
-        if (value && typeof (value as { then?: unknown }).then === 'function') {
-          throw new Error('论文文件事务不支持异步操作')
-        }
-        for (const entry of entries) {
-          if (fileExists(target(entry.id)) !== entry.hadOriginal) throw new Error('论文文件在事务期间发生变化')
-          if (entry.hadOriginal) fs.renameSync(target(entry.id), staged(dir, 'old', entry.id))
-          if (entry.hasReplacement) fs.renameSync(staged(dir, 'new', entry.id), target(entry.id))
-        }
-        db.prepare('INSERT INTO paper_file_transactions (id) VALUES (?)').run(id)
-        return value
-      })()
-    } catch (error) {
-      try {
-        if (prepared) rollback(dir, manifest)
-        cleanup(dir, id)
-      } catch (rollbackError) {
-        throw recoveryError(new AggregateError([error, rollbackError], `${String(error)}; ${String(rollbackError)}`))
-      }
-      throw error
-    } finally {
-      running = false
-    }
-    // The operation has succeeded. Cleanup failure must not invite callers to
-    // retry an already committed mutation; the next recover will finish it.
-    try {
-      cleanup(dir, id)
-    } catch {
-      // Leave the journal and/or marker intact for a later recovery attempt.
-    }
-    return result
-  }
-
-  return { run, recover }
+  recover()
 }

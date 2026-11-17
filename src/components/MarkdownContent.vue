@@ -63,15 +63,15 @@ function showMissing(image: HTMLImageElement) {
 }
 function activate(event: Event) {
   const target = event.target instanceof Element ? event.target : null
-  const source = target?.closest<HTMLElement>('[data-paper-id][data-page]')
+  const source = target?.closest<HTMLElement>('[data-document-id][data-page]')
   if (source && root.value?.contains(source)) {
     event.preventDefault()
     const page = Number(source.dataset.page)
     const end = Number(source.dataset.endPage ?? page)
-    if (source.dataset.paperId && Number.isSafeInteger(page) && page >= 0) {
+    if (source.dataset.documentId && Number.isSafeInteger(page) && page >= 0) {
       const values = source.dataset.region?.split(',').map(Number)
       const region = values?.length === 4 ? { x: values[0], y: values[1], width: values[2], height: values[3] } : undefined
-      emit('open-source', { label: source.textContent || `p${page + 1}`, paperId: source.dataset.paperId, startPage: page, endPage: Number.isSafeInteger(end) && end >= page ? end : page,
+      emit('open-source', { label: source.textContent || `p${page + 1}`, documentId: source.dataset.documentId, startPage: page, endPage: Number.isSafeInteger(end) && end >= page ? end : page,
         ...(validEvidenceRegion(region) ? { region } : {}), ...(source.dataset.quote ? { quote: source.dataset.quote } : {}) })
     }
     return

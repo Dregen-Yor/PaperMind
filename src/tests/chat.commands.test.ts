@@ -40,8 +40,7 @@ describe('命令识别（#8）', () => {
   it('/ABSTRACT 大小写不敏感；原文缺失直接报错且不调用 Docling', async () => {
     global.fetch = vi.fn().mockRejectedValue(new Error('should not be called')) as any
     mockDb().docling.convert.mockReset().mockRejectedValue(new Error('未配置测试解析结果'))
-    mockDb().paper.get.mockResolvedValue(null)
-    mockDb().paper.readFile.mockResolvedValue(null)
+    mockDb().document.readPdfSource.mockResolvedValue(null)
     mockDb().documentSummary.parse.mockRejectedValueOnce(new Error('摘要原文已不存在'))
     const store = useChatStore()
     await store.init()

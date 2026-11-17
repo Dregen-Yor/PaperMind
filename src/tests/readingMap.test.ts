@@ -1,16 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import { buildReadingMap, filterReadingMap, latestPaperConversation, latestWebSession, readingMapTarget } from '../utils/readingMap'
-import type { Paper } from '../types/paper'
+import { documentFromPaper } from './fixtures/localDocument'
 import type { Conversation } from '../types/chat'
 import type { WebPageSummary } from '../types/webQa'
 
-const paper: Paper = { id: 'same', title: 'Attention', authors: [], abstract: '', year: 2026, tags: [], status: 'reading', fileName: 'a.pdf', fileHash: '', addedAt: 10, knowledgeBaseId: 'default' }
+const paper = documentFromPaper({ id: 'same', title: 'Attention', authors: [], abstract: '', year: 2026, tags: [], status: 'reading', fileName: 'a.pdf', fileHash: '', addedAt: 10, knowledgeBaseId: 'default' })
 const page: WebPageSummary = { id: 'same', title: 'Transformer notes', canonicalUrl: 'https://example.org', createdAt: 20, lastOpenedAt: 30, latestSnapshotId: 'snapshot', snapshotCount: 2, sessionCount: 3, totalBytes: 100 }
 const conversations: Conversation[] = [
-  { id: 'empty-new', paperIds: ['same'], title: 'Empty', createdAt: 100, messages: [] },
-  { id: 'older', paperIds: ['same'], title: 'Older', createdAt: 70, messages: [{ id: 'm1', role: 'user', content: '?', timestamp: 80 }] },
-  { id: 'latest', paperIds: ['same'], title: 'Latest', createdAt: 1, messages: [{ id: 'm2', role: 'assistant', content: 'Answer', timestamp: 90 }] },
-  { id: 'foreign', paperIds: ['other'], title: 'Other', createdAt: 200, messages: [{ id: 'm3', role: 'user', content: '?', timestamp: 200 }] },
+  { id: 'empty-new', documentIds: ['same'], title: 'Empty', createdAt: 100, messages: [] },
+  { id: 'older', documentIds: ['same'], title: 'Older', createdAt: 70, messages: [{ id: 'm1', role: 'user', content: '?', timestamp: 80 }] },
+  { id: 'latest', documentIds: ['same'], title: 'Latest', createdAt: 1, messages: [{ id: 'm2', role: 'assistant', content: 'Answer', timestamp: 90 }] },
+  { id: 'foreign', documentIds: ['other'], title: 'Other', createdAt: 200, messages: [{ id: 'm3', role: 'user', content: '?', timestamp: 200 }] },
 ]
 
 describe('reading map metadata', () => {
