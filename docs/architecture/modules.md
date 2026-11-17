@@ -30,6 +30,8 @@ history；`LibraryView` 静态导入，其余页面懒加载。
   `WebQaPanel.vue`、`WebCachedPreview.vue`；
 - 内容渲染：`MarkdownContent.vue`。
 
+`document/DocumentReaderShell.vue` 提供能力驱动的工具栏、目录/搜索、安全错误恢复与移动端面板。`RendererHost.vue` 隔离每个代次的组件及渲染异常；扩展插槽仅在能力与插槽同时存在时挂载。共享壳尚未替换现有 PDF 路由，具体格式适配器在后续任务接入。
+
 PDF 阅读位置由 `PdfViewer.vue` 维护在 `localStorage`。批注的共享状态归 `paper` store；会话运行状态归 `chat` store。`MarkdownContent.vue` 只允许渲染摘要结果中已提供的资源引用。
 
 ### `src/stores/`
@@ -48,7 +50,9 @@ PDF 阅读位置由 `PdfViewer.vue` 维护在 `localStorage`。批注的共享�
 
 ### `src/composables/`
 
-三个 composable 负责网页问答与局部持久化逻辑。它们可以调用窄范围的 `window.db` API；架构上不存在“所有 IPC 必须经过 store”的统一规则。
+`useDocumentReader.ts` 定义惰性 renderer 注册表与 `DocumentRendererExpose` 接口，使用共享 reducer 管理加载状态，以单调代次隔离迟到结果，等待旧适配器释放后挂载新组件。适配器接收取消信号，拥有自己的 DOM、监听器和观察器；共享控制器在切换/卸载时调用 `dispose()`，按 `documentId + sourceHash` 持久化阅读位置。恢复命令由壳以文档 ID 和代次交给路由层，壳与适配器均不调用 Docling。
+
+其余 composable 负责网页问答与局部持久化逻辑。它们可以调用窄范围的 `window.db` API；架构上不存在“所有 IPC 必须经过 store”的统一规则。
 
 ### `src/utils/`
 
