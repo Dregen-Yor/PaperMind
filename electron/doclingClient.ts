@@ -1,5 +1,4 @@
-import type { DoclingCredentials } from '../src/types/doclingConfig'
-import { normalizeDoclingCredentials, OFFICIAL_DOCLING_CONFIG } from '../src/utils/doclingConfig'
+import { OFFICIAL_DOCLING_CONFIG } from '../src/utils/doclingConfig'
 import { normalizeDoclingDocument, type ParsedDocument } from '../src/utils/doclingDocument'
 import { nodeSecurityErrors } from '../scripts/lib/runtime-security.mjs'
 import { readBoundedJson } from '../src/utils/serviceSecurity'
@@ -16,7 +15,6 @@ const MAX_PDF_BYTES = 64 * 1024 * 1024
 
 async function requestJson(
   path: string,
-  credentials: DoclingCredentials,
   init: RequestInit,
   request: Request,
 ): Promise<unknown> {
@@ -35,13 +33,10 @@ async function requestJson(
       ...init,
       redirect: 'error',
       signal: controller.signal,
-      headers: {
-        ...(credentials.apiKey ? { 'X-Api-Key': credentials.apiKey } : {}),
-        ...init.headers,
-      },
+      headers: init.headers,
     })
     if (!response.ok) {
-      if ([401, 403].includes(response.status)) throw new Error('Docling 认证失败，请检查服务 API Key')
+      if ([401, 403].includes(response.status)) throw new Error('Docling 官方服务配置异常，请联系 PaperMind 项目维护者')
       throw new Error(`Docling 服务请求失败（HTTP ${response.status}）`)
     }
     try {
@@ -63,11 +58,9 @@ async function requestJson(
 async function convertPdfDocument(
   bytes: Uint8Array,
   fileName: string,
-  value: DoclingCredentials,
   request: Request,
   forSummary: boolean,
 ): Promise<ParsedDocument> {
-  const credentials = normalizeDoclingCredentials(value)
   const conversion = OFFICIAL_DOCLING_CONFIG.conversion
   if (bytes.byteLength > MAX_PDF_BYTES) throw new Error('PDF 超过 Docling 上传大小上限（64 MiB）')
   const body = new FormData()
@@ -91,7 +84,7 @@ async function convertPdfDocument(
     document_timeout: String(OFFICIAL_DOCLING_CONFIG.timeoutSeconds),
   }
   for (const [key, option] of Object.entries(options)) body.append(key, option)
-  const payload = await requestJson('/v1/convert/file', credentials, { method: 'POST', body }, request)
+  const payload = await requestJson('/v1/convert/file', { method: 'POST', body }, request)
   const result: DoclingResponse = payload && typeof payload === 'object' && !Array.isArray(payload)
     ? payload as DoclingResponse
     : {}
@@ -113,27 +106,23 @@ async function convertPdfDocument(
 export async function convertPdf(
   bytes: Uint8Array,
   fileName: string,
-  credentials: DoclingCredentials,
   request: Request = fetch,
 ): Promise<ParsedDocument> {
-  return convertPdfDocument(bytes, fileName, credentials, request, false)
+  return convertPdfDocument(bytes, fileName, request, false)
 }
 
 export async function convertPdfForSummary(
   bytes: Uint8Array,
   fileName: string,
-  credentials: DoclingCredentials,
   request: Request = fetch,
 ): Promise<ParsedDocument> {
-  return convertPdfDocument(bytes, fileName, credentials, request, true)
+  return convertPdfDocument(bytes, fileName, request, true)
 }
 
 export async function testDoclingConnection(
-  value: DoclingCredentials,
   request: Request = fetch,
 ): Promise<string> {
-  const credentials = normalizeDoclingCredentials(value)
-  const schema = await requestJson('/openapi.json', credentials, {}, request) as { paths?: Record<string, { post?: unknown }> }
+  const schema = await requestJson('/openapi.json', {}, request) as { paths?: Record<string, { post?: unknown }> }
   if (!schema?.paths?.['/v1/convert/file']?.post) throw new Error('官方服务没有 Docling /v1/convert/file 转换接口')
   return 'Docling 官方服务连接成功，文档转换接口可用'
 }

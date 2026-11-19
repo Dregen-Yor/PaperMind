@@ -88,6 +88,9 @@ export function initDb() {
   recoverDocumentMigration(migration)
   migrateLocalDocuments(migration)
   db.exec(DOCUMENT_SCHEMA)
+  // Docling authentication is maintained by the official service. Remove the
+  // former user credential so upgrades do not retain an unused local secret.
+  db.prepare("DELETE FROM settings WHERE key = 'docling_config'").run()
   documentFiles = createDocumentFiles(db, documentsRoot)
   documentFiles.recover()
   migrateChatRuns(db)
@@ -369,7 +372,7 @@ export function exportAll(opts: { includeApiKey?: boolean } = {}): DocumentBacku
   const canonicalDocling = getDoclingRepository().exportBackup()
   const canonicalRows = (rows: Array<Record<string, unknown>>) => rows.map(({ paper_id, ...row }) => ({ ...row, document_id: paper_id }))
   const summary = getDocumentSummaryRepository().exportBackup()
-  const settingsRows = db.prepare('SELECT * FROM settings').all() as Array<{ key: string; value: string }>
+  const settingsRows = db.prepare("SELECT * FROM settings WHERE key <> 'docling_config'").all() as Array<{ key: string; value: string }>
   const webQa = getWebQaRepository().exportBackup()
   const settings = opts.includeApiKey ? settingsRows : stripApiKeysFromSettings(settingsRows)
   const backup = normalizeBackupToDocuments({

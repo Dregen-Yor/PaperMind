@@ -1,5 +1,7 @@
 # Official Docling Service Implementation Plan
 
+> Historical plan: user-provided Docling credentials described below were later removed. Current releases use project-maintained authentication and discard legacy `docling_config`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Replace every production Docling local/SSH path with one project-owned HTTPS service contract while leaving ordinary users able to configure only their API Key.

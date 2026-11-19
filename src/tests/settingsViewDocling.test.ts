@@ -12,14 +12,13 @@ vi.mock('../utils/transformersEmbedder', () => ({ createTransformersEmbedder: vi
 describe('official Docling settings', () => {
   beforeEach(() => vi.clearAllMocks())
 
-  it('shows the fixed official service and only submits an API key', async () => {
+  it('shows the fixed official service without user credentials', async () => {
     const pinia = createPinia()
     setActivePinia(pinia)
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/settings', component: SettingsView }] })
     await router.push('/settings')
     const wrapper = mount(SettingsView, { global: { plugins: [pinia, router, ElementPlus] } })
-    const store = useChatStore()
-    const save = vi.spyOn(store, 'setDoclingCredentials')
+    useChatStore()
 
     expect(wrapper.text()).toContain('官方 Docling 文档解析服务')
     expect(wrapper.text()).toContain('https://docling.example.com')
@@ -29,15 +28,13 @@ describe('official Docling settings', () => {
     expect(wrapper.find('[data-test="docling-ocr"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="docling-formula"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="docling-table"]').exists()).toBe(false)
-
-    await wrapper.get('[data-test="docling-api-key"] input').setValue('candidate-key')
-    await wrapper.get('[data-test="docling-save"]').trigger('click')
-    await flushPromises()
-    expect(save).toHaveBeenCalledWith({ apiKey: 'candidate-key' })
+    expect(wrapper.find('[data-test="docling-api-key"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="docling-save"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="docling-settings"]').text()).not.toContain('API Key')
 
     await wrapper.get('[data-test="docling-test"]').trigger('click')
     await flushPromises()
-    expect(window.db.docling.testConnection).toHaveBeenCalledWith({ apiKey: 'candidate-key' })
+    expect(window.db.docling.testConnection).toHaveBeenCalledWith()
     wrapper.unmount()
   })
 })

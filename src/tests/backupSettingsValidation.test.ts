@@ -11,11 +11,11 @@ function backupWith(key: string, value: unknown) {
 }
 
 describe('backup settings validation', () => {
-  it('migrates legacy Docling deployment settings to API-key-only credentials', () => {
+  it('drops legacy Docling credentials during import', () => {
     expect(normalizeSettingForImport({
       key: 'docling_config',
       value: JSON.stringify({ apiKey: ' key ', baseUrl: 'http://127.0.0.1:5001', timeoutSeconds: 600, ocr: false, formula: false }),
-    })).toEqual({ key: 'docling_config', value: JSON.stringify({ apiKey: 'key' }) })
+    })).toBeNull()
   })
   it.each(['', '{', 'undefined', '{"apiKey":"private-backup-secret"'])('rejects malformed JSON without disclosing its content (%j)', value => {
     let message = ''

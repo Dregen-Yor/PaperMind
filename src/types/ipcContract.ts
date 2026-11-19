@@ -1,5 +1,4 @@
 import type { DocumentImportResult, DocumentResourceDescriptor, LocalDocument, DocumentMetadataPatch, KnowledgeBase, Highlight } from './document'
-import type { DoclingCredentials } from './doclingConfig'
 import type { DoclingRecord } from '../utils/doclingDocument'
 import type { PaperAbstractReport } from '../utils/paperAbstract'
 import type { ChatMessageWrite, ChatMessagePatch } from './chatRun'
@@ -51,7 +50,7 @@ export interface DbApi {
     convert: (documentId: string) => Promise<DoclingRecord>
     save: (documentId: string, record: DoclingRecord) => Promise<DoclingRecord>
     readAsset: (id: string) => Promise<string | null>
-    testConnection: (credentials: DoclingCredentials) => Promise<string>
+    testConnection: () => Promise<string>
   }
   abstractCheckpoint: {
     get: (documentId: string, runKey: string, stage: string, position: number) => Promise<string | null>

@@ -128,7 +128,7 @@ PaperAbstractPanel / WebAbstractPanel
   → visualSummary store
   → documentSummary:parse(paper)
   → main reads managed PDF
-  → official config + stored API Key
+  → project-maintained official config
   → HTTPS official Docling conversion
   → document_summary_records + document_summary_assets
   → requestParsedSummary
@@ -181,12 +181,11 @@ TypeScript contract 不替代运行时校验。可信 frame 检查只回答“�
 ## 7. Official Docling Service
 
 ```text
-Settings API Key → SQLite credentials
-PDF parse → official config + credentials → HTTPS official service
+PDF parse → project-maintained official config → HTTPS official service
           → normalized document → cache/summary
 ```
 
-地址、60 秒时限、OCR、公式、表格、布局和图片参数均来自 `config/docling-service.json`，不接受用户覆盖。`https://docling.example.com` 当前是占位地址；不可用时显式失败且不降级。连接测试与转换都禁止重定向，并限制响应大小和并发数。HTML/MHTML 网页材料沿第 4 节的本地解析路径，不发送给 Docling。
+地址、认证、60 秒时限、OCR、公式、表格、布局和图片参数均由项目维护，不接受用户覆盖或凭据。`https://docling.example.com` 当前是占位地址；不可用时显式失败且不降级。连接测试与转换都禁止重定向，并限制响应大小和并发数。HTML/MHTML 网页材料沿第 4 节的本地解析路径，不发送给 Docling。
 
 ## 8. Backup and Restore
 

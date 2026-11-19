@@ -11,7 +11,6 @@ import { captureWebSummaryPdf } from './webSummaryCapture'
 import { convertPdfForSummary, testDoclingConnection } from './doclingClient'
 import { createSummaryParser } from './summaryParsing'
 import { parseHtmlSummary } from './htmlSummary'
-import { DOCLING_SETTINGS_KEY, normalizeDoclingCredentials, parseDoclingCredentials } from '../src/utils/doclingConfig'
 import { backupFileName } from '../src/utils/exportSanitize'
 import { clearPreviewData, previewControllerForSender } from './webPreview'
 import type { IpcHandlers } from '../src/types/ipcContract'
@@ -34,7 +33,6 @@ export function registerIpc() {
   })
   const docling = createDoclingFacade({
     repository: getDoclingRepository(),
-    getCredentials: () => normalizeDoclingCredentials(settingsApi.get(DOCLING_SETTINGS_KEY)),
     readPaper: id => {
       const source = readPdfSource(id, '解析')
       return source ? { bytes: source.bytes, name: source.document.sourceName || 'paper.pdf' } : null
@@ -51,7 +49,6 @@ export function registerIpc() {
       return source ? { base64: source.bytes.toString('base64'), title: source.document.title, name: source.document.sourceName || 'paper.pdf' } : null
     },
     getSnapshot: webQa.getSnapshot,
-    getCredentials: () => normalizeDoclingCredentials(settingsApi.get(DOCLING_SETTINGS_KEY)),
     convertPdf: convertPdfForSummary,
     parseHtml: parseHtmlSummary,
   })
@@ -102,7 +99,7 @@ export function registerIpc() {
     'docling:convert': (_e, id) => docling.convert(requirePdfDocument(id, '解析')),
     'docling:save': (_e, id, record) => docling.save(requirePdfDocument(id, '解析'), record),
     'docling:readAsset': (_e, id) => docling.readAsset(id),
-    'docling:testConnection': (_e, credentials) => testDoclingConnection(parseDoclingCredentials(credentials)),
+    'docling:testConnection': () => testDoclingConnection(),
     'abstractCheckpoint:get': (_e, documentId, runKey, stage, position) => abstractCheckpoint.get(requirePdfDocument(documentId, '摘要', 'read'), runKey, stage, position),
     'abstractCheckpoint:save': (_e, documentId, runKey, stage, position, content) => abstractCheckpoint.save(requirePdfDocument(documentId, '摘要'), runKey, stage, position, content),
     'paperAbstract:get': (_e, documentId) => paperAbstract.get(requirePdfDocument(documentId, '摘要', 'read')),

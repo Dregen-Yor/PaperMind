@@ -106,7 +106,7 @@ visualSummary store
 - BrowserWindow 使用 sandbox、context isolation，关闭 Node integration，并限制导航和新窗口。
 - `ipcSecurity.ts` 只确认调用来自已注册主窗口的可信主 frame；参数运行时校验分布在 IPC handler、repository、备份校验器和服务 URL 校验器中。
 - provider 密钥在本地设置中保存，并因 renderer 直接请求 provider 而对 renderer 可见。
-- Docling 请求由主进程发往项目维护的唯一 HTTPS 地址；普通用户只能提供 API Key，请求禁止重定向。
+- Docling 请求由主进程发往项目维护的唯一 HTTPS 地址；地址和认证均不接受用户配置，请求禁止重定向。
 - 网页内容运行在隔离 preview 窗口中，通过受控快照和缓存接口进入应用数据层。
 - 本地文档按不可信输入处理：DOCX 在导入时由主进程做 ZIP/XML 预检（路径穿越、外部关系、altChunk、DTD/实体、膨胀预算），渲染结果先落在游离节点上净化，再放入阅读器自有的 shadow root；Markdown 禁用原始 HTML，只引用登记在本文档名下的图片。文档里的链接没有原生 `href`，只有无凭据的 HTTPS 地址会经主进程交给系统浏览器。
 - 页面 CSP 的 `connect-src` / `img-src` 只额外放行 `papermind-document:`，这是唯一的本地特权协议。
@@ -115,7 +115,7 @@ visualSummary store
 
 `config/docling-service.json` 是地址、60 秒时限和 OCR/公式/表格解析能力的唯一项目配置。当前 `https://docling.example.com` 是部署前占位地址，预期在正式服务上线前连接失败；失败会显式返回，不会启动 SSH、本地服务、端口探测或降级解析。
 
-普通用户只维护 `docling_config.apiKey`。PDF 和提取出的 OCR、公式、表格材料由主进程发往官方服务；网页 HTML/MHTML 材料仍在本地解析。完整字段和所有权见 [configuration.md](./configuration.md)。
+普通用户不维护 Docling 配置或凭据。PDF 和提取出的 OCR、公式、表格材料由主进程发往官方服务；网页 HTML/MHTML 材料仍在本地解析。完整字段和所有权见 [configuration.md](./configuration.md)。
 
 ## 7. 已知架构债务
 

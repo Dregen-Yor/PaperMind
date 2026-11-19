@@ -99,12 +99,11 @@ describe('Docling materials for document summaries', () => {
 })
 
 describe('Docling summary conversion', () => {
-  const credentials = { apiKey: 'official-key' }
   const response = (status = 'success') => new Response(JSON.stringify({ status, document: { json_content: source() } }))
 
   it('uploads PDFs using the same official parsing contract', async () => {
     const request = vi.fn().mockResolvedValue(response())
-    const document = await convertPdfForSummary(new Uint8Array([37, 80, 68, 70]), 'study.pdf', credentials, request)
+    const document = await convertPdfForSummary(new Uint8Array([37, 80, 68, 70]), 'study.pdf', request)
     const [url, init] = request.mock.calls[0]
     expect(url).toBe('https://docling.example.com/v1/convert/file')
     expect(Object.fromEntries(init.body.entries())).toMatchObject({
@@ -120,14 +119,14 @@ describe('Docling summary conversion', () => {
   })
 
   it('rejects partial conversions instead of generating a purportedly complete summary', async () => {
-    await expect(convertPdfForSummary(new Uint8Array(), 'study.pdf', credentials, vi.fn().mockResolvedValue(response('partial_success')))).rejects.toThrow(/部分.*完整摘要/)
-    expect((await convertPdf(new Uint8Array(), 'study.pdf', credentials, vi.fn().mockResolvedValue(response('partial_success')))).warnings.join()).toContain('部分')
+    await expect(convertPdfForSummary(new Uint8Array(), 'study.pdf', vi.fn().mockResolvedValue(response('partial_success')))).rejects.toThrow(/部分.*完整摘要/)
+    expect((await convertPdf(new Uint8Array(), 'study.pdf', vi.fn().mockResolvedValue(response('partial_success')))).warnings.join()).toContain('部分')
   })
 
   it('rejects oversized uploads and failed summary conversions', async () => {
     const request = vi.fn().mockResolvedValue(response('failure'))
-    await expect(convertPdfForSummary(new Uint8Array(64 * 1024 * 1024 + 1), 'large.pdf', credentials, request)).rejects.toThrow('上传大小上限')
+    await expect(convertPdfForSummary(new Uint8Array(64 * 1024 * 1024 + 1), 'large.pdf', request)).rejects.toThrow('上传大小上限')
     expect(request).not.toHaveBeenCalled()
-    await expect(convertPdfForSummary(new Uint8Array(), 'study.pdf', credentials, request)).rejects.toThrow('解析失败')
+    await expect(convertPdfForSummary(new Uint8Array(), 'study.pdf', request)).rejects.toThrow('解析失败')
   })
 })

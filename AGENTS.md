@@ -105,9 +105,10 @@ the supported runtime.
   renderer because chat and parsed-summary requests are sent directly to the
   configured provider.
 - Docling requests run in the main process and use only the project-maintained
-  HTTPS contract in `config/docling-service.json`. Users may set only an API
-  key; do not add URL, timeout, OCR, formula, table, local-service, or SSH
-  controls. The placeholder endpoint is expected to fail until deployment.
+  HTTPS contract in `config/docling-service.json`. Address, authentication and
+  parser options are not user-configurable; do not add credentials, URL,
+  timeout, OCR, formula, table, local-service, or SSH controls. The placeholder
+  endpoint is expected to fail until deployment.
 - Source files live under the managed `userData/documents/<id>/` directory as
   `source.pdf`, `source.docx`, or `source.md`, with registered Markdown images
   in `resources/`; metadata lives in SQLite. The renderer receives only

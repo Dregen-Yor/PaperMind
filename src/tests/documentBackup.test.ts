@@ -222,18 +222,31 @@ describe('portable document backups', () => {
     expect(JSON.stringify(exportAll())).not.toContain('/old/machine')
   })
 
-  it('preserves settings serialization when API keys are explicitly included', () => {
+  it('never exports obsolete Docling credentials', () => {
     const config = { apiKey: ' private-key ', baseUrl: 'https://legacy.example', ocr: true }
     settingsApi.set('docling_config', config)
-    expect(exportAll({ includeApiKey: true }).settings.find(row => row.key === 'docling_config')?.value).toBe(JSON.stringify(config))
-    expect(JSON.parse(exportAll().settings.find(row => row.key === 'docling_config')!.value)).toEqual({ ...config, apiKey: '' })
+    expect(exportAll({ includeApiKey: true }).settings.some(row => row.key === 'docling_config')).toBe(false)
+    expect(exportAll().settings.some(row => row.key === 'docling_config')).toBe(false)
   })
 
   it('keeps API key stripping and explicit inclusion behavior', () => {
-    settingsApi.set('docling_config', { apiKey: 'private-key' })
     settingsApi.set('huggingface_token', 'private-token')
     expect(JSON.stringify(exportAll())).not.toContain('private-')
-    expect(JSON.stringify(exportAll({ includeApiKey: true }))).toContain('private-key')
     expect(JSON.stringify(exportAll({ includeApiKey: true }))).toContain('private-token')
+  })
+
+  it('drops obsolete Docling credentials restored from an older backup', () => {
+    const saved = exportAll({ includeApiKey: true })
+    saved.settings.push({ key: 'docling_config', value: JSON.stringify({ apiKey: 'legacy-secret' }) })
+    importAll(saved)
+    expect(settingsApi.get('docling_config')).toBeNull()
+    expect(JSON.stringify(exportAll({ includeApiKey: true }))).not.toContain('legacy-secret')
+  })
+
+  it('purges obsolete Docling credentials when an existing database starts', () => {
+    settingsApi.set('docling_config', { apiKey: 'legacy-secret' })
+    expect(settingsApi.get('docling_config')).toEqual({ apiKey: 'legacy-secret' })
+    initDb()
+    expect(settingsApi.get('docling_config')).toBeNull()
   })
 })

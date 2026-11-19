@@ -85,10 +85,10 @@ npm run build
 - 设置页的「论文检索」提供模型状态、索引重建和参考内容上限。默认参考上限 120000 字符，多篇共用；超限会提示调整范围，不截断章节。模型不可用或 PDF 无可用章节时明确报错，不切换旧检索方式。
 - `maxTokens = 0` 表示**不限制**回答长度（OpenAI 兼容端点与 Ollama 不发上限参数；Anthropic 因接口必填会退到兜底值）。
 - 对话中输入 `/abstract` 可生成详细中文图文解读：原文图片/表格截图、关键公式和可跳转页码引用。PDF 解析固定使用 PaperMind 官方 Docling 服务，生成使用当前对话模型；不需要 Hugging Face Token。
-- 官方服务地址当前为部署占位值 `https://docling.example.com`，正式服务上线前连接测试和 PDF 解析会明确失败。普通用户只能在设置页配置可选 API Key，不能修改地址、60 秒时限、OCR、公式、表格、布局或图片参数。
+- 官方服务地址当前为部署占位值 `https://docling.example.com`，正式服务上线前连接测试和 PDF 解析会明确失败。地址、认证、60 秒时限、OCR、公式、表格、布局和图片参数全部由项目维护，普通用户无需配置 Docling 凭据。
 - Docling 模型部署在官方服务器，桌面应用不打包 Python 或模型，也不会启动本地服务、SSH 隧道或备用连接。PDF 会直接通过 HTTPS 上传；原图和解析缓存保存在本地 SQLite，重复摘要复用解析。
 - 具体服务要求与联调步骤见 [Docling 图文摘要验收](docs/testing/docling-abstract.md)。
-- ⚠️ API Key 以明文存于本地 SQLite 的 `settings` 表，纯单机场景可接受；如需加固可改用 Electron `safeStorage`。
+- ⚠️ LLM provider 的 API Key 以明文存于本地 SQLite 的 `settings` 表，纯单机场景可接受；如需加固可改用 Electron `safeStorage`。
 
 ## 数据存储
 

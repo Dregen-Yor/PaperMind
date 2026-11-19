@@ -33,11 +33,11 @@ it.each(['paper', 'web'] as const)('parses %s, generates once, persists source-o
     } },
   }
   const parser = createSummaryParser({
-    repository, getCredentials: () => ({ apiKey: '' }),
+    repository,
     readPaper: () => ({ base64: Buffer.from('%PDF-test').toString('base64'), name: 'paper.pdf', title: 'Paper' }),
     getSnapshot: () => ({ html: `<article><h2 id="results">Full archived evidence</h2><table><tr><td>93.2%</td></tr></table><img alt="Result" src="${png}"></article>`, title: 'Page', finalUrl: 'https://example.org/', capturedAt: 1, contentHash: 'web-hash', byteLength: 100 }),
     parseHtml: parseHtmlSummary,
-    convertPdf: (bytes, name, settings) => convertPdfForSummary(bytes, name, settings, async (_url, init) => {
+    convertPdf: (bytes, name) => convertPdfForSummary(bytes, name, async (_url, init) => {
       uploads++
       expect((init!.body as FormData).get('layout_preset')).toBe('layout_heron_default')
       return new Response(JSON.stringify(doclingResponse), { headers: { 'Content-Type': 'application/json' } })

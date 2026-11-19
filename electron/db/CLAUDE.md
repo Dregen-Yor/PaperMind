@@ -132,8 +132,8 @@ byte budget, and DOCX preflight), stages document directories, replaces
 supported domain records, and imports repository-owned backups. Version-1
 paper backups are normalized to documents with their IDs preserved; the
 legacy format is never written.
-Legacy `docling_config` rows are normalized during import to keep only a
-trimmed `apiKey`; deployment and parser fields are intentionally discarded.
+Legacy `docling_config` rows are discarded during startup and backup import;
+Docling authentication is maintained by the official service deployment.
 
 ## Serialization and Contracts
 
