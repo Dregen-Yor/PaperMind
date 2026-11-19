@@ -14,14 +14,44 @@ const supported = {
 const prebuiltNodeOptions = '--import=data:text/javascript,process.env.SHARP_IGNORE_GLOBAL_LIBVIPS%3D%271%27%3Bdelete%20process.env.npm_config_build_from_source'
 const validNpmrc = `engine-strict=true\nsave-exact=true\nomit-lockfile-registry-resolved=true\ninclude=optional\nnode-options=${prebuiltNodeOptions}\n`
 
-test('accepts the exact toolchain on a supported platform', () => {
+test('accepts the baseline in supported and exact modes', () => {
   assert.deepEqual(toolchainErrors(supported), [])
+  assert.deepEqual(toolchainErrors(supported, { exact: true }), [])
 })
 
-test('reports exact expected and actual toolchain versions', () => {
-  const errors = toolchainErrors({ ...supported, node: '24.22.2', npm: '11.0.0' })
-  assert.ok(errors.some(error => error.includes('expected=24.22.1') && error.includes('actual=24.22.2')))
-  assert.ok(errors.some(error => error.includes('expected=10.9.4') && error.includes('actual=11.0.0')))
+test('accepts later Node 24 and npm 11 only in supported mode', () => {
+  const compatible = { ...supported, node: '24.23.0', npm: '11.19.1' }
+  assert.deepEqual(toolchainErrors(compatible), [])
+  const errors = toolchainErrors(compatible, { exact: true })
+  assert.ok(errors.some(error => error.includes('expected=24.22.1') && error.includes('actual=24.23.0')))
+  assert.ok(errors.some(error => error.includes('expected=10.9.4') && error.includes('actual=11.19.1')))
+})
+
+test('rejects versions outside the supported local range', () => {
+  for (const node of [
+    '24.22.0',
+    '25.0.0',
+    '24.22.1-rc.1',
+    '24.22',
+    '024.22.1',
+    '24.022.1',
+    '24.22.01',
+    'garbage',
+  ]) {
+    assert.ok(toolchainErrors({ ...supported, node }).some(error => error.includes('Node.js')))
+  }
+  for (const npm of [
+    '10.9.3',
+    '12.0.0',
+    '10.9.4-rc.1',
+    '11',
+    '010.9.4',
+    '10.09.4',
+    '10.9.04',
+    'garbage',
+  ]) {
+    assert.ok(toolchainErrors({ ...supported, npm }).some(error => error.includes('npm')))
+  }
 })
 
 test('rejects unsupported platforms and Linux glibc below 2.34', () => {
@@ -36,7 +66,7 @@ test('Windows 10 x64 is best-effort instead of a hard platform failure', () => {
 
 const validManifest = {
   packageManager: 'npm@10.9.4',
-  engines: { node: '24.22.1', npm: '10.9.4' },
+  engines: { node: '>=24.22.1 <25', npm: '>=10.9.4 <12' },
   dependencies: { sharp: '0.34.5', 'better-sqlite3': '13.0.3', 'docx-preview': '0.4.1', jszip: '3.10.1' },
   devDependencies: { electron: '44.11.3' },
   scripts: { postinstall: 'node scripts/prepare-install.mjs' },
@@ -48,6 +78,7 @@ const validLock = {
     '': {
       dependencies: { sharp: '0.34.5', 'better-sqlite3': '13.0.3', 'docx-preview': '0.4.1', jszip: '3.10.1' },
       devDependencies: { electron: '44.11.3' },
+      engines: { node: '>=24.22.1 <25', npm: '>=10.9.4 <12' },
     },
     'node_modules/better-sqlite3': {
       version: '13.0.3',
@@ -76,6 +107,18 @@ test('accepts an exact registry-neutral manifest and lock', () => {
     nvmrc: '24.22.1\n',
     npmrc: validNpmrc,
   }), [])
+})
+
+test('requires supported engine ranges in the manifest and lock root', () => {
+  const manifest = structuredClone(validManifest)
+  manifest.engines.node = '>=24 <25'
+  const manifestErrorsResult = manifestErrors({ manifest, lock: validLock, nvmrc: '24.22.1', npmrc: validNpmrc })
+  assert.ok(manifestErrorsResult.some(error => error.includes('engines.node mismatch')))
+
+  const lock = structuredClone(validLock)
+  lock.packages[''].engines.npm = '>=10 <12'
+  const lockErrorsResult = manifestErrors({ manifest: validManifest, lock, nvmrc: '24.22.1', npmrc: validNpmrc })
+  assert.ok(lockErrorsResult.some(error => error.includes('lock root engines.npm mismatch')))
 })
 
 test('requires the npm lifecycle policy that disables native source-build selection', () => {

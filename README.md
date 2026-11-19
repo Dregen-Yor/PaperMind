@@ -39,11 +39,16 @@ PaperMind 是一个跑在你电脑上的论文阅读工作台：左侧读文档�
 
 ## 快速开始
 
-**前置依赖**：Node.js `24.22.1` 与 npm `10.9.4`，版本必须完全一致。
+**本地开发兼容范围**：Node.js `>=24.22.1 <25` 与 npm `>=10.9.4 <12`。已经安装兼容版本（Node 24、npm 10 或 11）的用户无需替换全局工具链。
+
+**可复现基线**：Node.js `24.22.1` 与 npm `10.9.4`。`.nvmrc`、CI、发布构建以及 lockfile 维护使用这组精确版本。若当前版本不在兼容范围内，请使用能读取 `.nvmrc` 的版本管理器切换；仓库不会静默安装或替换系统 Node/npm。
 
 ```bash
 git clone <repository-url>
 cd PaperMind
+node --version
+npm --version
+npm run verify:toolchain
 npm ci
 npm run dev
 ```
@@ -127,9 +132,10 @@ PaperMind/
 
 ### 维护者升级依赖
 
-只有维护者有意升级依赖时才执行第一行；普通用户不能用它代替 `npm ci`。
+维护者修改依赖或重新生成 `package-lock.json` 前，必须先切换到精确基线并通过精确校验。只有有意升级依赖时才执行下方升级命令；普通用户不能用它代替 `npm ci`。
 
 ```bash
+npm run verify:toolchain:exact
 npm install --save-exact <package>@<explicit-version>
 npm ci
 npm run verify:install

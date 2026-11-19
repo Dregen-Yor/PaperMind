@@ -66,18 +66,22 @@ enforcement; add a direct-handler test in
 
 ## Build, Test, and Development Commands
 
-The supported toolchain is Node `24.22.1` and npm `10.9.4`, as pinned by `.nvmrc`,
-`package.json`, and the runtime gate.
+Ordinary development supports Node `>=24.22.1 <25` and npm `>=10.9.4 <12`.
+The reproducible baseline for `.nvmrc`, lockfile maintenance, CI, and release is
+Node `24.22.1` with npm `10.9.4`.
 
 - `npm ci` installs the exact locked dependency graph and prepares the verified
   Electron/native runtime.
+- `npm run verify:toolchain` checks the supported local range;
+  `npm run verify:toolchain:exact` checks the reproducible baseline.
 - `npm run dev` starts Vite and Electron.
 - `npm run typecheck` runs strict Vue/TypeScript checks.
 - `npm test` runs Vitest and script-level checks.
 - `npm run build` checks icons, type-checks, bundles, and creates installers.
 - `npm run bench` and `npm run bench:product` run evaluation CLIs.
 
-Do not bypass `scripts/check-runtime.mjs` to make an unsupported runtime pass.
+Do not bypass the toolchain or `scripts/check-runtime.mjs` gates to make an
+unsupported runtime pass.
 
 ## Coding and Testing Conventions
 

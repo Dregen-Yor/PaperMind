@@ -39,7 +39,7 @@ jobs:
         run: |
           node --version
           npm --version
-          npm run verify:toolchain
+          npm run verify:toolchain:exact
 
       - name: Install dependencies
         run: npm ci
@@ -63,3 +63,35 @@ jobs:
 
       - name: Build renderer, main and preload sources
         run: npm run build:source
+
+  toolchain-compat:
+    name: Latest Node 24 compatibility
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          check-latest: true
+          cache: npm
+
+      - name: Show supported toolchain
+        run: |
+          node --version
+          npm --version
+          npm run verify:toolchain
+
+      - name: Install dependencies with bundled npm
+        run: npm ci
+
+      - name: Verify native dependencies
+        run: npm run verify:install
+
+      - name: Type-check supported toolchain
+        run: npm run typecheck
+
+      - name: Test supported toolchain
+        run: npm test

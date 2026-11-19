@@ -104,9 +104,12 @@ active unified-summary path.
 
 ## Commands
 
-Use Node `24.22.1` and npm `10.9.4`.
+Ordinary development supports Node `>=24.22.1 <25` and npm `>=10.9.4 <12`.
+The reproducible baseline for `.nvmrc`, lockfile maintenance, CI, and release
+is Node `24.22.1` with npm `10.9.4`.
 
 ```bash
+npm run verify:toolchain
 npm ci
 npm run dev
 npm run typecheck

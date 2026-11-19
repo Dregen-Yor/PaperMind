@@ -6,8 +6,8 @@
   "main": "dist-electron/main.js",
   "packageManager": "npm@10.9.4",
   "engines": {
-    "node": "24.22.1",
-    "npm": "10.9.4"
+    "node": ">=24.22.1 <25",
+    "npm": ">=10.9.4 <12"
   },
   "scripts": {
     "dev": "node scripts/dev.mjs",
@@ -27,6 +27,7 @@
     "bench:product": "tsx bench/src/productCli.ts",
     "bench:trees": "tsx bench/src/treeInspectCli.ts",
     "verify:toolchain": "node scripts/verify-toolchain.mjs",
+    "verify:toolchain:exact": "node scripts/verify-toolchain.mjs --exact",
     "verify:manifest": "node scripts/verify-manifest.mjs",
     "verify:native": "node scripts/verify-native.mjs",
     "verify:install": "npm run verify:toolchain && npm run verify:manifest && npm run verify:native",
