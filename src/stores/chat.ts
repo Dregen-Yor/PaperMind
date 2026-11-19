@@ -46,6 +46,18 @@ export interface LLMProfile {
   systemPrompt: string
 }
 
+/** 「连通性测试 / 获取模型列表」共用的探测结果（配置弹窗直接渲染 message）。 */
+export interface LlmProbeResult {
+  /** 服务器可达且认证通过 */
+  ok: boolean
+  /** 服务器有 HTTP 响应（404 这类「可达但无模型列表接口」也算可达） */
+  reachable: boolean
+  /** 提供模型列表时的模型 id/name 列表，否则为空 */
+  models: string[]
+  /** 面向用户的中文结果 */
+  message: string
+}
+
 export type { Message, Conversation } from '../types/chat'
 
 interface ActiveChatRun {
@@ -634,6 +646,46 @@ export const useChatStore = defineStore('chat', () => {
     signal?: AbortSignal,
   ): Promise<string> {
     return (await requestCompletion(messages, profileOrId, { signal })).content
+  }
+
+  /**
+   * 探测 provider 连通性并尽量拉取模型列表（配置弹窗的「测试连接」「获取模型列表」共用）。
+   * 不走对话请求、不消耗 token；超时/安全校验复用 requestWithTimeout。
+   */
+  async function probeLlmProvider(
+    input: { provider: LLMProfile['provider']; baseUrl: string; apiKey: string },
+  ): Promise<LlmProbeResult> {
+    const base = input.baseUrl.trim().replace(/\/+$/, '')
+    const url = input.provider === 'ollama' ? `${base}/api/tags`
+      : input.provider === 'anthropic' ? `${base}/v1/models`
+      : `${base}/models`
+    const headers: Record<string, string> = input.provider === 'anthropic'
+      ? { 'x-api-key': input.apiKey.trim(), 'anthropic-version': '2023-06-01' }
+      : input.provider === 'openai'
+        ? { Authorization: `Bearer ${input.apiKey.trim()}` }
+        : {}
+    try {
+      const res = await requestWithTimeout(url, { method: 'GET', headers }, LLM_REQUEST_TIMEOUT_MS)
+      if (res.ok) {
+        const data = await readBoundedJson(res)
+        const raw = input.provider === 'ollama' ? data.models : data.data
+        const ids = (Array.isArray(raw) ? raw : [])
+          .map((entry: { id?: unknown; name?: unknown }) => input.provider === 'ollama' ? entry.name : entry.id)
+          .filter((id): id is string => typeof id === 'string' && id.trim() !== '')
+        const models = [...new Set(ids)].sort((a, b) => a.localeCompare(b))
+        return { ok: true, reachable: true, models, message: `连接成功，可用模型 ${models.length} 个` }
+      }
+      if (res.status === 401 || res.status === 403) {
+        return { ok: false, reachable: true, models: [], message: `API Key 无效或无权限 (${res.status})` }
+      }
+      if (res.status === 404) {
+        return { ok: false, reachable: true, models: [], message: '服务可达，但未提供模型列表接口，可手动输入模型名' }
+      }
+      return { ok: false, reachable: true, models: [], message: `LLM 请求失败 (${res.status})：${await readErrorBody(res)}` }
+    }
+    catch (error) {
+      return { ok: false, reachable: false, models: [], message: error instanceof Error ? error.message : String(error) }
+    }
   }
 
   // ---------- E-k5 model and indexes ----------
@@ -1509,7 +1561,7 @@ export const useChatStore = defineStore('chat', () => {
     loaded, indexingPapers, indexedPapers, abstractToken, abstractProgress, paperAbstractStates,
     treeEnabled, treeReadyPapers, treeIndexingPapers,
     init,
-    addProfile, updateProfile, removeProfile,
+    addProfile, updateProfile, removeProfile, probeLlmProvider,
     setChatProfileId, setIndexProfileId, setAbstractToken, setTreeEnabled,
     newConversation, addMessage, updateMessage, removeConversation, discardEmptyConversation, syncDocumentIds, autoTitleConversation,
     sendMessage, retryMessage, continueMessage, stopConversationRun, generatePaperAbstract, stopPaperAbstract, requestCompletion,

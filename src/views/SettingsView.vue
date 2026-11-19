@@ -14,7 +14,7 @@
             <h3>模型配置</h3>
             <p class="card-desc">配置用于论文问答的模型，随时切换使用。</p>
           </div>
-          <el-button type="primary" size="small" @click="openNew">
+          <el-button data-test="add-profile" type="primary" size="small" @click="openNew">
             <el-icon><Plus /></el-icon> 新增配置
           </el-button>
         </div>
@@ -172,7 +172,35 @@
         </el-form-item>
 
         <el-form-item label="模型名称">
-          <el-input v-model="form.model" autocomplete="off" spellcheck="false" placeholder="gpt-4o / claude-3-5-sonnet / llama3…" />
+          <div class="model-row">
+            <el-select
+              v-if="modelOptions.length"
+              v-model="form.model"
+              data-test="model-select"
+              filterable allow-create default-first-option
+              style="flex:1"
+            >
+              <el-option v-for="m in modelOptions" :key="m" :label="m" :value="m" />
+            </el-select>
+            <el-input
+              v-else
+              v-model="form.model"
+              data-test="model-input"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="gpt-4o / claude-3-5-sonnet / llama3…"
+            />
+            <el-button data-test="fetch-models" :loading="probingModels" @click="fetchModels">
+              {{ modelOptions.length ? '刷新列表' : '获取模型列表' }}
+            </el-button>
+            <button
+              v-if="modelOptions.length"
+              type="button"
+              class="manual-model-link"
+              data-test="manual-model"
+              @click="modelOptions = []"
+            >手动输入</button>
+          </div>
         </el-form-item>
 
         <el-form-item label="API 地址">
@@ -183,59 +211,68 @@
           <el-input v-model="form.apiKey" type="password" show-password autocomplete="off" spellcheck="false" placeholder="sk-…" />
         </el-form-item>
 
-        <div class="form-row-two">
-          <el-form-item label="Temperature">
-            <div class="slider-row">
-              <el-slider v-model="form.temperature" :min="0" :max="2" :step="0.1" style="flex:1" />
-              <span class="slider-val tabular-nums">{{ form.temperature }}</span>
-            </div>
-          </el-form-item>
+        <el-collapse class="advanced-collapse" data-test="advanced-collapse">
+          <el-collapse-item title="高级配置" name="advanced">
+            <el-form-item label="Temperature">
+              <div class="slider-row">
+                <el-slider v-model="form.temperature" :min="0" :max="2" :step="0.1" style="flex:1" />
+                <span class="slider-val tabular-nums">{{ form.temperature }}</span>
+              </div>
+            </el-form-item>
 
-          <el-form-item label="Max Tokens">
-            <div class="slider-row">
-              <el-slider
-                :model-value="form.maxTokens || CAPPED_MAX_TOKENS_DEFAULT"
-                @update:model-value="form.maxTokens = $event"
-                :min="256" :max="MAX_TOKENS_LIMIT" :step="256"
-                :disabled="unlimitedTokens"
-                style="flex:1"
-              />
-              <span class="slider-val tabular-nums">{{ unlimitedTokens ? '不限制' : form.maxTokens }}</span>
-            </div>
-            <div class="slider-row unlimited-row">
-              <el-switch v-model="unlimitedTokens" size="small" />
-              <span class="slider-hint">{{ unlimitedHint }}</span>
-            </div>
-          </el-form-item>
-        </div>
+            <el-form-item label="Max Tokens">
+              <el-select v-model="form.maxTokens" data-test="max-tokens-select" style="width:100%">
+                <el-option v-for="opt in maxTokensOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
+              </el-select>
+              <p
+                v-if="form.provider === 'anthropic' && form.maxTokens === UNLIMITED_MAX_TOKENS"
+                class="slider-hint"
+              >{{ ANTHROPIC_UNLIMITED_HINT }}</p>
+            </el-form-item>
 
-        <el-form-item label="Top-K（0 = 不限制）">
-          <div class="slider-row">
-            <el-slider v-model="form.topK" :min="0" :max="100" :step="1" style="flex:1" />
-            <span class="slider-val tabular-nums">{{ form.topK === 0 ? '—' : form.topK }}</span>
-          </div>
-        </el-form-item>
+            <el-form-item label="Top-K（0 = 不限制）">
+              <div class="slider-row">
+                <el-slider v-model="form.topK" :min="0" :max="100" :step="1" style="flex:1" />
+                <span class="slider-val tabular-nums">{{ form.topK === 0 ? '—' : form.topK }}</span>
+              </div>
+            </el-form-item>
 
-        <el-form-item label="系统提示词">
-          <el-input v-model="form.systemPrompt" type="textarea" :rows="5" resize="none" />
-        </el-form-item>
+            <el-form-item label="系统提示词">
+              <el-input v-model="form.systemPrompt" type="textarea" :rows="5" resize="none" />
+            </el-form-item>
 
-        <el-form-item label="提示词模板（点击填入）">
-          <div class="template-chips">
-            <button
-              v-for="t in PROMPT_TEMPLATES"
-              :key="t.name"
-              type="button"
-              class="template-chip"
-              @click="form.systemPrompt = t.prompt"
-            >{{ t.name }}</button>
-          </div>
-        </el-form-item>
+            <el-form-item label="提示词模板（点击填入）">
+              <div class="template-chips">
+                <button
+                  v-for="t in PROMPT_TEMPLATES"
+                  :key="t.name"
+                  type="button"
+                  class="template-chip"
+                  @click="form.systemPrompt = t.prompt"
+                >{{ t.name }}</button>
+              </div>
+            </el-form-item>
+          </el-collapse-item>
+        </el-collapse>
       </el-form>
 
       <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :disabled="!form.name || !form.model" @click="saveProfile">保存</el-button>
+        <div class="dialog-footer">
+          <div class="probe-area">
+            <el-button data-test="probe-connection" :loading="probingConnection" @click="testConnection">测试连接</el-button>
+            <span
+              v-if="probeMessage"
+              data-test="probe-result"
+              class="probe-result"
+              :class="probeOk ? 'probe-ok' : 'probe-fail'"
+              role="status"
+            >{{ probeMessage }}</span>
+          </div>
+          <div class="footer-actions">
+            <el-button @click="dialogVisible = false">取消</el-button>
+            <el-button type="primary" :disabled="!form.name || !form.model" @click="saveProfile">保存</el-button>
+          </div>
+        </div>
       </template>
     </el-dialog>
   </div>
@@ -248,7 +285,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
 import {
   useChatStore, PROMPT_TEMPLATES,
-  UNLIMITED_MAX_TOKENS, CAPPED_MAX_TOKENS_DEFAULT, MAX_TOKENS_LIMIT,
+  UNLIMITED_MAX_TOKENS, CAPPED_MAX_TOKENS_DEFAULT,
   type LLMProfile,
 } from '../stores/chat'
 import { storeToRefs } from 'pinia'
@@ -323,40 +360,78 @@ onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', warnBeforeUnload)
 })
 
-/** 关掉「不限制」时用来还原的上限：本次编辑里用户设过的最后一个有限值。 */
-const lastCappedTokens = ref<number | null>(null)
-
-/** 「不限制」开关与 maxTokens 的双向映射：0 = 不限制，关掉开关回到用户上次设过的有限上限。 */
-const unlimitedTokens = computed({
-  get: () => form.maxTokens === UNLIMITED_MAX_TOKENS,
-  set: (unlimited: boolean) => {
-    if (unlimited) {
-      if (form.maxTokens > UNLIMITED_MAX_TOKENS) lastCappedTokens.value = form.maxTokens
-      form.maxTokens = UNLIMITED_MAX_TOKENS
-      return
-    }
-    form.maxTokens = lastCappedTokens.value ?? CAPPED_MAX_TOKENS_DEFAULT
-  },
+/** Max Tokens 预设档位；旧滑块/备份导入的非预设值会作为「自定义」原样展示，不悄悄改数据。 */
+const MAX_TOKENS_PRESETS = [4096, 8192, 16384]
+const maxTokensOptions = computed(() => {
+  const options = [
+    { label: '不设置上限', value: UNLIMITED_MAX_TOKENS },
+    ...MAX_TOKENS_PRESETS.map(value => ({ label: String(value), value })),
+  ]
+  if (form.maxTokens > UNLIMITED_MAX_TOKENS && !MAX_TOKENS_PRESETS.includes(form.maxTokens)) {
+    options.push({ label: `自定义（${form.maxTokens}）`, value: form.maxTokens })
+  }
+  return options
 })
 
-/** Anthropic 的 max_tokens 必填，不能真的「什么都不发」，提示里要说清楚。 */
-const unlimitedHint = computed(() => form.provider === 'anthropic'
-  ? `Anthropic 的 max_tokens 必填，按 ${CAPPED_MAX_TOKENS_DEFAULT} 发送（老模型上限更低时自动降级）`
-  : '不向上游发送输出上限，由模型自身决定')
+/** Anthropic 的 max_tokens 必填，选「不设置上限」时按兜底上限发送，提示里要说清楚。 */
+const ANTHROPIC_UNLIMITED_HINT =
+  `Anthropic 的 max_tokens 必填，按 ${CAPPED_MAX_TOKENS_DEFAULT} 发送（老模型上限更低时自动降级）`
+
+// ── 连通性探测 / 模型列表 ──
+const probingModels = ref(false)
+const probingConnection = ref(false)
+const modelOptions = ref<string[]>([])
+const probeMessage = ref('')
+const probeOk = ref(false)
+
+// 服务端点变了，旧列表和旧结论都不可靠
+watch([() => form.provider, () => form.baseUrl], () => {
+  modelOptions.value = []
+  probeMessage.value = ''
+  probeOk.value = false
+})
+
+async function fetchModels() {
+  probingModels.value = true
+  try {
+    const result = await chatStore.probeLlmProvider({ provider: form.provider, baseUrl: form.baseUrl, apiKey: form.apiKey })
+    probeOk.value = result.ok
+    probeMessage.value = result.message
+    if (result.models.length) modelOptions.value = result.models
+    else ElMessage.warning(result.message)
+  }
+  finally { probingModels.value = false }
+}
+
+async function testConnection() {
+  probingConnection.value = true
+  try {
+    const result = await chatStore.probeLlmProvider({ provider: form.provider, baseUrl: form.baseUrl, apiKey: form.apiKey })
+    probeOk.value = result.ok
+    probeMessage.value = result.message
+  }
+  finally { probingConnection.value = false }
+}
+
+function resetProbeState() {
+  modelOptions.value = []
+  probeMessage.value = ''
+  probeOk.value = false
+}
 
 function openNew() {
   editingId.value = null
-  lastCappedTokens.value = null
   Object.assign(form, EMPTY_FORM())
   formBaseline.value = JSON.stringify(form)
+  resetProbeState()
   dialogVisible.value = true
 }
 
 function openEdit(p: LLMProfile) {
   editingId.value = p.id
-  lastCappedTokens.value = null
   Object.assign(form, { ...p })
   formBaseline.value = JSON.stringify(form)
+  resetProbeState()
   dialogVisible.value = true
 }
 
@@ -644,8 +719,30 @@ async function clearData() {
 }
 .slider-row { display: flex; align-items: center; gap: 10px; width: 100%; }
 .slider-val { font-size: 12px; color: var(--accent); min-width: 32px; text-align: right; }
-.unlimited-row { margin-top: 2px; }
-.slider-hint { font-size: 12px; color: var(--text-muted); }
+.slider-hint { font-size: 12px; color: var(--text-muted); margin: 4px 0 0; }
+
+.model-row { display: flex; align-items: center; gap: 8px; width: 100%; }
+.manual-model-link {
+  flex-shrink: 0;
+  font-size: 12px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+}
+.manual-model-link:hover { color: var(--accent); text-decoration: underline; }
+
+.advanced-collapse { margin-top: 2px; border-top: 1px solid var(--border); border-bottom: none; }
+
+.dialog-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; width: 100%; }
+.probe-area { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+.probe-result { font-size: 12px; line-height: 1.4; min-width: 0; overflow-wrap: anywhere; }
+.probe-ok { color: var(--el-color-success); }
+.probe-fail { color: var(--el-color-danger); }
+.footer-actions { display: flex; gap: 8px; flex-shrink: 0; }
 
 .template-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .template-chip {

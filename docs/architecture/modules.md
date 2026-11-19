@@ -52,7 +52,7 @@ DOCX 与 Markdown 适配器声明目录、搜索、选区和阅读样式四项�
 |---|---|
 | `document.ts` | 全格式本地文档与知识库、元数据变更；`pdfDocuments` 是供问答/摘要入口使用的 PDF 子集；`requirePdfDocument` 在 renderer 侧复查原生类型 |
 | `highlight.ts` | 按文档缓存的 PDF 高亮与笔记，读写前复查文档类型 |
-| `chat.ts` | profile/provider、会话 run、E-k5、生成和 `/abstract` |
+| `chat.ts` | profile/provider（含连通性探测与模型列表拉取）、会话 run、E-k5、生成和 `/abstract` |
 | `chatDrafts.ts` | 按会话保存草稿和外部上下文 |
 | `libraryImport.ts` | 批量导入队列和进度 |
 | `libraryWorkspace.ts` | Library 页面选择、搜索、排序和移动/删除状态 |
