@@ -180,7 +180,18 @@
               filterable allow-create default-first-option
               style="flex:1"
             >
-              <el-option v-for="m in modelOptions" :key="m" :label="m" :value="m" />
+              <template #label="{ label }">
+                <span class="model-option">
+                  <img v-if="iconFor(label)" class="model-option-icon" :src="iconFor(label)" alt="" />
+                  <span>{{ label }}</span>
+                </span>
+              </template>
+              <el-option v-for="m in modelOptions" :key="m" :label="m" :value="m">
+                <span class="model-option">
+                  <img v-if="iconFor(m)" class="model-option-icon" :src="iconFor(m)" alt="" />
+                  <span>{{ m }}</span>
+                </span>
+              </el-option>
             </el-select>
             <el-input
               v-else
@@ -291,6 +302,7 @@ import {
 import { storeToRefs } from 'pinia'
 import { useDocumentStore } from '../stores/document'
 import { previewBackup, type BackupPreview } from '../utils/backupPreview'
+import { modelIconUrl } from '../utils/modelIcons'
 import { OFFICIAL_DOCLING_CONFIG } from '../utils/doclingConfig'
 
 const paperMindMark = new URL('../../assets/brand/papermind-mark.svg', import.meta.url).href
@@ -390,6 +402,11 @@ watch([() => form.provider, () => form.baseUrl], () => {
   probeMessage.value = ''
   probeOk.value = false
 })
+
+/** 下拉/选中态的模型图标：按当前表单的提供商与地址匹配。 */
+function iconFor(model: string): string {
+  return modelIconUrl(form.provider, model, form.baseUrl)
+}
 
 async function fetchModels() {
   probingModels.value = true
@@ -722,6 +739,8 @@ async function clearData() {
 .slider-hint { font-size: 12px; color: var(--text-muted); margin: 4px 0 0; }
 
 .model-row { display: flex; align-items: center; gap: 8px; width: 100%; }
+.model-option { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.model-option-icon { width: 16px; height: 16px; flex-shrink: 0; display: block; }
 .manual-model-link {
   flex-shrink: 0;
   font-size: 12px;

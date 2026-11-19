@@ -106,6 +106,37 @@ describe('profile quick setup dialog', () => {
     wrapper.unmount()
   })
 
+  it('下拉选项与选中态按模型名渲染厂商图标', async () => {
+    const wrapper = await mountSettings()
+    await openDialog(wrapper)
+
+    // 换成无域名匹配的地址，避免 OpenAI 默认地址的兜底图标干扰「无图标」断言
+    await wrapper.find('input[type="url"]').setValue('https://relay.example.com')
+    await flushPromises()
+
+    global.fetch = vi.fn().mockResolvedValue(jsonResponse(200, {
+      data: [{ id: 'deepseek-flash' }, { id: 'gpt-4o' }, { id: 'totally-unknown-model' }],
+    }))
+    await wrapper.get('[data-test="fetch-models"]').trigger('click')
+    await flushPromises()
+
+    const options = findSelect(wrapper, 'model-select')!.findAllComponents({ name: 'ElOption' })
+    expect(options).toHaveLength(3)
+    // 图标 SVG 被 Vite 内联为 data URL，通过 <title> 品牌名断言
+    expect(decodeURIComponent(options[0].html())).toContain('DeepSeek')
+    expect(decodeURIComponent(options[1].html())).toContain('OpenAI')
+    expect(options[2].html()).not.toContain('model-option-icon')
+
+    // 选中态（输入框内显示）也带图标
+    findSelect(wrapper, 'model-select')!.vm.$emit('update:modelValue', 'deepseek-flash')
+    await flushPromises()
+    const selectedLabel = findSelect(wrapper, 'model-select')!.find('.model-option')
+    expect(selectedLabel.exists()).toBe(true)
+    expect(selectedLabel.find('img.model-option-icon').exists()).toBe(true)
+    expect(decodeURIComponent(selectedLabel.html())).toContain('DeepSeek')
+    wrapper.unmount()
+  })
+
   it('「手动输入」链接切回自由输入框', async () => {
     const wrapper = await mountSettings()
     await openDialog(wrapper)
