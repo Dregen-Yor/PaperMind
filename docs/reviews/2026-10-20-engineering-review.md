@@ -382,7 +382,7 @@ electron/paperProtocol.ts:29；electron/db/index.ts:182、378；electron/ipc.ts:
 
 历史基线的 electron/doclingClient.ts、已删除的 doclingTunnel.ts 与当时 README 配置说明
 
-本报告基线中的 Docling 默认 loopback 端点会启动固定私人 SSH 转发。后续官方服务重构已经删除该模式、自定义地址与本地连接，只保留项目维护的 HTTPS 服务和用户 API Key。API Key 明文 SQLite 仍是已披露取舍，可按产品威胁模型采用 safeStorage；本次没有将其上升为已利用漏洞。
+本报告基线中的 Docling 默认 loopback 端点会启动固定私人 SSH 转发。后续官方服务重构已经删除该模式、自定义地址与本地连接，只保留项目维护的 HTTPS 服务；当前版本也不再接受用户 Docling API Key，并会清理旧本地凭据。LLM provider API Key 的本地明文存储仍是单独的已披露取舍。
 
 ### R07　模型与上下文策略缺少真实语料验证
 

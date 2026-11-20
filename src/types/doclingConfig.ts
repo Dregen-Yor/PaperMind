@@ -1,7 +1,3 @@
-export interface DoclingCredentials {
-  apiKey: string
-}
-
 export interface OfficialDoclingConfig {
   schemaVersion: 1
   baseUrl: string

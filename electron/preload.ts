@@ -52,7 +52,7 @@ const db: DbApi = {
     convert: (documentId: string) => invoke('docling:convert', documentId),
     save: (documentId, record) => invoke('docling:save', documentId, record),
     readAsset: (id: string) => invoke('docling:readAsset', id),
-    testConnection: credentials => invoke('docling:testConnection', credentials),
+    testConnection: () => invoke('docling:testConnection'),
   },
   abstractCheckpoint: {
     get: (documentId: string, runKey: string, stage: string, position: number) => invoke('abstractCheckpoint:get', documentId, runKey, stage, position),

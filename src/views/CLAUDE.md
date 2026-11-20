@@ -65,7 +65,7 @@ The settings page manages:
 
 - OpenAI, Anthropic, and Ollama profiles;
 - active chat/index profiles and E-k5 context budget/rebuild;
-- the official Docling service address as read-only context and an API Key field;
+- the official Docling service address as read-only context and a connection test;
 - default-redacted backup export, restore preview, and clear-data actions.
 
 It does not expose the legacy semantic-tree controls or Hugging Face summary

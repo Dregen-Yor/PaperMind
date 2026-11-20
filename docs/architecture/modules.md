@@ -13,7 +13,7 @@
 | `DocumentReaderView.vue` | `/library/:documentId` | 文档加载/补回、共享阅读壳、三个格式适配器的注册、PDF 批注/问答/摘要扩展 |
 | `WebPreviewView.vue` | `/web-preview` | 隔离实时网页预览、页面记录、问答和历史摘要 |
 | `ChatView.vue` | `/chat` | 通用对话与外部上下文 |
-| `SettingsView.vue` | `/settings` | provider、官方 Docling API Key 和数据设置 |
+| `SettingsView.vue` | `/settings` | provider、只读的官方 Docling 服务状态和数据设置 |
 
 `/` 重定向到 `/library`，不存在单独的 Home 页面。路由使用 hash
 history；`LibraryView` 静态导入，其余页面懒加载。

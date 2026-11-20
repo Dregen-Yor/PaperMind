@@ -85,24 +85,16 @@
         </div>
       </section>
 
-      <section class="settings-card">
+      <section class="settings-card" data-test="docling-settings">
         <h3>官方 Docling 文档解析服务</h3>
-        <p class="card-desc">论文 PDF、OCR、公式和表格解析内容会发送到 PaperMind 官方服务。服务地址和解析能力由项目统一维护，普通用户只能配置 API Key。</p>
+        <p class="card-desc">论文 PDF、OCR、公式和表格解析内容会发送到 PaperMind 官方服务。服务地址、访问认证和解析能力均由项目统一维护。</p>
         <div class="setting-row">
           <label>官方服务地址</label>
           <span>{{ OFFICIAL_DOCLING_CONFIG.baseUrl }}</span>
         </div>
-        <p v-if="chatStore.doclingConfigError" class="card-desc" role="alert">{{ chatStore.doclingConfigError }}</p>
-        <el-form label-position="top">
-          <el-form-item data-test="docling-api-key" label="API Key（可选）">
-            <el-input v-model="doclingLocal.apiKey" type="password" show-password autocomplete="off" placeholder="服务启用认证时填写" />
-          </el-form-item>
-          <div class="action-row">
-            <el-button data-test="docling-save" type="primary" :loading="savingDocling" @click="saveDocling">保存设置</el-button>
-            <el-button data-test="docling-test" :loading="testingDocling" @click="testDocling">测试连接</el-button>
-          </div>
-          <p data-test="docling-save-state" class="card-desc" role="status">{{ doclingDirty ? '有未保存的修改，请点击「保存设置」' : '设置已保存；修改后请点击「保存设置」' }}</p>
-        </el-form>
+        <div class="action-row">
+          <el-button data-test="docling-test" :loading="testingDocling" @click="testDocling">测试连接</el-button>
+        </div>
       </section>
 
       <!-- ── 数据管理 ── -->
@@ -139,7 +131,7 @@
           <p>当前：{{ documentStore.documents.length }} 份文档、{{ chatStore.conversations.length }} 段对话、{{ documentStore.knowledgeBases.length }} 个知识库。</p>
           <p>备份：{{ restorePreview.papers }} 篇论文、{{ restorePreview.conversations }} 段对话、{{ restorePreview.knowledgeBases }} 个知识库、{{ restorePreview.highlights }} 条高亮、{{ restorePreview.webPages }} 个网页。</p>
           <p v-if="restorePreview.missingPdfs">其中 {{ restorePreview.missingPdfs }} 篇缺少 PDF；恢复后需要补回原文件才能阅读。</p>
-          <p>模型和解析服务配置也会被替换；备份可能未包含 API Key。建议先导出当前资料再继续。</p>
+          <p>模型配置也会被替换；备份可能未包含 API Key。建议先导出当前资料再继续。</p>
           <p v-if="restoreError" data-test="restore-error" class="restore-error" role="alert">{{ restoreError }}</p>
         </div>
         <template #footer>
@@ -262,27 +254,20 @@ import {
 import { storeToRefs } from 'pinia'
 import { useDocumentStore } from '../stores/document'
 import { previewBackup, type BackupPreview } from '../utils/backupPreview'
-import type { DoclingCredentials } from '../types/doclingConfig'
 import { OFFICIAL_DOCLING_CONFIG } from '../utils/doclingConfig'
 
 const paperMindMark = new URL('../../assets/brand/papermind-mark.svg', import.meta.url).href
 
 const chatStore = useChatStore()
 const documentStore = useDocumentStore()
-const { profiles, chatProfileId, doclingCredentials } =
+const { profiles, chatProfileId } =
   storeToRefs(chatStore)
 
 // 本地绑定，避免直接修改 store ref（select @change 时再写入）
 const chatProfileIdLocal = ref(chatProfileId.value)
 const savingChatProfile = ref(false)
 watch(chatProfileId, id => { if (!savingChatProfile.value) chatProfileIdLocal.value = id })
-const doclingLocal = reactive<DoclingCredentials>({ ...doclingCredentials.value })
-const savingDocling = ref(false)
 const testingDocling = ref(false)
-const doclingDirty = computed(() => doclingLocal.apiKey !== doclingCredentials.value.apiKey)
-watch(doclingCredentials, (credentials, previous) => {
-  if (doclingLocal.apiKey === previous.apiKey) Object.assign(doclingLocal, credentials)
-})
 const rebuildingTrees = ref(false)
 
 // 本地镜像必须跟着 store 走：视图挂载时 store 往往还没 init（init 在 App 的 onMounted 里），
@@ -314,7 +299,7 @@ const form = reactive<Omit<LLMProfile, 'id'>>(EMPTY_FORM())
 const formBaseline = ref('')
 let restoredForReload = false
 let restoreReloadTimer: number | undefined
-const hasUnsavedChanges = computed(() => doclingDirty.value || dialogVisible.value && JSON.stringify(form) !== formBaseline.value)
+const hasUnsavedChanges = computed(() => dialogVisible.value && JSON.stringify(form) !== formBaseline.value)
 const router = inject(routerKey, null)
 const removeLeaveGuard = router?.beforeEach(async (to, from) => {
   if (restoreBusy.value) return false
@@ -395,18 +380,6 @@ async function doRemove(id: string) {
   ElMessage.success('已删除')
 }
 
-async function saveDocling() {
-  if (savingDocling.value) return
-  savingDocling.value = true
-  const snapshot = { apiKey: doclingLocal.apiKey }
-  try {
-    await chatStore.setDoclingCredentials(snapshot)
-    if (doclingLocal.apiKey === snapshot.apiKey) Object.assign(doclingLocal, doclingCredentials.value)
-    ElMessage.success('Docling 设置已保存')
-  }
-  catch (error) { ElMessage.error(error instanceof Error ? error.message : '保存失败') }
-  finally { savingDocling.value = false }
-}
 async function saveChatProfileSelection(id: string) {
   if (savingChatProfile.value) {
     chatProfileIdLocal.value = chatProfileId.value
@@ -428,7 +401,7 @@ async function saveChatProfileSelection(id: string) {
 }
 async function testDocling() {
   testingDocling.value = true
-  try { ElMessage.success(await window.db.docling.testConnection({ apiKey: doclingLocal.apiKey.trim() })) }
+  try { ElMessage.success(await window.db.docling.testConnection()) }
   catch (error) { ElMessage.error(error instanceof Error ? error.message : '连接失败') }
   finally { testingDocling.value = false }
 }
@@ -526,8 +499,7 @@ async function confirmRestore() {
   restoreError.value = ''
   try {
     await window.db.data.import(restorePreview.value.data)
-    // The restored settings replace local drafts as well; do not block the required reload.
-    Object.assign(doclingLocal, doclingCredentials.value)
+    // The restored settings replace local drafts; do not block the required reload.
     dialogVisible.value = false
     restoredForReload = true
     ElMessage.success('已恢复，正在刷新…')

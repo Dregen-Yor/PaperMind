@@ -188,11 +188,9 @@ describe('same backup import task before and after IPC boundary changes', () => 
     expect(exportAll().conversations[0].messages[0].runStatus).toBe('cancelled')
   })
 
-  it('accepts only API-key credentials at the Docling IPC boundary', async () => {
+  it('tests the fixed Docling service without renderer credentials', async () => {
     const testConnection = appPath.handlers.get('docling:testConnection')!
-    await expect(testConnection(trustedEvent, { apiKey: 'key' })).resolves.toContain('连接成功')
-    expect(() => testConnection(trustedEvent, { apiKey: 'key', baseUrl: 'https://other.example' })).toThrow()
-    expect(() => testConnection(trustedEvent, { apiKey: 'key', timeoutSeconds: 120 })).toThrow()
+    await expect(testConnection(trustedEvent)).resolves.toContain('连接成功')
   })
 
   it('rejects every registered privileged channel before dispatch for unknown windows or child frames', () => {

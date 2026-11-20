@@ -143,10 +143,10 @@ DOCX package limits in `electron/docxPreflight.ts`) are security policy. The
 DOCX dependencies `docx-preview` and `jszip` are exact-pinned and verified by
 the install contract.
 
-The official Docling endpoint, 60-second limit, and OCR/formula/table presets
-come only from `config/docling-service.json`. Users configure only
-`docling_config.apiKey`; `https://docling.example.com` is a deployment
-placeholder and is not expected to work yet.
+The official Docling endpoint, authentication, 60-second limit, and
+OCR/formula/table presets are project-maintained and not user-configurable.
+They come only from `config/docling-service.json`; `https://docling.example.com`
+is a deployment placeholder and is not expected to work yet.
 
 ## Known Architectural Debt
 

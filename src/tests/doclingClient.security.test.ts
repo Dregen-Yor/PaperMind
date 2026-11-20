@@ -3,8 +3,8 @@ import { createServer } from 'node:http'
 import { describe, expect, it } from 'vitest'
 import { testDoclingConnection } from '../../electron/doclingClient'
 
-describe('Docling credentials at the real HTTP boundary', () => {
-  it('never follows a redirect carrying the configured API key', async () => {
+describe('Docling official service at the real HTTP boundary', () => {
+  it('never follows redirects or sends user credentials', async () => {
     const received: string[] = []
     const server = createServer((request, response) => {
       received.push(request.url || '')
@@ -15,7 +15,7 @@ describe('Docling credentials at the real HTTP boundary', () => {
     try {
       const port = (server.address() as { port: number }).port
       const request = ((_url: string | URL | Request, init?: RequestInit) => fetch(`http://127.0.0.1:${port}/openapi.json`, init)) as typeof fetch
-      await expect(testDoclingConnection({ apiKey: 'fixture-key' }, request)).rejects.toThrow()
+      await expect(testDoclingConnection(request)).rejects.toThrow()
       expect(received).toEqual(['/openapi.json'])
     } finally {
       server.closeAllConnections()

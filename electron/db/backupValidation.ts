@@ -10,7 +10,6 @@ import { imageIdentity } from './docling'
 import { createHash } from 'crypto'
 import type { ChatMessageWrite, ChatMessagePatch } from '../../src/types/chatRun'
 import { canonicalWebPageUrl, normalizeWebEntryUrl } from '../../src/utils/webPageUrl'
-import { normalizeDoclingCredentials } from '../../src/utils/doclingConfig'
 import { validateDocumentSummaryBackup } from './documentSummary'
 
 const runStatuses = new Set(['preparing', 'streaming', 'completed', 'failed', 'cancelled', 'interrupted'])
@@ -121,25 +120,16 @@ function validateSetting(key: string, raw: unknown) {
       return
     case 'docling_config': {
       if (value === null) return
-      try { normalizeDoclingCredentials(value) }
-      catch { invalid(detail) }
+      const legacy = object(value, detail)
+      if (legacy.apiKey !== undefined && typeof legacy.apiKey !== 'string') invalid(detail)
+      return
     }
   }
 }
 
-export function normalizeSettingForImport(row: { key: string; value: string }): { key: string; value: string } {
+export function normalizeSettingForImport(row: { key: string; value: string }): { key: string; value: string } | null {
   if (row.key !== 'docling_config') return row
-  let value: unknown
-  try {
-    value = JSON.parse(row.value)
-  } catch {
-    invalid('settings.docling_config 不是有效的 JSON')
-  }
-  try {
-    return { key: row.key, value: JSON.stringify(normalizeDoclingCredentials(value)) }
-  } catch {
-    invalid('settings.docling_config')
-  }
+  return null
 }
 
 export function normalizeWebQaBackup(value: unknown): LegacyWebQaBackup {
@@ -545,7 +535,7 @@ export function normalizeBackupToDocuments(input: unknown, budgetBytes = MAX_BAC
     uniqueId(key, settingsIds, '设置名称')
     validateSetting(key, row.value)
     return normalizeSettingForImport({ key, value: String(row.value) })
-  })
+  }).filter((row): row is { key: string; value: string } => row !== null)
   const webQa = data.webQa === undefined ? { pages: [], snapshots: [], sessions: [], messages: [] } : normalizeWebQaBackup(data.webQa)
   for (const snapshot of webQa.snapshots) {
     if (snapshot.archiveMhtml !== undefined) chargeBudget(Buffer.byteLength(snapshot.archiveMhtml, 'base64'))

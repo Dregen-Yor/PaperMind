@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
   OFFICIAL_DOCLING_CONFIG,
-  normalizeDoclingCredentials,
   parseOfficialDoclingConfig,
 } from '../utils/doclingConfig'
 
@@ -54,17 +53,5 @@ describe('official Docling configuration', () => {
     { conversion: { ...valid().conversion, nested: { clientSecret: 'secret' } } },
   ])('rejects sensitive or unknown config fields recursively', value => {
     expect(() => parseOfficialDoclingConfig({ ...valid(), ...value })).toThrow()
-  })
-
-  it('migrates legacy settings to API-key-only credentials', () => {
-    expect(normalizeDoclingCredentials({
-      apiKey: '  key  ',
-      baseUrl: 'http://127.0.0.1:5001',
-      timeoutSeconds: 600,
-      ocr: false,
-      formula: false,
-    })).toEqual({ apiKey: 'key' })
-    expect(normalizeDoclingCredentials(null)).toEqual({ apiKey: '' })
-    expect(() => normalizeDoclingCredentials({ apiKey: 42 })).toThrow('API Key')
   })
 })

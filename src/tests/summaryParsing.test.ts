@@ -16,7 +16,7 @@ function fixture() {
     readAsset: vi.fn(id => assets.get(id) ?? null),
   }
   const deps = {
-    repository, getCredentials: vi.fn(() => ({ apiKey: 'key' })),
+    repository,
     getOfficialConfig: vi.fn(() => OFFICIAL_DOCLING_CONFIG),
     readPaper: vi.fn(() => ({ base64: 'YQ==', title: '论文', name: 'paper.pdf' })),
     convertPdf: vi.fn(async () => document()),
@@ -29,7 +29,7 @@ describe('summary parsing boundary', () => {
     expect(() => f.parser.parse('web', 'snapshot')).toThrow('实时网页接口')
     const paper = await f.parser.parse('paper', 'paper')
     expect(paper.document.items[0].text).toBe('完整的正文材料')
-    expect(f.convertPdf).toHaveBeenCalledWith(new Uint8Array([97]), 'paper.pdf', { apiKey: 'key' })
+    expect(f.convertPdf).toHaveBeenCalledWith(new Uint8Array([97]), 'paper.pdf')
   })
   it('deduplicates parsing, persists source-owned images and hydrates cached assets', async () => {
     const f = fixture()

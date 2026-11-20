@@ -29,9 +29,9 @@ it('parses a PDF, generates once, persists source-owned originals, and reloads a
     } },
   }
   const parser = createSummaryParser({
-    repository, getCredentials: () => ({ apiKey: '' }),
+    repository,
     readPaper: () => ({ base64: Buffer.from('%PDF-test').toString('base64'), name: 'paper.pdf', title: 'Paper' }),
-    convertPdf: (bytes, name, settings) => convertPdfForSummary(bytes, name, settings, async (_url, init) => {
+    convertPdf: (bytes, name) => convertPdfForSummary(bytes, name, async (_url, init) => {
       uploads++
       expect((init!.body as FormData).get('layout_preset')).toBe('layout_heron_default')
       return new Response(JSON.stringify(doclingResponse), { headers: { 'Content-Type': 'application/json' } })

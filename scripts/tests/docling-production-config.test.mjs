@@ -35,12 +35,13 @@ test('production Docling uses only the official service contract', () => {
     const source = readFileSync(file, 'utf8')
     for (const pattern of forbidden) assert.doesNotMatch(source, pattern, `${file}: ${pattern}`)
   }
+  assert.doesNotMatch(readFileSync('electron/doclingClient.ts', 'utf8'), /X-Api-Key|DoclingCredentials/)
 })
 
-test('the settings view exposes only API-key controls', () => {
+test('the settings view exposes no user Docling configuration', () => {
   const source = readFileSync('src/views/SettingsView.vue', 'utf8')
-  assert.match(source, /docling-api-key/)
-  assert.doesNotMatch(source, /docling-base-url|docling-timeout|docling-ocr|docling-formula|docling-table/)
+  assert.match(source, /docling-test/)
+  assert.doesNotMatch(source, /docling-api-key|docling-save|docling-base-url|docling-timeout|docling-ocr|docling-formula|docling-table/)
 })
 
 test('user documentation does not advertise legacy Docling deployment paths', () => {
