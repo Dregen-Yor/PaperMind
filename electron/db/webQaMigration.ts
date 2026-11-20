@@ -59,6 +59,16 @@ function columns(db: Database.Database, table: string) {
   return new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(row => row.name))
 }
 
+function referencesTable(db: Database.Database, names: Set<string>, target: string) {
+  const normalizedTarget = target.toLowerCase()
+  for (const name of names) {
+    const identifier = name.replaceAll('"', '""')
+    const foreignKeys = db.prepare(`PRAGMA foreign_key_list("${identifier}")`).all() as Array<{ table: string }>
+    if (foreignKeys.some(row => row.table.toLowerCase() === normalizedTarget)) return true
+  }
+  return false
+}
+
 export function inspectLiveWebSchema(db: Database.Database): LiveWebSchemaState {
   const names = tableNames(db)
   const version = names.has('papermind_schema_versions')
@@ -71,11 +81,21 @@ export function inspectLiveWebSchema(db: Database.Database): LiveWebSchemaState 
   const hasLegacy = names.has('web_snapshots')
   const hasCurrent = names.has('web_summaries') || names.has('web_summary_assets')
     || (hasPage && columns(db, 'web_pages').has('entry_url'))
+  const currentRequired = ['web_pages', 'web_qa_sessions', 'web_qa_messages', 'web_summaries', 'web_summary_assets']
+  const currentComplete = version === CURRENT_LIVE_WEB_SCHEMA_VERSION
+    && currentRequired.every(name => names.has(name)) && columns(db, 'web_pages').has('entry_url')
   if (!hasPage && !hasLegacy && !hasCurrent) {
     if (version !== 0) throw new Error('实时网页数据库结构与版本不一致')
     return { phase: 'empty', version }
   }
   if (hasLegacy) {
+    if (currentComplete) {
+      const snapshotCount = db.prepare('SELECT COUNT(*) FROM web_snapshots').pluck().get() as number
+      if (snapshotCount !== 0 || referencesTable(db, names, 'web_snapshots')) {
+        throw new Error('旧实时网页数据库结构不完整')
+      }
+      return { phase: 'current', version }
+    }
     const required = ['web_snapshots', 'web_qa_sessions', 'web_qa_messages',
       'document_summary_records', 'document_summary_assets']
     if (version !== 0 || hasCurrent || !required.every(name => names.has(name))
@@ -83,9 +103,7 @@ export function inspectLiveWebSchema(db: Database.Database): LiveWebSchemaState 
       || (!hasPage && columns(db, 'web_snapshots').has('page_id'))) throw new Error('旧实时网页数据库结构不完整')
     return { phase: 'legacy', version }
   }
-  const required = ['web_pages', 'web_qa_sessions', 'web_qa_messages', 'web_summaries', 'web_summary_assets']
-  if (version !== CURRENT_LIVE_WEB_SCHEMA_VERSION || !required.every(name => names.has(name))
-    || !columns(db, 'web_pages').has('entry_url')) throw new Error('实时网页数据库结构与版本不一致')
+  if (!currentComplete) throw new Error('实时网页数据库结构与版本不一致')
   return { phase: 'current', version }
 }
 
@@ -335,8 +353,16 @@ function finishStorageCleanup(db: Database.Database) {
 export function migrateLiveWebRecords(db: Database.Database): LiveWebSchemaState {
   const state = inspectLiveWebSchema(db)
   if (state.phase === 'current') {
+    if (tableNames(db).has('web_snapshots')) {
+      db.transaction(() => {
+        const lockedState = inspectLiveWebSchema(db)
+        if (lockedState.phase === 'current' && tableNames(db).has('web_snapshots')) {
+          db.exec('DROP TABLE web_snapshots')
+        }
+      }).immediate()
+    }
     finishStorageCleanup(db)
-    return state
+    return inspectLiveWebSchema(db)
   }
   if (state.phase === 'empty') {
     db.transaction(() => {

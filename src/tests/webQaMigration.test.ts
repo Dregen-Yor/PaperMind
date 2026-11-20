@@ -149,6 +149,56 @@ describe('live webpage record migration', () => {
     expect(db.pragma('foreign_key_check')).toEqual([])
   })
 
+  it('recovers when an older initializer recreates an empty legacy snapshot table', () => {
+    const db = fixture()
+    migrateLiveWebRecords(db)
+    const counts = () => db.prepare(`SELECT
+      (SELECT COUNT(*) FROM web_pages) pages,
+      (SELECT COUNT(*) FROM web_qa_sessions) sessions,
+      (SELECT COUNT(*) FROM web_qa_messages) messages,
+      (SELECT COUNT(*) FROM web_summaries) summaries,
+      (SELECT COUNT(*) FROM web_summary_assets) assets`).get()
+    const before = counts()
+
+    db.exec(PREPARED_DOCUMENT_SCHEMA)
+    expect(db.prepare('SELECT COUNT(*) n FROM web_snapshots').get()).toEqual({ n: 0 })
+
+    expect(() => migrateLiveWebRecords(db)).not.toThrow()
+    expect(inspectLiveWebSchema(db)).toEqual({ phase: 'current', version: CURRENT_LIVE_WEB_SCHEMA_VERSION })
+    expect(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_snapshots'").get()).toBeUndefined()
+    expect(counts()).toEqual(before)
+    expect(db.pragma('foreign_key_check')).toEqual([])
+  })
+
+  it('does not discard records from a recreated legacy snapshot table', () => {
+    const db = fixture()
+    migrateLiveWebRecords(db)
+    db.exec(PREPARED_DOCUMENT_SCHEMA)
+    db.prepare(`INSERT INTO web_snapshots
+      (id,page_id,final_url,title,html,captured_at,content_hash,byte_length,preview_json,
+        archive_mhtml,visual_pdf,appearance_hash,last_seen_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      'late-snapshot', 'page-1', 'https://example.org/late', 'Late', '<html></html>', 50,
+      'd'.repeat(64), 13, '', null, null, '', 50,
+    )
+
+    expect(() => migrateLiveWebRecords(db)).toThrow('旧实时网页数据库结构不完整')
+    expect(db.prepare('SELECT id FROM web_snapshots').all()).toEqual([{ id: 'late-snapshot' }])
+  })
+
+  it('does not drop an empty legacy snapshot table that another table still references', () => {
+    const db = fixture()
+    migrateLiveWebRecords(db)
+    db.exec(`${PREPARED_DOCUMENT_SCHEMA}
+      CREATE TABLE stale_snapshot_links (
+        id TEXT PRIMARY KEY,
+        snapshot_id TEXT REFERENCES WEB_SNAPSHOTS(id) ON DELETE CASCADE
+      )`)
+
+    expect(() => migrateLiveWebRecords(db)).toThrow('旧实时网页数据库结构不完整')
+    expect(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_snapshots'").get()).toEqual({ 1: 1 })
+  })
+
   it('rolls back every copy and deletion when the final version write fails', () => {
     const db = fixture()
     db.exec(`CREATE TRIGGER reject_live_web_version BEFORE INSERT ON papermind_schema_versions
