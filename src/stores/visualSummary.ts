@@ -9,6 +9,10 @@ import { replaceSummaryAssets, type VisualReport, type VisualSummaryResult } fro
 export interface VisualSummaryState { preparing: boolean; generating: boolean; progress: string; error: string; content: string; report: VisualReport | null; truncated: boolean }
 interface ParsedReport extends VisualReport { fingerprint: string; parserKey: string }
 
+function requireDocumentSummaryKind(kind: ParsedSummaryInput['kind']): asserts kind is 'paper' {
+  if (kind !== 'paper') throw new Error('网页摘要使用独立的网页摘要历史，不再写入文档摘要缓存')
+}
+
 // Keep the existing application-owned lifecycle so jobs survive route changes.
 export const useVisualSummaryStore = defineStore('visualSummary', () => {
   const states = ref<Record<string, VisualSummaryState>>({})
@@ -43,7 +47,8 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
     sourceVersions.set(key, version)
   }
   async function load(kind: 'paper' | 'web', sourceId: string, sourceHash?: string) {
-    if (kind === 'paper') await requirePdfDocument(sourceId)
+    requireDocumentSummaryKind(kind)
+    await requirePdfDocument(sourceId)
     const key = keyOf(kind, sourceId), state = stateFor(key), revision = revisions.get(key) ?? 0
     if (sourceHash && state.report && state.report.sourceHash !== sourceHash) { state.report = null; state.content = ''; state.truncated = false }
     if (state.generating || state.preparing) return state
@@ -67,14 +72,16 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
     return state
   }
   async function prepare(input: ParsedSummaryInput, _profile?: LLMProfile): Promise<ParsedSummaryInput> {
+    requireDocumentSummaryKind(input.kind)
     if (!isParsedDocument(input.document) || !input.document.items.length) throw new Error('原文未解析出可用于摘要的材料')
     bindVersion(input)
-    if (input.kind === 'paper') await requirePdfDocument(input.sourceId)
+    await requirePdfDocument(input.sourceId)
     return input
   }
   async function parseSource(kind: 'paper' | 'web', sourceId: string) {
+    requireDocumentSummaryKind(kind)
     const key = keyOf(kind, sourceId), initialRevision = revisions.get(key) ?? 0
-    if (kind === 'paper') await requirePdfDocument(sourceId)
+    await requirePdfDocument(sourceId)
     check(key, initialRevision)
     const existing = preparations.get(key)
     if (existing) return existing
@@ -98,6 +105,7 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
     return task
   }
   async function generate(input: ParsedSummaryInput, requestedProfile: LLMProfile, force = false, previous = ''): Promise<VisualSummaryResult> {
+    requireDocumentSummaryKind(input.kind)
     const prepared = prepare(input)
     const profile = { ...requestedProfile }, key = keyOf(input.kind, input.sourceId), state = stateFor(key)
     const revision = revisions.get(key) ?? 0

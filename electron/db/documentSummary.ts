@@ -95,12 +95,15 @@ export function validateDocumentSummaryBackup(value: unknown, documentIds?: Set<
 
 export function createDocumentSummaryRepository(db: Database.Database) {
   // Temporary PDF API façade; persisted ownership uses the document domain.
-  const storedKind = (kind: SummarySourceKind) => kind === 'paper' ? 'document' : kind
+  const storedKind = (kind: SummarySourceKind) => {
+    if (kind !== 'paper') throw new Error('网页摘要不再属于文档摘要缓存')
+    return 'document'
+  }
   const publicKind = (kind: string): SummarySourceKind => kind === 'document' ? 'paper' : kind as SummarySourceKind
   const checkOwner = (kind: SummarySourceKind, sourceId: string) => {
     source(kind, sourceId)
-    const table = kind === 'paper' ? 'documents' : 'web_snapshots'
-    if (!db.prepare(`SELECT 1 FROM ${table} WHERE id=?`).get(sourceId)) throw new Error('摘要来源已不存在')
+    if (kind !== 'paper') throw new Error('网页摘要不再属于文档摘要缓存')
+    if (!db.prepare('SELECT 1 FROM documents WHERE id=?').get(sourceId)) throw new Error('摘要来源已不存在')
   }
   const get = (kind: SummarySourceKind, sourceId: string, slot: SummaryRecordSlot): DocumentSummaryRecord | null => {
     source(kind, sourceId)
@@ -114,19 +117,19 @@ export function createDocumentSummaryRepository(db: Database.Database) {
     validateRecord(record)
     checkOwner(record.kind, record.sourceId)
     const updatedAt = Date.now()
-    db.prepare(`INSERT INTO document_summary_records(kind,source_id,slot,source_hash,payload,updated_at,document_id,snapshot_id)
-      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(kind,source_id,slot) DO UPDATE SET
+    db.prepare(`INSERT INTO document_summary_records(kind,source_id,slot,source_hash,payload,updated_at,document_id)
+      VALUES (?,?,?,?,?,?,?) ON CONFLICT(kind,source_id,slot) DO UPDATE SET
       source_hash=excluded.source_hash,payload=excluded.payload,updated_at=excluded.updated_at`)
       .run(storedKind(record.kind), record.sourceId, record.slot, record.sourceHash, record.payload, updatedAt,
-        record.kind === 'paper' ? record.sourceId : null, record.kind === 'web' ? record.sourceId : null)
+        record.sourceId)
     return { ...record, updatedAt }
   }
   const saveAsset = (kind: SummarySourceKind, sourceId: string, data: string): string => {
     checkOwner(kind, sourceId)
     const { mime, bytes } = decodeImage(data)
     const id = assetIdentity(kind, sourceId, data)
-    db.prepare(`INSERT OR IGNORE INTO document_summary_assets(id,kind,source_id,mime,bytes,document_id,snapshot_id)
-      VALUES (?,?,?,?,?,?,?)`).run(id, storedKind(kind), sourceId, mime, bytes, kind === 'paper' ? sourceId : null, kind === 'web' ? sourceId : null)
+    db.prepare(`INSERT OR IGNORE INTO document_summary_assets(id,kind,source_id,mime,bytes,document_id)
+      VALUES (?,?,?,?,?,?)`).run(id, storedKind(kind), sourceId, mime, bytes, sourceId)
     return id
   }
   const readAsset = (id: string): string | null => {

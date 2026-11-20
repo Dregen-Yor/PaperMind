@@ -2,10 +2,11 @@ import { describe, expect, it } from 'vitest'
 import { buildReadingMap, filterReadingMap, latestPaperConversation, latestWebSession, readingMapTarget } from '../utils/readingMap'
 import { documentFromPaper } from './fixtures/localDocument'
 import type { Conversation } from '../types/chat'
-import type { WebPageSummary } from '../types/webQa'
+import type { LiveWebPageSummary } from '../types/webQa'
 
 const paper = documentFromPaper({ id: 'same', title: 'Attention', authors: [], abstract: '', year: 2026, tags: [], status: 'reading', fileName: 'a.pdf', fileHash: '', addedAt: 10, knowledgeBaseId: 'default' })
-const page: WebPageSummary = { id: 'same', title: 'Transformer notes', canonicalUrl: 'https://example.org', createdAt: 20, lastOpenedAt: 30, latestSnapshotId: 'snapshot', snapshotCount: 2, sessionCount: 3, totalBytes: 100 }
+const page: LiveWebPageSummary = { id: 'same', title: 'Transformer notes', entryUrl: 'https://example.org',
+  lastFinalUrl: 'https://example.org', createdAt: 20, lastOpenedAt: 30, sessionCount: 3, summaryCount: 2 }
 const conversations: Conversation[] = [
   { id: 'empty-new', documentIds: ['same'], title: 'Empty', createdAt: 100, messages: [] },
   { id: 'older', documentIds: ['same'], title: 'Older', createdAt: 70, messages: [{ id: 'm1', role: 'user', content: '?', timestamp: 80 }] },

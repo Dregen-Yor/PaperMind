@@ -433,11 +433,101 @@ CREATE TABLE IF NOT EXISTS document_resources (
 );
 `
 
+function currentDocumentSchema(schema: string): string {
+  const start = schema.indexOf('\nCREATE TABLE IF NOT EXISTS web_pages (')
+  const end = schema.indexOf('\nCREATE TABLE IF NOT EXISTS document_resources (', start)
+  if (start < 0 || end < 0) throw new Error('文档数据库模板缺少网页兼容边界')
+  return `${schema.slice(0, start)}
+
+CREATE TABLE IF NOT EXISTS document_summary_records (
+  kind TEXT NOT NULL CHECK(kind='document'),
+  source_id TEXT NOT NULL,
+  slot TEXT NOT NULL CHECK(slot IN ('materials','report','task')),
+  source_hash TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  PRIMARY KEY(kind,source_id,slot),
+  CHECK(document_id=source_id)
+);
+CREATE TABLE IF NOT EXISTS document_summary_assets (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK(kind='document'),
+  source_id TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  bytes BLOB NOT NULL,
+  document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  CHECK(document_id=source_id)
+);
+${schema.slice(end)}`
+}
+
 /** Fresh databases start directly at the current document-domain version. */
-export const DOCUMENT_SCHEMA = `${PREPARED_DOCUMENT_SCHEMA}
+export const DOCUMENT_SCHEMA = `${currentDocumentSchema(PREPARED_DOCUMENT_SCHEMA)}
 CREATE TABLE IF NOT EXISTS papermind_schema_versions (
   domain TEXT PRIMARY KEY,
   version INTEGER NOT NULL
 );
 INSERT OR IGNORE INTO papermind_schema_versions(domain, version) VALUES ('document-domain', 1);
+`
+
+export const LIVE_WEB_SCHEMA = `
+CREATE TABLE IF NOT EXISTS web_pages (
+  id TEXT PRIMARY KEY,
+  entry_url TEXT NOT NULL UNIQUE,
+  last_final_url TEXT NOT NULL,
+  title TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_opened_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS web_qa_sessions (
+  id TEXT PRIMARY KEY,
+  page_id TEXT NOT NULL REFERENCES web_pages(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS web_qa_messages (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES web_qa_sessions(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK(role IN ('user','assistant')),
+  content TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('completed','streaming','failed','cancelled','interrupted')),
+  error TEXT NOT NULL DEFAULT '',
+  model_id TEXT NOT NULL DEFAULT '',
+  source_url TEXT,
+  source_title TEXT,
+  source_hash TEXT,
+  source_read_at INTEGER,
+  created_at INTEGER NOT NULL,
+  CHECK((role='user' AND source_url IS NOT NULL AND source_title IS NOT NULL
+      AND source_hash IS NOT NULL AND source_read_at IS NOT NULL)
+    OR (role='assistant' AND source_url IS NULL AND source_title IS NULL
+      AND source_hash IS NULL AND source_read_at IS NULL))
+);
+CREATE TABLE IF NOT EXISTS web_summaries (
+  id TEXT PRIMARY KEY,
+  page_id TEXT NOT NULL REFERENCES web_pages(id) ON DELETE CASCADE,
+  content TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('generating','completed','failed','cancelled','interrupted')),
+  error TEXT NOT NULL DEFAULT '',
+  model_id TEXT NOT NULL,
+  truncated INTEGER NOT NULL DEFAULT 0 CHECK(truncated IN (0,1)),
+  source_url TEXT NOT NULL,
+  source_title TEXT NOT NULL,
+  source_hash TEXT NOT NULL,
+  source_read_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS web_summary_assets (
+  id TEXT PRIMARY KEY,
+  summary_id TEXT NOT NULL REFERENCES web_summaries(id) ON DELETE CASCADE,
+  mime TEXT NOT NULL CHECK(mime IN ('image/png','image/jpeg','image/webp')),
+  bytes BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_web_qa_sessions_page ON web_qa_sessions(page_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_web_qa_messages_session ON web_qa_messages(session_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_web_summaries_page ON web_summaries(page_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_web_summary_assets_summary ON web_summary_assets(summary_id);
+INSERT OR IGNORE INTO papermind_schema_versions(domain, version) VALUES ('live-web-domain', 1);
 `

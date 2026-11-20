@@ -121,10 +121,10 @@ E-k5 `contextGroups` 当前使用分组起始页表示可能跨页的文本，�
 
 ## 4. Structured Summary
 
-### Paper source
+### PDF source
 
 ```text
-PaperAbstractPanel / WebAbstractPanel
+PaperAbstractPanel
   → visualSummary store
   → documentSummary:parse(paper)
   → main reads managed PDF
@@ -140,18 +140,17 @@ PaperAbstractPanel / WebAbstractPanel
 
 ```text
 isolated preview
-  → capture DOM + MHTML + optional visual PDF
-  → save snapshot
-  → documentSummary:parse(web snapshot)
-  → parse HTML/MHTML into ParsedDocument
-  → document_summary_records + document_summary_assets
+  → read stable bounded LiveWebSource from current rendered DOM
+  → parse formulas/tables/image descriptors in task memory
+  → acquire candidate images through the same Chromium session
   → requestParsedSummary
-  → report cache
+  → validate asset:ID references
+  → web_summaries + referenced web_summary_assets only
 ```
 
-`webSummaryCapture` 是采集阶段。模型生成在 renderer 的 parsed-summary client 中完成，当前只接受 OpenAI-compatible profile。`abstractCheckpoint`、旧 Hugging Face reducer 和 `document_parses` / `document_assets` 是兼容接口，不是统一摘要链路的一部分。
+`webSummaryCapture` 只准备瞬时材料和候选图片。模型生成在 renderer 的 parsed-summary client 中完成，当前只接受 OpenAI-compatible profile。网页 DOM、未引用候选图片和浏览器会话数据都不写入 SQLite 或备份。
 
-摘要任务绑定 source hash、parser identity 和 generation/revision。取消或过期任务返回时不得覆盖更新后的材料。模型输出中的 `asset:ID` 只有在对应资源确实存在时才可渲染。
+主进程按网页 ID、摘要 ID、来源 URL、标题、哈希和读取时间核对摘要任务。Markdown 解析器从图片 token 提取引用。历史摘要按摘要 ID 和素材 ID 读取已保存的原图。摘要读取与网络素材下载从准备阶段即可取消。主进程分块读取网络图片，每张限制 12 MiB，整组素材准备最多等待 30 秒。开始和失败回写均核对临时任务 ID 及来源。临时任务到期时核对同一条生成中记录，将其标记失败并释放候选素材。
 
 ## 5. Web Preview and Web QA
 
@@ -160,11 +159,11 @@ WebPreviewView
   → window.preview command
   → preview:* IPC handler
   → webPreview controller
-  → isolated BrowserWindow / cached snapshot
+  → isolated live WebContentsView
   → controlled state events back to renderer
 ```
 
-preview channel 在 `electron/ipc.ts` 注册，控制逻辑委托给 `webPreview.ts`。网页问答的 snapshot、conversation 和 message 数据通过 `webQa` namespace 持久化。外部网页不能直接获得主窗口 preload 能力。
+preview channel 在 `electron/ipc.ts` 注册，控制逻辑委托给 `webPreview.ts`。每次顶层导航都会更新 `navigationGeneration`，包含同地址刷新与页内导航。主进程在读取前后核对点击时的 `finalUrl` 和代次。`webQa` 只保存页面元数据、会话、消息以及每次用户提问的 URL、标题、哈希和读取时间；每次问答重新读取当前网页。外部网页不能直接获得主窗口 preload 能力。
 
 ## 6. IPC Validation Flow
 
@@ -186,19 +185,21 @@ PDF parse → official config + credentials → HTTPS official service
           → normalized document → cache/summary
 ```
 
-地址、60 秒时限、OCR、公式、表格、布局和图片参数均来自 `config/docling-service.json`，不接受用户覆盖。`https://docling.example.com` 当前是占位地址；不可用时显式失败且不降级。连接测试与转换都禁止重定向，并限制响应大小和并发数。HTML/MHTML 网页材料沿第 4 节的本地解析路径，不发送给 Docling。
+地址、60 秒时限、OCR、公式、表格、布局和图片参数均来自 `config/docling-service.json`，不接受用户覆盖。`https://docling.example.com` 当前是占位地址；不可用时显式失败且不降级。连接测试与转换都禁止重定向，并限制响应大小和并发数。实时网页材料不发送给 Docling。
 
 ## 8. Backup and Restore
 
+旧网页表迁移提交后，SQLite 执行 `VACUUM` 和 `wal_checkpoint(TRUNCATE)`。只有清理成功才写入完成标记，下次启动会重试未完成的清理。启动或恢复备份时，遗留的生成中问答和摘要会转为已中断。
+
 备份从 SQLite 和受管文件生成可校验的数据包。默认行为：
 
-- 新导出采用 `version: 2` 文档备份，包含 `documents`、源文件 base64、已注册 Markdown `resources` 和文档关联；读取旧 `version: 1` 时保留 PDF ID 并归一化旧论文关联；
+- 新导出采用 `version: 3` 备份，包含本地文档、源字节、注册资源，以及网页页面元数据、全部问答、历史摘要和摘要引用图片；读取旧 `version: 1/2` 时迁移旧网页记录并丢弃网页源副本；
 - 从 settings 中移除明文 API key；
 - 不导出 `abstract_checkpoints`；
 - 替换前完成版本、ID、类型、引用、规范 base64、SHA-256、大小和资源逻辑路径校验；聚合解码字节及其他 UTF-8 内容上限为 1 GiB，超限资料库不能通过此完整备份格式迁移；
 - 源文件与注册资源共同暂存并按文档目录替换，沿用 `createDocumentFiles` 的 SQLite 提交标记和可恢复日志；SQL 或文件失败时回滚，回滚未完成时由后续操作或启动恢复；
 - 资源位于 `documents/<documentId>/resources/<resourceId>.<safe-extension>`，扩展名仅由 PNG/JPEG/WebP/GIF MIME 白名单决定；备份只保存相对逻辑路径，不保存本机受管绝对路径；
-- 不导出文档渲染缓存或阅读位置。网页备份语义保持原样。删除文档后保留的聊天文字和来源标签继续导出，缺失目标的结构化文档引用会被移除。
+- 不导出文档渲染缓存、阅读位置、网页 DOM/MHTML/PDF、Cookie、HTTP 缓存或站点存储。删除文档后保留的聊天文字和来源标签继续导出，缺失目标的结构化文档引用会被移除。
 
 这不表示所有本地状态都会进入备份：renderer `localStorage` 阅读位置、生成目录、本地 benchmark 资产和未纳入 schema 的缓存不在保证范围内。
 

@@ -16,7 +16,7 @@ import { IMAGE_DATA_PATTERN, MAX_IMAGE_BYTES } from '../utils/doclingDocument'
 import type { SourceRef } from '../utils/sourceRef'
 import { validEvidenceRegion } from '../utils/sourceRef'
 
-const props = defineProps<{ content: string }>()
+const props = defineProps<{ content: string; summaryId?: string; assetSource?: 'document' | 'web-summary' }>()
 const emit = defineEmits<{ (event: 'open-source', source: SourceRef): void }>()
 const html = computed(() => renderMarkdown(props.content))
 const hasPaperEvidence = computed(() => props.content.includes('paper-source:'))
@@ -27,20 +27,22 @@ const previewAlt = ref('')
 const localAssets = new Map<string, Promise<string | null>>()
 let generation = 0
 
-watch(() => props.content, async () => {
+watch(() => [props.content, props.assetSource, props.summaryId], async () => {
   const current = ++generation
   await nextTick()
   if (!root.value || current !== generation) return
   const images = Array.from(root.value.querySelectorAll<HTMLImageElement>('img[data-asset-id]'))
   await Promise.all(images.map(async image => {
     const id = image.dataset.assetId!
-    let request = localAssets.get(id)
+    const cacheKey = props.assetSource === 'web-summary' ? `web:${props.summaryId}:${id}` : id
+    let request = localAssets.get(cacheKey)
     if (!request) {
       request = (async () => {
+        if (props.assetSource === 'web-summary') return props.summaryId ? window.db.webSummary.readAsset(id, props.summaryId) : null
         const asset = await window.db.documentSummary?.readAsset(id).catch(() => null)
         return asset ?? await window.db.docling.readAsset(id).catch(() => null)
       })()
-      localAssets.set(id, request)
+      localAssets.set(cacheKey, request)
     }
     const data = await request
     if (current !== generation || !root.value?.contains(image)) return

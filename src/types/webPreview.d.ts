@@ -1,3 +1,5 @@
+import type { WebSummaryPreparation } from './webSummary'
+
 export interface PreviewBounds {
   x: number
   y: number
@@ -6,6 +8,7 @@ export interface PreviewBounds {
 }
 
 export interface PreviewState {
+  navigationGeneration: number
   url: string
   loading: boolean
   canGoBack: boolean
@@ -15,29 +18,52 @@ export interface PreviewState {
   visible: boolean
 }
 
-export interface PreviewSnapshot {
+export interface WebSourceMetadata {
+  sourceUrl: string
+  sourceTitle: string
+  sourceHash: string
+  sourceReadAt: number
+}
+
+export interface LiveWebSource {
+  pageId: string
+  entryUrl: string
   finalUrl: string
   title: string
-  html: string
-  capturedAt: number
+  readAt: number
   contentHash: string
-  byteLength: number
-  archiveMhtml?: string
-  visualPdf?: string
+  navigationGeneration: number
+  html: string
+}
+
+export interface WebOpenResult {
+  entryUrl: string
+  finalUrl: string
+  title: string
+  navigationGeneration: number
+}
+
+export type LiveWebNavigation = Pick<WebOpenResult, 'finalUrl' | 'navigationGeneration'>
+
+export interface LiveWebReadRequest extends LiveWebNavigation {
+  pageId: string
+  entryUrl: string
+}
+
+export interface LiveWebSummaryRequest extends LiveWebReadRequest {
+  summaryId: string
 }
 
 export interface PreviewApi {
-  open: (url: string, bounds: PreviewBounds) => Promise<void>
-  openAndCapture: (url: string, bounds: PreviewBounds) => Promise<PreviewSnapshot>
+  open: (url: string, bounds: PreviewBounds) => Promise<WebOpenResult>
   setBounds: (bounds: PreviewBounds) => Promise<void>
-  showCached: (snapshotId: string, bounds: PreviewBounds) => Promise<boolean>
   back: () => Promise<void>
   forward: () => Promise<void>
   reload: () => Promise<void>
   close: () => Promise<void>
   openExternal: (url: string) => Promise<void>
-  summaryPdf: (snapshotId: string) => Promise<string>
-  captureSnapshot: () => Promise<PreviewSnapshot>
+  readCurrentSource: (request: LiveWebReadRequest) => Promise<LiveWebSource>
+  prepareSummary: (request: LiveWebSummaryRequest) => Promise<WebSummaryPreparation>
   onState: (callback: (state: PreviewState) => void) => () => void
 }
 

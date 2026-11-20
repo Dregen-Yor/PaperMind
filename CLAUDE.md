@@ -93,7 +93,7 @@ active unified-summary path.
 | Module | Responsibility |
 |---|---|
 | [`electron/`](electron/CLAUDE.md) | Main process, preload, IPC, document protocol/import, Docling, web capture |
-| [`electron/db/`](electron/db/CLAUDE.md) | 21-table SQLite schema, repositories, migration, backups, file recovery |
+| [`electron/db/`](electron/db/CLAUDE.md) | 22-table SQLite schema, repositories, migration, backups, file recovery |
 | [`src/`](src/CLAUDE.md) | Renderer application plus shared contracts and pure logic |
 | [`src/stores/`](src/stores/CLAUDE.md) | Seven Pinia stores and product orchestration |
 | [`src/views/`](src/views/CLAUDE.md) | Six route-level screens |

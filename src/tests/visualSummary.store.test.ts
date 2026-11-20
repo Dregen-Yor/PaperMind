@@ -32,6 +32,17 @@ describe('parsed material summaries', () => {
     expect(requestParsedSummary).not.toHaveBeenCalled()
     expect(store.states['paper:p'].preparing).toBe(false)
   })
+  it('refuses the retired web path without touching document summary persistence', async () => {
+    const store = useVisualSummaryStore()
+    const webInput = { ...input, kind: 'web' as const, sourceId: 'page-1' }
+
+    await expect(store.generate(webInput, profile)).rejects.toThrow('独立的网页摘要')
+
+    expect(window.db.documentSummary.get).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.save).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
+    expect(requestParsedSummary).not.toHaveBeenCalled()
+  })
   it('regenerates after model changes but does not need to reparse', async () => {
     const store = useVisualSummaryStore()
     await store.generate(input, profile)

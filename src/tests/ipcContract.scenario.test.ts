@@ -34,8 +34,9 @@ vi.mock('../../electron/doclingClient', async importOriginal => ({
   testDoclingConnection: vi.fn(async () => 'Docling 官方服务连接成功'),
 }))
 
-import { clearAll, exportAll, getWebQaRepository, getDocumentSummaryRepository, getDocumentRepository, importAll, initDb } from '../../electron/db'
+import { clearAll, exportAll, getWebQaRepository, getWebSummaryRepository, getDocumentSummaryRepository, getDocumentRepository, importAll, initDb } from '../../electron/db'
 import { pdfLibrary } from './fixtures/pdfLibrary'
+import { webSummaryTaskRegistry, webSummaryAssetId } from '../../electron/webSummaryTasks'
 import { registerIpc } from '../../electron/ipc'
 
 const trustedSender = { mainFrame: appPath.frame }
@@ -67,6 +68,32 @@ function backup(paperId: string) {
 }
 
 describe('same backup import task before and after IPC boundary changes', () => {
+  it('registers only live webpage channels and rejects unknown windows and remote subframes first', async () => {
+    initDb()
+    registerIpc()
+    const channels = new Set(appPath.handlers.keys())
+    for (const channel of [
+      'preview:readCurrentSource', 'preview:prepareSummary',
+      'webQa:upsertPage', 'webQa:listPages', 'webQa:getPage', 'webQa:listSessions',
+      'webQa:getSession', 'webQa:createSession', 'webQa:appendTurn', 'webQa:updateMessage',
+      'webQa:removeSession', 'webQa:removePage',
+      'webSummary:listByPage', 'webSummary:get', 'webSummary:start', 'webSummary:complete',
+      'webSummary:fail', 'webSummary:cancel', 'webSummary:remove', 'webSummary:readAsset',
+    ]) expect(channels.has(channel), channel).toBe(true)
+    for (const channel of [
+      'preview:openAndCapture', 'preview:showCached', 'preview:captureSnapshot', 'preview:summaryPdf',
+      'webQa:archive', 'webQa:getPreview', 'webQa:findAppearance', 'webQa:getSnapshot',
+    ]) expect(channels.has(channel), channel).toBe(false)
+
+    const unknown = { sender: {}, senderFrame: { url: 'https://evil.test' } }
+    const subframe = { sender: trustedSender, senderFrame: { url: 'https://evil.test/frame' } }
+    for (const channel of ['preview:readCurrentSource', 'preview:prepareSummary', 'webQa:listPages', 'webSummary:listByPage']) {
+      const handler = appPath.handlers.get(channel)!
+      expect(() => handler(unknown, { pageId: 'page-1', entryUrl: 'https://example.org' }), channel).toThrow('拒绝')
+      expect(() => handler(subframe, { pageId: 'page-1', entryUrl: 'https://example.org' }), channel).toThrow('拒绝')
+    }
+  })
+
   it('records the result of a valid import and a malformed follow-up import', () => {
     initDb()
     importAll(backup('paper-1'))
@@ -95,35 +122,36 @@ describe('same backup import task before and after IPC boundary changes', () => 
     })
   })
 
-  it('round-trips web QA through the global backup and rejects broken snapshot references before clearing data', () => {
-    const html = '<!DOCTYPE html><html>动态正文</html>'
-    getWebQaRepository().create({
-      sessionId: 'web-s1', messageId: 'web-m1', question: '文章结论？', createdAt: 10,
-      snapshot: { finalUrl: 'https://example.org/article', title: '文章', html,
-        capturedAt: 9, byteLength: Buffer.byteLength(html, 'utf8'),
-        contentHash: createHash('sha256').update(html).digest('hex') },
+  it('round-trips live web QA through the global backup and rejects broken page references before clearing data', () => {
+    const page = getWebQaRepository().upsertPage({
+      entryUrl: 'https://example.org/article', lastFinalUrl: 'https://example.org/article',
+      title: '文章', openedAt: 9,
     })
-    const snapshotId = getWebQaRepository().exportBackup().snapshots[0].id
-    expect(getWebQaRepository().getPreview(snapshotId)?.preview.blocks.length).toBeGreaterThan(0)
+    getWebQaRepository().createSession({
+      sessionId: 'web-s1', pageId: page.id, questionId: 'web-q1', assistantId: 'web-a1',
+      question: '文章结论？', modelId: 'model', createdAt: 10,
+      source: { sourceUrl: 'https://example.org/article', sourceTitle: '文章',
+        sourceHash: createHash('sha256').update('动态正文').digest('hex'), sourceReadAt: 9 },
+    })
+    getWebQaRepository().updateMessage('web-a1', { content: '结论', status: 'completed' })
     const saved = exportAll()
-    expect(saved.webQa).toEqual(getWebQaRepository().exportBackup())
-    expect(saved.webQa.pages).toHaveLength(1)
-    expect(saved.webQa.snapshots[0].pageId).toBe(saved.webQa.pages[0].id)
+    expect(saved.liveWeb.pages).toEqual(getWebQaRepository().exportBackup().pages)
+    expect(saved.liveWeb.pages).toHaveLength(1)
+    expect(saved.liveWeb.sessions[0].pageId).toBe(saved.liveWeb.pages[0].id)
     clearAll()
-    expect(getWebQaRepository().list()).toHaveLength(0)
     expect(getWebQaRepository().listPages()).toHaveLength(0)
     importAll(saved)
-    expect(getWebQaRepository().get('web-s1')?.snapshot.html).toBe(html)
+    expect(getWebQaRepository().getSession('web-s1')?.messages[0].content).toBe('文章结论？')
 
     const invalidPage = structuredClone(saved)
-    invalidPage.webQa.snapshots[0].pageId = 'missing'
-    expect(() => importAll(invalidPage)).toThrow('网页')
-    expect(getWebQaRepository().get('web-s1')?.messages[0].content).toBe('文章结论？')
+    invalidPage.liveWeb.sessions[0].pageId = 'missing'
+    expect(() => importAll(invalidPage)).toThrow('pageId')
+    expect(getWebQaRepository().getSession('web-s1')?.messages[0].content).toBe('文章结论？')
 
     const invalid = structuredClone(saved)
-    invalid.webQa.sessions[0].snapshotId = 'missing'
-    expect(() => importAll(invalid)).toThrow('网页快照')
-    expect(getWebQaRepository().get('web-s1')?.snapshot.html).toBe(html)
+    invalid.liveWeb.messages[0].sessionId = 'missing'
+    expect(() => importAll(invalid)).toThrow('sessionId')
+    expect(getWebQaRepository().getSession('web-s1')?.messages[0].content).toBe('文章结论？')
   })
 
   it('keeps files untouched when a nested Docling record makes import fail', () => {
@@ -400,5 +428,90 @@ describe('PDF-only intelligence boundary', () => {
     registerIpc()
     expect([...appPath.handlers.keys()].filter(channel => channel.startsWith('paper:'))).toEqual([])
     expect(existsSync(join(__dirname, '../../electron/paperProtocol.ts'))).toBe(false)
+  })
+  it('binds completion to the stored page and every frozen source field, and releases terminal tasks', async () => {
+    initDb()
+    registerIpc()
+    const qa = getWebQaRepository()
+    const page = (url: string) => qa.upsertPage({ entryUrl: url, lastFinalUrl: url, title: url, openedAt: 1 }).id
+    const a = page('https://owner-a.example/'), b = page('https://owner-b.example/')
+    const source = { sourceUrl: 'https://source.example/', sourceTitle: 'title', sourceHash: 'b'.repeat(64), sourceReadAt: 2 }
+    const call = (channel: string, ...args: unknown[]) => appPath.handlers.get(channel)!(trustedEvent, ...args)
+    const changes = [{ pageId: b }, { source: { ...source, sourceReadAt: 3 } },
+      { source: { ...source, sourceTitle: 'elsewhere' } }, { source: { ...source, sourceUrl: 'https://other.example/' } },
+      { source: { ...source, sourceHash: 'f'.repeat(64) } }]
+    for (const [index, patch] of changes.entries()) {
+      const id = 'bound-' + index
+      const taskId = webSummaryTaskRegistry.create(id, a, source, [])
+      const mismatched = { id, pageId: a, modelId: 'm', source, createdAt: 3, ...patch }
+      expect(() => call('webSummary:start', mismatched, taskId)).toThrow('不匹配')
+      getWebSummaryRepository().start(mismatched)
+      await expect(call('webSummary:complete', { id, taskId, content: 'answer', truncated: false, updatedAt: 4 }))
+        .rejects.toThrow('不匹配')
+      expect(call('webSummary:get', id)).toMatchObject({ status: 'generating' })
+      webSummaryTaskRegistry.cancel(taskId)
+    }
+    for (const action of ['fail', 'cancel', 'remove']) {
+      const id = 'release-' + action
+      const taskId = webSummaryTaskRegistry.create(id, a, source, [])
+      call('webSummary:start', { id, pageId: a, modelId: 'm', source, createdAt: 3 }, taskId)
+      call('webSummary:' + action, id, 'stopped', 4, taskId)
+      expect(webSummaryTaskRegistry.size).toBe(0)
+    }
+  })
+  it('preserves both concurrent summaries after swapped completion/failure and rejects terminal replays', async () => {
+    initDb()
+    registerIpc()
+    const qa = getWebQaRepository()
+    const source = { sourceUrl: 'https://concurrent.example/', sourceTitle: 'title', sourceHash: 'b'.repeat(64), sourceReadAt: 2 }
+    const call = (name: string, ...args: unknown[]) => appPath.handlers.get('webSummary:' + name)!(trustedEvent, ...args)
+    const owners = ['concurrent-first', 'concurrent-second'].map(id => {
+      const url = 'https://' + id + '.example/'
+      const pageId = qa.upsertPage({ entryUrl: url, lastFinalUrl: url, title: id, openedAt: 2 }).id
+      const taskId = webSummaryTaskRegistry.create(id, pageId, source, [])
+      call('start', { id, pageId, source, modelId: 'm', createdAt: 3 }, taskId)
+      return { id, taskId, content: 'report', truncated: false, updatedAt: 5 }
+    })
+    for (const [index, owner] of owners.entries()) {
+      const other = owners[1 - index]
+      await expect(call('complete', { ...owner, taskId: other.taskId })).rejects.toThrow('不匹配')
+      expect(() => call('fail', owner.id, 'late', 5, other.taskId)).toThrow('不匹配')
+      expect(call('get', owner.id)).toMatchObject({ status: 'generating' })
+    }
+    const [first, second] = owners
+    expect(await call('complete', first)).toMatchObject({ status: 'completed' })
+    await expect(call('complete', first)).rejects.toThrow()
+    call('cancel', second.id, 'stop', 5)
+    await expect(call('complete', second)).rejects.toThrow()
+    expect(() => call('fail', second.id, 'late', 6, second.taskId)).toThrow()
+    expect(call('get', first.id)).toMatchObject({ status: 'completed' })
+    expect(call('get', second.id)).toMatchObject({ status: 'cancelled' })
+  })
+  it('expires the matching generating record and candidate bytes without affecting another generation', async () => {
+    initDb()
+    registerIpc()
+    vi.useFakeTimers()
+    try {
+      const source = { sourceUrl: 'https://expiry.example/', sourceTitle: 'Title', sourceHash: 'a'.repeat(64), sourceReadAt: 1 }
+      const pageId = getWebQaRepository().upsertPage({ entryUrl: source.sourceUrl, lastFinalUrl: source.sourceUrl, title: 'Title', openedAt: 1 }).id
+      const call = (name: string, ...args: unknown[]) => appPath.handlers.get('webSummary:' + name)!(trustedEvent, ...args)
+      const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1])
+      const candidate = { id: webSummaryAssetId('expire', 'image/png', bytes), materialId: 'p', mime: 'image/png' as const, bytes }
+      const input = { id: 'expire', pageId, source, modelId: 'm', createdAt: 2 }
+      const taskId = webSummaryTaskRegistry.create(input.id, pageId, source, [candidate])
+      call('start', input, taskId)
+      const delayed = webSummaryTaskRegistry.create('never-started', pageId, source, [])
+      const old = webSummaryTaskRegistry.create('replaced', pageId, source, [])
+      call('start', { ...input, id: 'replaced' }, old)
+      const repo = getWebSummaryRepository()
+      repo.remove('replaced')
+      repo.start({ ...input, id: 'replaced', createdAt: 3, source: { ...source, sourceHash: 'c'.repeat(64) } })
+      await vi.advanceTimersByTimeAsync(16 * 60_000)
+      expect(call('get', 'expire')).toMatchObject({ status: 'failed', error: expect.stringContaining('过期') })
+      expect(call('get', 'replaced')).toMatchObject({ status: 'generating', sourceHash: 'c'.repeat(64) })
+      expect(() => call('start', { ...input, id: 'never-started' }, delayed)).toThrow('失效')
+      expect(webSummaryTaskRegistry.size).toBe(0)
+      expect(bytes.every(value => value === 0)).toBe(true)
+    } finally { vi.useRealTimers() }
   })
 })

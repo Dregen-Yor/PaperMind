@@ -3,9 +3,10 @@ import type { DoclingCredentials } from './doclingConfig'
 import type { DoclingRecord } from '../utils/doclingDocument'
 import type { PaperAbstractReport } from '../utils/paperAbstract'
 import type { ChatMessageWrite, ChatMessagePatch } from './chatRun'
-import type { PreviewBounds, PreviewSnapshot } from './webPreview'
+import type { LiveWebReadRequest, LiveWebSource, LiveWebSummaryRequest, PreviewBounds, WebOpenResult } from './webPreview'
 import type { Conversation } from './chat'
-import type { WebPageSummary, WebQaAppendInput, WebQaCreateInput, WebQaMessage, WebQaMessagePatch, WebQaNewSessionInput, WebQaPageSessionSummary, WebQaSavedSession, WebQaSessionDetail, WebQaSessionSummary, WebSnapshotPreview } from './webQa'
+import type { LiveWebPageSummary, LiveWebQaSavedSession, LiveWebQaSessionSummary, WebPageUpsertInput, WebQaMessagePatch, WebQaTurnInput } from './webQa'
+import type { WebSummaryCompleteInput, WebSummaryPreparation, WebSummaryRecord, WebSummaryStartInput } from './webSummary'
 import type { DocumentSummaryApi } from './documentSummary'
 
 export type ChatConversationWrite = Omit<Conversation, 'messages'>
@@ -28,24 +29,26 @@ export interface DbApi {
   }
   documentSummary: DocumentSummaryApi
   webQa: {
-    listPages: () => Promise<WebPageSummary[]>
-    archive: (snapshot: PreviewSnapshot, openedAt: number) => Promise<WebPageSummary>
-    getPreview: (snapshotId: string) => Promise<WebSnapshotPreview | null>
-    findAppearance: (pageId: string, contentHash: string) => Promise<WebSnapshotPreview | null>
-    getSnapshot: (snapshotId: string) => Promise<PreviewSnapshot | null>
-    listSessions: (pageId: string) => Promise<WebQaPageSessionSummary[]>
-    getSession: (id: string) => Promise<WebQaSavedSession | null>
-    createSession: (input: WebQaNewSessionInput) => Promise<WebQaSavedSession>
-    appendTurn: (input: WebQaAppendInput) => Promise<WebQaSavedSession>
-    ensureAssistantForLastUser: (sessionId: string, assistantId: string, modelId: string) => Promise<WebQaSavedSession>
+    upsertPage: (input: WebPageUpsertInput) => Promise<LiveWebPageSummary>
+    listPages: () => Promise<LiveWebPageSummary[]>
+    getPage: (id: string) => Promise<LiveWebPageSummary | null>
+    listSessions: (pageId: string) => Promise<LiveWebQaSessionSummary[]>
+    getSession: (id: string) => Promise<LiveWebQaSavedSession | null>
+    createSession: (input: WebQaTurnInput) => Promise<LiveWebQaSavedSession>
+    appendTurn: (input: WebQaTurnInput) => Promise<LiveWebQaSavedSession>
+    updateMessage: (id: string, patch: WebQaMessagePatch) => Promise<void>
     removeSession: (id: string) => Promise<void>
     removePage: (id: string) => Promise<void>
-    list: () => Promise<WebQaSessionSummary[]>
-    get: (id: string) => Promise<WebQaSessionDetail | null>
-    create: (input: WebQaCreateInput) => Promise<WebQaSessionDetail>
-    addMessage: (message: WebQaMessage) => Promise<void>
-    updateMessage: (id: string, patch: WebQaMessagePatch) => Promise<void>
+  }
+  webSummary: {
+    listByPage: (pageId: string) => Promise<WebSummaryRecord[]>
+    get: (id: string) => Promise<WebSummaryRecord | null>
+    start: (input: WebSummaryStartInput, taskId: string) => Promise<WebSummaryRecord>
+    complete: (input: WebSummaryCompleteInput) => Promise<WebSummaryRecord>
+    fail: (id: string, error: string, updatedAt: number, taskId: string) => Promise<WebSummaryRecord>
+    cancel: (id: string, error: string, updatedAt: number) => Promise<WebSummaryRecord | null>
     remove: (id: string) => Promise<void>
+    readAsset: (id: string, summaryId: string) => Promise<string | null>
   }
   docling: {
     convert: (documentId: string) => Promise<DoclingRecord>
@@ -106,17 +109,15 @@ export interface DbApi {
 }
 
 export interface PreviewInvokeApi {
-  summaryPdf: (snapshotId: string) => Promise<string>
-  open: (url: string, bounds: PreviewBounds) => Promise<void>
-  openAndCapture: (url: string, bounds: PreviewBounds) => Promise<PreviewSnapshot>
+  open: (url: string, bounds: PreviewBounds) => Promise<WebOpenResult>
   setBounds: (bounds: PreviewBounds) => Promise<void>
-  showCached: (snapshotId: string, bounds: PreviewBounds) => Promise<boolean>
   back: () => Promise<void>
   forward: () => Promise<void>
   reload: () => Promise<void>
   close: () => Promise<void>
   openExternal: (url: string) => Promise<void>
-  captureSnapshot: () => Promise<PreviewSnapshot>
+  readCurrentSource: (request: LiveWebReadRequest) => Promise<LiveWebSource>
+  prepareSummary: (request: LiveWebSummaryRequest) => Promise<WebSummaryPreparation>
 }
 
 type IpcSurface = DbApi & { preview: PreviewInvokeApi }

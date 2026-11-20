@@ -1,7 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createHash } from 'node:crypto'
 import { createSummaryParser } from '../../electron/summaryParsing'
-import { parseHtmlSummary } from '../../electron/htmlSummary'
 import { OFFICIAL_DOCLING_CONFIG } from '../utils/doclingConfig'
 import type { ParsedDocument } from '../utils/doclingDocument'
 
@@ -21,19 +19,14 @@ function fixture() {
     repository, getCredentials: vi.fn(() => ({ apiKey: 'key' })),
     getOfficialConfig: vi.fn(() => OFFICIAL_DOCLING_CONFIG),
     readPaper: vi.fn(() => ({ base64: 'YQ==', title: '论文', name: 'paper.pdf' })),
-    getSnapshot: vi.fn(() => ({ html: '<article><p>完整的正文材料</p></article>', title: '网页', finalUrl: 'https://example.org', capturedAt: 1, contentHash: 'html-hash', byteLength: 50 })),
-    convertPdf: vi.fn(async () => document()), parseHtml: vi.fn(async () => document()),
+    convertPdf: vi.fn(async () => document()),
   }
   return { ...deps, deps, parser: createSummaryParser(deps), records, assets }
 }
 describe('summary parsing boundary', () => {
-  it('routes immutable HTML to native parsing and PDF to Docling', async () => {
+  it('routes PDF to Docling and refuses the retired snapshot parser', async () => {
     const f = fixture()
-    const web = await f.parser.parse('web', 'snapshot')
-    expect(web).toMatchObject({ kind: 'web', sourceId: 'snapshot', sourceHash: 'snapshot:html-hash:1', title: '网页' })
-    expect(web.document.items[0].text).toBe('完整的正文材料')
-    expect(f.convertPdf).not.toHaveBeenCalled()
-    expect(f.parseHtml).toHaveBeenCalledWith(expect.objectContaining({ html: expect.stringContaining('<article>') }))
+    expect(() => f.parser.parse('web', 'snapshot')).toThrow('实时网页接口')
     const paper = await f.parser.parse('paper', 'paper')
     expect(paper.document.items[0].text).toBe('完整的正文材料')
     expect(f.convertPdf).toHaveBeenCalledWith(new Uint8Array([97]), 'paper.pdf', { apiKey: 'key' })
@@ -59,33 +52,6 @@ describe('summary parsing boundary', () => {
     f.getOfficialConfig.mockReturnValue({ ...structuredClone(OFFICIAL_DOCLING_CONFIG), schemaVersion: 2 } as never)
     await f.parser.parse('paper', 'p')
     expect(f.convertPdf).toHaveBeenCalledTimes(2)
-  })
-  it('rebuilds webpage materials cached before Chrome archive images were supported', async () => {
-    const f = fixture()
-    const oldParserKey = createHash('sha256').update(JSON.stringify({ protocol: 'parsed-materials-v1', kind: 'web' })).digest('hex')
-    f.records.set('web:snapshot:materials', {
-      sourceHash: 'snapshot:html-hash:1',
-      payload: JSON.stringify({ protocol: 'parsed-materials-v1', input: {
-        kind: 'web', sourceId: 'snapshot', sourceHash: 'snapshot:html-hash:1',
-        parserKey: oldParserKey, title: '网页', document: document(),
-      } }),
-    })
-    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
-    const mime = [
-      'MIME-Version: 1.0', 'Content-Type: multipart/related; boundary="ChromeBoundary--"', '',
-      '--ChromeBoundary--', 'Content-Type: image/png', 'Content-Transfer-Encoding: base64',
-      'Content-Location: https://example.org/chart.png', '', png, '--ChromeBoundary----', '',
-    ].join('\r\n')
-    const parser = createSummaryParser({
-      ...f.deps,
-      getSnapshot: () => ({ ...f.getSnapshot(), html: '<article><img src="/chart.png" alt="Original chart"></article>', archiveMhtml: Buffer.from(mime).toString('base64') }),
-      parseHtml: parseHtmlSummary,
-    })
-    const result = await parser.parse('web', 'snapshot')
-    const picture = result.document.items.find(item => item.kind === 'picture')
-    expect(picture?.text).toBe('Original chart')
-    expect(picture?.images[0]?.data).toMatch(/^data:image\/png;base64,/)
-    expect(result.document.warnings).toEqual([])
   })
   it('rejects a replaced source before saving late parsing results', async () => {
     const f = fixture()

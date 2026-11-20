@@ -1,143 +1,134 @@
-import { ref } from 'vue'
+import { ref, shallowRef } from 'vue'
 import type { DbApi } from '../types/ipcContract'
-import type { PreviewApi, PreviewBounds } from '../types/webPreview'
-import type { WebPageSummary, WebSnapshotPreview } from '../types/webQa'
+import type { LiveWebNavigation, PreviewApi, PreviewBounds, WebSourceMetadata } from '../types/webPreview'
+import type { LiveWebPageSummary } from '../types/webQa'
+import { sourceMetadataFromLive } from '../utils/liveWebSource'
 import type { createWebQaController } from './useWebQa'
 
 type QaController = ReturnType<typeof createWebQaController>
-type WebRepository = Pick<DbApi['webQa'], 'listPages' | 'archive' | 'getPreview' | 'findAppearance' | 'removePage'>
-const zeroBounds = { x: 0, y: 0, width: 0, height: 0 }
+type WebRepository = Pick<DbApi['webQa'], 'upsertPage' | 'listPages' | 'getPage' | 'removePage'>
 
-export function useWebPageHistory(preview: PreviewApi, repository: WebRepository, qa: QaController, onArchive?: (snapshotId: string) => void) {
-  const pages = ref<WebPageSummary[]>([])
-  const selectedPage = ref<WebPageSummary | null>(null)
-  const selectedSnapshotPreview = ref<WebSnapshotPreview | null>(null)
-  const mode = ref<'live' | 'cached'>('live')
-  const nativeCached = ref(false)
-  const cacheLoadError = ref('')
-  const appearanceNotice = ref('')
+function messageOf(cause: unknown, fallback: string) {
+  return cause instanceof Error && cause.message ? cause.message : fallback
+}
+
+export function useWebPageHistory(
+  preview: PreviewApi,
+  repository: WebRepository,
+  qa: QaController,
+  now: () => number = () => Date.now(),
+) {
+  const pages = ref<LiveWebPageSummary[]>([])
+  const selectedPage = ref<LiveWebPageSummary | null>(null)
+  const lastOpenedPage = shallowRef<{ pageId: string, navigation: LiveWebNavigation }>()
+  const currentSource = ref<WebSourceMetadata | null>(null)
+  const comparisonError = ref('')
   let selectionVersion = 0
-
-  async function showSnapshot(snapshot: WebSnapshotPreview, bounds: PreviewBounds,
-    version: number, appearance?: WebSnapshotPreview | null): Promise<void> {
-    if (version !== selectionVersion) return
-    cacheLoadError.value = ''
-    appearanceNotice.value = ''
-    const matchingAppearance = !snapshot.hasOriginalAppearance && appearance?.hasOriginalAppearance
-      && appearance.contentHash === snapshot.contentHash ? appearance : null
-    const display = matchingAppearance ?? snapshot
-    const notice = matchingAppearance ? '外观来自同内容缓存；当前问答仍依据原快照' : ''
-    let shown = false
-    let errorMessage = ''
-    try {
-      shown = await preview.showCached(display.id, bounds)
-      if (display.hasOriginalAppearance && !shown) errorMessage = '原貌缓存无法加载，已改用阅读内容。'
-    } catch (error) {
-      errorMessage = `原貌缓存加载失败，已改用阅读内容：${error instanceof Error ? error.message : String(error)}`
-    }
-    if (version !== selectionVersion) return
-    nativeCached.value = shown
-    cacheLoadError.value = errorMessage
-    appearanceNotice.value = shown ? notice : ''
-    if (!shown) await preview.setBounds(zeroBounds)
-  }
+  let comparisonVersion = 0
 
   async function refreshPages() {
-    pages.value = await repository.listPages()
-    if (selectedPage.value) selectedPage.value = pages.value.find(p => p.id === selectedPage.value?.id) ?? null
+    const rows = await repository.listPages()
+    pages.value = rows
+    if (selectedPage.value) {
+      selectedPage.value = rows.find(page => page.id === selectedPage.value?.id) ?? selectedPage.value
+    }
   }
 
-  async function useArchivedPage(page: WebPageSummary, version: number) {
-    const cached = await repository.getPreview(page.latestSnapshotId)
-    if (version !== selectionVersion) throw new Error('网页选择已变化')
+  function selectRecord(page: LiveWebPageSummary, navigation?: LiveWebNavigation) {
     selectedPage.value = page
-    selectedSnapshotPreview.value = cached
-    qa.selectSnapshot(page.id, page.latestSnapshotId)
+    if (navigation) lastOpenedPage.value = { pageId: page.id, navigation }
+  }
+
+  async function selectStored(page: LiveWebPageSummary, version: number, navigation?: LiveWebNavigation) {
+    if (version !== selectionVersion) return false
+    selectRecord(page, navigation)
+    currentSource.value = null
+    comparisonError.value = ''
+    qa.selectPage(page.id, page.entryUrl)
     await qa.refresh().catch(() => {})
-    await refreshPages().catch(() => {})
-    if (version !== selectionVersion) throw new Error('网页选择已变化')
+    return version === selectionVersion
+  }
+
+  async function compareCurrent(page: LiveWebPageSummary, navigation: LiveWebNavigation, version = selectionVersion) {
+    const comparison = ++comparisonVersion
+    comparisonError.value = ''
+    try {
+      const source = await preview.readCurrentSource({ pageId: page.id, entryUrl: page.entryUrl, ...navigation })
+      if (comparison !== comparisonVersion || version !== selectionVersion || selectedPage.value?.id !== page.id) return null
+      const metadata = sourceMetadataFromLive(source)
+      currentSource.value = metadata
+      return metadata
+    } catch (cause) {
+      if (comparison === comparisonVersion && version === selectionVersion && selectedPage.value?.id === page.id) {
+        currentSource.value = null
+        comparisonError.value = `暂不能比较：${messageOf(cause, '当前网页读取失败')}`
+      }
+      return null
+    }
   }
 
   async function openExplicit(url: string, bounds: PreviewBounds) {
     const version = ++selectionVersion
-    mode.value = 'live'
-    nativeCached.value = false
-    cacheLoadError.value = ''
-    appearanceNotice.value = ''
-    selectedSnapshotPreview.value = null
-    const snapshot = await preview.openAndCapture(url, bounds)
+    comparisonError.value = ''
+    const opened = await preview.open(url, bounds)
     if (version !== selectionVersion) throw new Error('网页选择已变化')
-    const page = await repository.archive(snapshot, Date.now())
-    onArchive?.(page.latestSnapshotId)
+    const page = await repository.upsertPage({
+      entryUrl: opened.entryUrl,
+      lastFinalUrl: opened.finalUrl,
+      title: opened.title || opened.finalUrl,
+      openedAt: now(),
+    })
     if (version !== selectionVersion) throw new Error('网页选择已变化')
-    await useArchivedPage(page, version)
+    await selectStored(page, version, opened)
+    await refreshPages().catch(() => {})
+    if (version !== selectionVersion) throw new Error('网页选择已变化')
+    await compareCurrent(page, opened, version)
     return page
   }
 
-  async function openLive(url: string, bounds: PreviewBounds) {
+  async function selectPage(id: string, bounds: PreviewBounds, sessionId?: string): Promise<boolean> {
     const version = ++selectionVersion
-    mode.value = 'live'
-    nativeCached.value = false
-    cacheLoadError.value = ''
-    appearanceNotice.value = ''
-    await preview.open(url, bounds)
-    if (version !== selectionVersion) throw new Error('网页选择已变化')
-  }
+    const page = pages.value.find(item => item.id === id) ?? await repository.getPage(id)
+    if (!page) throw new Error('此网页记录已不存在')
+    await selectStored(page, version)
 
-  async function saveCurrent() {
-    const version = ++selectionVersion
-    const snapshot = await preview.captureSnapshot()
-    if (version !== selectionVersion) throw new Error('网页选择已变化')
-    const page = await repository.archive(snapshot, Date.now())
-    onArchive?.(page.latestSnapshotId)
-    if (version !== selectionVersion) throw new Error('网页选择已变化')
-    mode.value = 'live'
-    await useArchivedPage(page, version)
-    return page
-  }
-
-  async function selectPage(id: string, bounds: PreviewBounds): Promise<boolean> {
-    const version = ++selectionVersion
-    const page = pages.value.find(p => p.id === id)
-    if (!page) throw new Error('网页历史不存在')
-    const cached = await repository.getPreview(page.latestSnapshotId)
-    if (!cached) throw new Error('网页缓存不存在')
+    if (sessionId && version === selectionVersion) await qa.load(sessionId, page.id)
     if (version !== selectionVersion) return false
-    await showSnapshot(cached, bounds, version)
+    const opened = await preview.open(page.entryUrl, bounds)
     if (version !== selectionVersion) return false
-    selectedPage.value = page
-    selectedSnapshotPreview.value = cached
-    mode.value = 'cached'
-    qa.selectSnapshot(page.id, page.latestSnapshotId)
-    await qa.refresh().catch(() => {})
+    const refreshed = await repository.upsertPage({
+      entryUrl: page.entryUrl,
+      lastFinalUrl: opened.finalUrl,
+      title: opened.title || page.title || opened.finalUrl,
+      openedAt: now(),
+    })
+    if (version !== selectionVersion) return false
+    selectRecord(refreshed, opened)
+    await refreshPages().catch(() => {})
+    await compareCurrent(refreshed, opened, version)
     return version === selectionVersion
   }
 
-  async function selectSession(id: string, bounds: PreviewBounds, expectedPageId?: string): Promise<boolean> {
-    const version = ++selectionVersion
+  async function selectSession(id: string, expectedPageId?: string): Promise<boolean> {
+    const version = selectionVersion
     await qa.load(id, expectedPageId)
-    if (version !== selectionVersion) return false
-    const session = qa.currentSession.value
-    if (!session) throw new Error('网页会话不存在')
-    const cached = await repository.getPreview(session.snapshotId)
-    if (!cached) throw new Error('网页缓存不存在')
-    if (cached.pageId !== session.pageId) throw new Error('网页缓存与会话来源不一致')
-    const page = pages.value.find(p => p.id === session.pageId) ?? selectedPage.value
-    const appearance = !cached.hasOriginalAppearance
-      ? await repository.findAppearance(session.pageId, cached.contentHash) : null
-    if (version !== selectionVersion) return false
-    await showSnapshot(cached, bounds, version, appearance)
-    if (version !== selectionVersion) return false
-    selectedPage.value = page
-    selectedSnapshotPreview.value = cached
-    mode.value = 'cached'
-    await qa.refresh().catch(() => {})
     return version === selectionVersion
   }
 
-  async function refreshPage(bounds: PreviewBounds) {
-    if (!selectedPage.value) throw new Error('请先选择网页')
-    return openExplicit(selectedPage.value.canonicalUrl, bounds)
+  async function resolveNavigated(url: string) {
+    const current = selectedPage.value
+    if (current && (url === current.entryUrl || url === current.lastFinalUrl)) return current
+    const version = ++selectionVersion
+    const page = await repository.upsertPage({
+      entryUrl: url,
+      lastFinalUrl: url,
+      title: url,
+      openedAt: now(),
+    })
+    if (version !== selectionVersion) throw new Error('网页选择已变化')
+    await selectStored(page, version)
+    await refreshPages().catch(() => {})
+    return page
   }
 
   async function removePage(id: string) {
@@ -145,29 +136,41 @@ export function useWebPageHistory(preview: PreviewApi, repository: WebRepository
     await repository.removePage(id)
     if (selectedPage.value?.id === id) {
       selectedPage.value = null
-      selectedSnapshotPreview.value = null
-      nativeCached.value = false
-      cacheLoadError.value = ''
-      appearanceNotice.value = ''
-      qa.selectSnapshot('', '')
-      mode.value = 'live'
-      await preview.close().catch(() => {})
+      currentSource.value = null
+      comparisonError.value = ''
+      qa.selectPage('', '')
     }
     await refreshPages()
   }
 
   function clearSelection() {
     ++selectionVersion
-    qa.selectSnapshot('', '')
     selectedPage.value = null
-    selectedSnapshotPreview.value = null
-    nativeCached.value = false
-    cacheLoadError.value = ''
-    appearanceNotice.value = ''
-    mode.value = 'cached'
-    void preview.setBounds(zeroBounds).catch(() => {})
+    currentSource.value = null
+    comparisonError.value = ''
+    qa.selectPage('', '')
   }
 
-  return { pages, selectedPage, selectedSnapshotPreview, sessions: qa.sessions, mode, nativeCached, cacheLoadError, appearanceNotice,
-    refreshPages, openExplicit, openLive, saveCurrent, selectPage, selectSession, refreshPage, removePage, clearSelection }
+  return {
+    pages,
+    selectedPage,
+    lastOpenedPage,
+    currentSource,
+    comparisonError,
+    sessions: qa.sessions,
+    refreshPages,
+    invalidateNavigation() {
+      comparisonVersion++
+      currentSource.value = null
+      comparisonError.value = ''
+      qa.detachNavigation()
+    },
+    compareCurrent,
+    openExplicit,
+    selectPage,
+    selectSession,
+    resolveNavigated,
+    removePage,
+    clearSelection,
+  }
 }

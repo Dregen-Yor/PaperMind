@@ -16,6 +16,7 @@ import { docx, documentXml } from './fixtures/docxPackage'
 const root = mkdtempSync(join(tmpdir(), 'papermind-document-backup-'))
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0ioAAAAASUVORK5CYII=', 'base64')
+const TEST_BACKUP_BUDGET = 20 * 1024 * 1024
 let direct: Database.Database
 function legacy() {
   return {
@@ -49,9 +50,9 @@ afterEach(() => direct.close())
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 
 describe('portable document backups', () => {
-  it('imports legacy paper IDs and relations and exports only document schema v2', () => {
+  it('imports legacy paper IDs and relations and exports document schema v3', () => {
     const saved = exportAll()
-    expect(saved.version).toBe(2)
+    expect(saved.version).toBe(3)
     expect(saved).not.toHaveProperty('papers')
     expect(saved.documents).toEqual([expect.objectContaining({ id: 'paper-1', type: 'pdf', sourceName: 'paper.pdf' })])
     expect(saved.conversations[0].documentIds).toEqual(['paper-1'])
@@ -153,28 +154,28 @@ describe('portable document backups', () => {
     b.resources = []
     const encoded = bytes.toString('base64')
     const hash = sha(bytes)
-    b.documents = Array.from({ length: 129 }, (_, i) => ({ ...b.documents[0], id: `doc-${i}`,
+    b.documents = Array.from({ length: 3 }, (_, i) => ({ ...b.documents[0], id: `doc-${i}`,
       sourceData: encoded, sourceSize: bytes.length, sourceHash: hash }))
-    expect(() => normalizeBackupToDocuments(b)).toThrow(/总大小/)
+    expect(() => normalizeBackupToDocuments(b, TEST_BACKUP_BUDGET)).toThrow(/总大小/)
   })
 
   it.each(['data', 'sourceData', 'fileData', 'archiveMhtml', 'visualPdf'])('charges opaque %s metadata by its actual UTF-8 byte length', field => {
-    const value = '文'.repeat(10 * 1024 * 1024)
-    expect(Buffer.byteLength(value) * 40).toBe(1_258_291_200)
+    const value = '文'.repeat(256 * 1024)
+    expect(Buffer.byteLength(value) * 30).toBeGreaterThan(TEST_BACKUP_BUDGET)
     const b = legacy()
     const backup = { ...b, conversations: [{ ...b.conversations[0], messages: [{ ...b.conversations[0].messages[0],
-      sources: Array.from({ length: 40 }, () => ({ label: 'opaque metadata', [field]: value })),
+      sources: Array.from({ length: 30 }, () => ({ label: 'opaque metadata', [field]: value })),
     }] }] }
-    expect(() => normalizeBackupToDocuments(backup)).toThrow(/总大小/)
+    expect(() => normalizeBackupToDocuments(backup, TEST_BACKUP_BUDGET)).toThrow(/总大小/)
   })
 
   it('charges opaque base64-looking data metadata as UTF-8 rather than decoded bytes', () => {
-    const value = 'A'.repeat(32 * 1024 * 1024)
+    const value = 'A'.repeat(1024 * 1024)
     const b = legacy()
     const backup = { ...b, conversations: [{ ...b.conversations[0], messages: [{ ...b.conversations[0].messages[0],
-      sources: Array.from({ length: 33 }, () => ({ label: 'opaque metadata', data: value })),
+      sources: Array.from({ length: 21 }, () => ({ label: 'opaque metadata', data: value })),
     }] }] }
-    expect(() => normalizeBackupToDocuments(backup)).toThrow(/总大小/)
+    expect(() => normalizeBackupToDocuments(backup, TEST_BACKUP_BUDGET)).toThrow(/总大小/)
   })
 
   it('counts validated document sourceData by decoded bytes when its encoded representation exceeds the aggregate limit', () => {
@@ -183,15 +184,15 @@ describe('portable document backups', () => {
     const encoded = bytes.toString('base64')
     const hash = sha(bytes)
     const b = markdown()
-    const backup = { ...b, resources: [], documents: Array.from({ length: 97 }, (_, i) => ({ ...b.documents[0],
+    const backup = { ...b, resources: [], documents: Array.from({ length: 2 }, (_, i) => ({ ...b.documents[0],
       id: `pdf-${i}`, type: 'pdf', sourceName: 'paper.pdf', sourceData: encoded, sourceSize: bytes.length, sourceHash: hash,
     })) }
-    expect(encoded.length * 97).toBeGreaterThan(1024 * 1024 * 1024)
-    expect(bytes.length * 97).toBe(813_694_976)
-    const normalized = normalizeBackupToDocuments(backup)
-    expect(normalized.documents).toHaveLength(97)
-    expect(normalized.documents[96].sourceData).toBe(encoded)
-    expect(normalized.documents[96].sourceHash).toBe(hash)
+    expect(encoded.length * 2).toBeGreaterThan(TEST_BACKUP_BUDGET)
+    expect(bytes.length * 2).toBeLessThan(TEST_BACKUP_BUDGET)
+    const normalized = normalizeBackupToDocuments(backup, TEST_BACKUP_BUDGET)
+    expect(normalized.documents).toHaveLength(2)
+    expect(normalized.documents[1].sourceData).toBe(encoded)
+    expect(normalized.documents[1].sourceHash).toBe(hash)
   })
 
   it('rejects resource symlinks on export without reading their target', () => {

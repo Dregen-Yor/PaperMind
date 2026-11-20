@@ -23,7 +23,7 @@ asynchronous to the renderer at the IPC boundary.
 
 ## Schema Snapshot
 
-The current document schema has 21 tables:
+The current application schema has 22 tables:
 
 | Domain | Tables |
 |---|---|
@@ -31,8 +31,8 @@ The current document schema has 21 tables:
 | Versioning and file recovery | `papermind_schema_versions`, `paper_file_transactions` |
 | Retrieval | `document_indexes`, `document_trees` |
 | Legacy Docling/summary | `document_parses`, `document_assets`, `abstract_checkpoints`, `document_abstracts` |
-| Web archive/QA | `web_pages`, `web_snapshots`, `web_qa_sessions`, `web_qa_messages` |
-| Unified summary | `document_summary_records`, `document_summary_assets` |
+| Live web records | `web_pages`, `web_qa_sessions`, `web_qa_messages`, `web_summaries`, `web_summary_assets` |
+| PDF summary | `document_summary_records`, `document_summary_assets` |
 
 `documents.type` is `pdf`, `docx`, or `markdown`. Rows store a logical
 identity (`source_name`, `source_hash`, `source_size`), never a filesystem
@@ -54,15 +54,14 @@ old totals into new documents.
 | `documentSchemaMigration.ts` | Reversible SQL preparation, finalization, and rollback of the document domain |
 | `documentMigration.ts` | Phase journal coordinating file copies, SQL preparation, verification, and cleanup |
 | `legacyPaperRecovery.ts` | One-time recovery of interrupted pre-document paper-file journals |
-| `backupValidation.ts` | Runtime validation and v1→v2 normalization before import, including DOCX preflight |
+| `backupValidation.ts` | Runtime validation and v1/v2→v3 normalization before import, including DOCX preflight |
 | `docling.ts` | Legacy Docling parse/image repository |
-| `documentSummary.ts` | Unified materials/report/task records and assets |
+| `documentSummary.ts` | PDF materials/report/task records and assets |
 | `paperAbstract.ts` | Compatibility paper-summary record |
 | `abstractCheckpoint.ts` | Legacy checkpoint repository |
-| `webQa.ts` | Web pages, snapshots, sessions, and messages |
-| `webQaMigration.ts` | Legacy web-history migration |
-| `webArchiveHash.ts` | Archive identity |
-| `webVisualPdf.ts` | Saved visual-PDF validation |
+| `webQa.ts` | Live-web page metadata, sessions, and immutable-source messages |
+| `webSummary.ts` | Historical web summaries and referenced image assets |
+| `webQaMigration.ts` | Transactional legacy snapshot-history migration |
 
 `index.ts` still contains knowledge-base, chat, highlight, setting, index,
 tree, and backup orchestration, plus `requirePdfDocument`, the main-process
@@ -119,10 +118,10 @@ every phase boundary.
 - document indexes and legacy trees;
 - legacy Docling records/assets and paper summaries;
 - unified summary records/assets;
-- archived web pages/snapshots and web QA;
+- live-web page metadata, complete web QA, historical summaries, and referenced summary assets;
 - settings.
 
-New exports use backup `version: 2`. Plaintext API keys are removed by
+New exports use backup `version: 3`. Plaintext API keys are removed by
 default. `abstract_checkpoints`, render caches, and reading positions are not
 exported. Do not say that every database row is included.
 

@@ -4,7 +4,7 @@
       <div class="conversation-picker">
         <select id="web-qa-history" aria-label="当前网页对话" :value="session?.id || ''" :disabled="restoringHistory" @change="onHistoryChange">
           <option value="">新对话</option>
-          <option v-for="(item, index) in sessions" :key="item.id" :value="item.id" :title="`${formatTime(item.createdAt)} · ${item.title || item.finalUrl}`">{{ 'firstQuestion' in item && item.firstQuestion ? item.firstQuestion : `对话 ${index + 1}` }}</option>
+          <option v-for="(item, index) in sessions" :key="item.id" :value="item.id" :title="`${formatTime(item.createdAt)} · ${sessionLabel(item)}`">{{ 'firstQuestion' in item && item.firstQuestion ? item.firstQuestion : `对话 ${index + 1}` }}</option>
         </select>
         <ArrowDown aria-hidden="true" />
       </div>
@@ -18,27 +18,22 @@
           <label for="web-page-history">网页历史</label>
           <select id="web-page-history" data-action="history-page" :value="selectedPageId || ''" @change="onPageChange">
             <option value="">选择已保存网页</option>
-            <option v-for="page in pages || []" :key="page.id" :value="page.id">{{ page.title || page.canonicalUrl }} · {{ page.sessionCount }} 个会话</option>
+            <option v-for="page in pages || []" :key="page.id" :value="page.id">{{ page.title || page.entryUrl }} · {{ page.sessionCount }} 个问答会话</option>
           </select>
           <button v-if="selectedPageId" type="button" data-action="remove-page" title="删除此网页和全部会话" @click="emit('remove-page', selectedPageId)">删除</button>
         </div>
-        <p v-if="selectedPage" class="page-meta">{{ selectedPage.snapshotCount }} 个缓存版本 · {{ formatSize(selectedPage.totalBytes) }} · 最近打开 {{ formatTime(selectedPage.lastOpenedAt) }}</p>
-        <div v-if="session" class="source-card">
-          <span class="source-kicker">本轮依据的网页快照</span>
-          <strong :title="session.title">{{ session.title || '未命名网页' }}</strong>
-          <span class="source-url" :title="session.finalUrl">{{ session.finalUrl }}</span>
+        <p v-if="selectedPage" class="page-meta">{{ selectedPage.sessionCount }} 个问答会话 · {{ selectedPage.summaryCount }} 个摘要 · 最近打开 {{ formatTime(selectedPage.lastOpenedAt) }}</p>
+        <div v-if="sessionSource" class="source-card">
+          <span class="source-kicker">最近一问读取的实时网页</span>
+          <strong :title="sessionSource.title">{{ sessionSource.title || '未命名网页' }}</strong>
+          <span class="source-url" :title="sessionSource.url">{{ sessionSource.url }}</span>
           <div class="source-meta">
-            <span>{{ formatTime(session.capturedAt) }}</span>
-            <span>{{ formatSize(session.byteLength) }}</span>
+            <span>读取于 {{ formatTime(sessionSource.readAt) }}</span>
             <button type="button" @click="emit('open-source')">打开原网址 ↗</button>
           </div>
         </div>
       </div>
     </details>
-    <div v-if="sourceChanged && session" class="source-warning" role="status">
-      当前网页已变化；此会话仍依据上方保存的快照。
-      <button type="button" @click="emit('new')">为当前网页新建问答</button>
-    </div>
 
     <div class="qa-scroll" ref="messagesRef" aria-live="polite" @scroll="onScroll">
       <div v-if="!session || !session.messages.length" class="empty-qa">
@@ -56,8 +51,14 @@
           <div class="msg-avatar" aria-hidden="true"><span v-if="message.role === 'user'">你</span><img v-else :src="paperMindMarkLight" alt="" /></div>
           <div class="msg-body">
             <div v-if="message.role === 'assistant'" class="msg-author">PaperMind</div>
+            <small v-if="message.role === 'user' && message.sourceHash" class="msg-source">
+              来源指纹 {{ message.sourceHash }}
+            </small>
             <MarkdownContent v-if="message.role === 'assistant' && message.content" :content="message.content" class="msg-content" />
             <p v-else-if="message.content" class="msg-content plain">{{ message.content }}</p>
+            <p v-if="message.role === 'user' && message.sourceUrl" class="question-source">
+              读取于 {{ formatTime(message.sourceReadAt || message.createdAt) }} · <span :title="message.sourceUrl">{{ message.sourceUrl }}</span>
+            </p>
             <div v-if="message.role === 'assistant' && message.status === 'streaming' && !streamedText" class="typing" role="status" aria-label="正在生成回答"><span /><span /><span /></div>
             <p v-if="message.role === 'assistant' && message.status !== 'completed' && message.status !== 'streaming'" class="message-error">{{ message.error || '回答未完成' }}</p>
           </div>
@@ -85,7 +86,7 @@
           <button v-else type="button" class="send-button" data-action="send-question" aria-label="发送消息" :disabled="!canAsk || !draft.trim()" @click="submit"><Top aria-hidden="true" /></button>
         </div>
       </div>
-      <p v-if="!session" class="privacy-note">提问会将已保存网页的完整 DOM 发送到所选模型服务，并在本机保存问答。</p>
+      <p class="privacy-note">PaperMind 将读取当前网页内容并发送给所选模型服务。网页本身不会保存，问答或摘要结果会保存在本机。</p>
     </div>
   </section>
 </template>
@@ -96,19 +97,20 @@ import { ArrowDown, ArrowRight, Document, Plus, Top } from '@element-plus/icons-
 import { useChatScroll } from '../utils/chatScroll'
 import MarkdownContent from './MarkdownContent.vue'
 import ChatProfileSelect, { type ChatProfileOption } from './ChatProfileSelect.vue'
-import type { WebPageSummary, WebQaMessage, WebQaSessionSummary } from '../types/webQa'
+import type { LiveWebPageSummary, LiveWebQaSavedSession, LiveWebQaSessionSummary } from '../types/webQa'
+
+type SessionOption = LiveWebQaSessionSummary
 
 const props = defineProps<{
-  session: (WebQaSessionSummary & { messages: WebQaMessage[] }) | null
-  sessions: WebQaSessionSummary[]
-  pages?: WebPageSummary[]
+  session: LiveWebQaSavedSession | null
+  sessions: SessionOption[]
+  pages?: LiveWebPageSummary[]
   selectedPageId?: string
   busy: boolean
   restoringHistory?: boolean
   error: string
   streamedText: string
   canAsk: boolean
-  sourceChanged: boolean
   modelName: string
   profiles?: ChatProfileOption[]
   profileId?: string
@@ -142,17 +144,26 @@ const { following, onScroll, scrollToBottom } = useChatScroll(messagesRef)
 watch(() => props.session?.id, () => { void scrollToBottom(true) }, { immediate: true })
 watch(() => [props.streamedText, props.session?.messages.length, props.session?.messages.at(-1)?.content], () => { void scrollToBottom() })
 const selectedPage = computed(() => props.pages?.find(page => page.id === props.selectedPageId))
-watch(() => [props.session?.id, props.session?.messages.at(-1)?.status] as const,
-  ([id, status], [oldId, oldStatus]) => {
-    if (id !== oldId) {
-      draft.value = ''
-      return
+const sessionSource = computed(() => {
+  const latestQuestion = props.session?.messages.findLast(message => message.role === 'user' && !!message.sourceUrl)
+  if (latestQuestion?.sourceUrl) {
+    return {
+      title: latestQuestion.sourceTitle || '',
+      url: latestQuestion.sourceUrl,
+      readAt: latestQuestion.sourceReadAt || latestQuestion.createdAt,
+      byteLength: 0,
     }
-    if (status === 'completed' && oldStatus !== 'completed') {
-      const lastQuestion = props.session?.messages.findLast(message => message.role === 'user')?.content
-      if (draft.value === lastQuestion) draft.value = ''
-    }
-  })
+  }
+  return null
+})
+let draftRevision = 0
+watch(draft, () => { draftRevision++ }, { flush: 'sync' })
+watch(() => props.selectedPageId, () => { draft.value = '' })
+function submittedDraft() {
+  const revision = draftRevision
+  return () => { if (revision === draftRevision) draft.value = '' }
+}
+defineExpose({ submittedDraft })
 const canRetry = computed(() => {
   const last = props.session?.messages.at(-1)
   return !props.busy && last?.role === 'assistant'
@@ -160,7 +171,9 @@ const canRetry = computed(() => {
 })
 
 function formatTime(value: number) { return new Date(value).toLocaleString('zh-CN') }
-function formatSize(value: number) { return `${Math.max(1, Math.round(value / 1024))} KB` }
+function sessionLabel(item: SessionOption) {
+  return item.firstQuestion || '网页问答'
+}
 function onHistoryChange(event: Event) {
   const id = (event.target as HTMLSelectElement).value
   if (id) emit('load', id)
@@ -181,16 +194,14 @@ function submit() {
     emit('send', draft.value.trim())
   }
 }
-function clearDraft() { draft.value = '' }
-defineExpose({ clearDraft })
 </script>
 
 <style scoped>
 .back-to-bottom { align-self: center; margin: 6px; padding: 6px 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg-base); color: var(--accent); cursor: pointer; font-size: 12px; }
 .web-qa-panel { display: flex; flex-direction: column; width: 100%; min-width: 0; height: 100%; min-height: 0; overflow: hidden; background: var(--bg-surface); color: var(--text-primary); }
 .source-kicker { display: block; color: var(--accent); font-size: 10px; font-weight: 700; letter-spacing: .15em; }
-.new-button, .source-meta button, .source-warning button, .retry-button { border: 0; background: transparent; color: var(--accent); cursor: pointer; font-size: 12px; }
-.new-button:hover, .source-meta button:hover, .source-warning button:hover, .retry-button:hover { text-decoration: underline; }
+.new-button, .source-meta button, .retry-button { border: 0; background: transparent; color: var(--accent); cursor: pointer; font-size: 12px; }
+.new-button:hover, .source-meta button:hover, .retry-button:hover { text-decoration: underline; }
 .session-toolbar { display: flex; align-items: center; gap: 9px; min-width: 0; padding: 8px 0; }
 .session-toolbar label { flex-shrink: 0; color: var(--text-muted); font-size: 11px; }
 .session-toolbar select { min-width: 0; flex: 1; padding: 6px 8px; border: 1px solid var(--border); border-radius: 5px; outline-color: var(--accent); background: var(--bg-base); color: var(--text-primary); font-size: 12px; }
@@ -201,8 +212,7 @@ defineExpose({ clearDraft })
 .source-url { overflow: hidden; color: var(--text-muted); font-size: 11px; white-space: nowrap; text-overflow: ellipsis; }
 .source-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; color: var(--text-muted); font-size: 10px; }
 .source-meta button { margin-left: auto; font-size: 10px; }
-.source-warning { margin: 10px 22px 0; padding: 9px 12px; border: 1px solid var(--accent-dim); border-radius: 5px; color: var(--accent); background: var(--bg-base); font-size: 11px; line-height: 1.6; }
-.source-warning button { display: block; padding: 3px 0 0; font-weight: 600; }
+.question-source { margin: 5px 0 0; color: var(--text-muted); font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
 .message-error, .composer-error { color: var(--danger); font-size: 12px; line-height: 1.5; }
 .retry-button { align-self: flex-start; font-weight: 600; }
 .empty-qa { width: 100%; max-width: 380px; margin: auto; padding: 20px 0; display: flex; flex-direction: column; align-items: center; text-align: center; }

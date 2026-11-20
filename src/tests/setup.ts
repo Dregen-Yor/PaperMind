@@ -29,7 +29,9 @@ const mockDb = {
     readAsset: vi.fn().mockResolvedValue(null),
   },
   webQa: {
+    upsertPage: vi.fn().mockRejectedValue(new Error('未配置网页打开测试结果')),
     listPages: vi.fn().mockResolvedValue([]),
+    getPage: vi.fn().mockResolvedValue(null),
     archive: vi.fn().mockRejectedValue(new Error('未配置网页归档测试结果')),
     getPreview: vi.fn().mockResolvedValue(null),
     findAppearance: vi.fn().mockResolvedValue(null),
@@ -54,6 +56,16 @@ const mockDb = {
     addMessage: vi.fn().mockResolvedValue(undefined),
     updateMessage: vi.fn().mockResolvedValue(undefined),
     remove: vi.fn().mockResolvedValue(undefined),
+  },
+  webSummary: {
+    listByPage: vi.fn().mockResolvedValue([]),
+    get: vi.fn().mockResolvedValue(null),
+    start: vi.fn().mockRejectedValue(new Error('未配置网页摘要开始结果')),
+    complete: vi.fn().mockRejectedValue(new Error('未配置网页摘要完成结果')),
+    fail: vi.fn().mockRejectedValue(new Error('未配置网页摘要失败结果')),
+    cancel: vi.fn().mockRejectedValue(new Error('未配置网页摘要取消结果')),
+    remove: vi.fn().mockResolvedValue(undefined),
+    readAsset: vi.fn().mockResolvedValue(null),
   },
   docling: {
     convert: vi.fn().mockRejectedValue(new Error('未配置测试解析结果')),
@@ -114,3 +126,15 @@ const mockDb = {
 Object.defineProperty(globalThis, 'window', { value: globalThis, writable: true })
 ;(globalThis as any).window.db = mockDb
 ;(globalThis as any).mockDb = mockDb
+;(globalThis as any).window.preview = {
+  open: vi.fn().mockRejectedValue(new Error('未配置网页打开结果')),
+  setBounds: vi.fn().mockResolvedValue(undefined),
+  back: vi.fn().mockResolvedValue(undefined),
+  forward: vi.fn().mockResolvedValue(undefined),
+  reload: vi.fn().mockResolvedValue(undefined),
+  close: vi.fn().mockResolvedValue(undefined),
+  openExternal: vi.fn().mockResolvedValue(undefined),
+  readCurrentSource: vi.fn().mockRejectedValue(new Error('未配置实时网页来源')),
+  prepareSummary: vi.fn().mockRejectedValue(new Error('未配置实时网页摘要材料')),
+  onState: vi.fn(() => () => {}),
+}

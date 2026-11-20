@@ -11,7 +11,7 @@ PaperMind 是基于 Electron、Vue 3、Pinia、TypeScript 和 SQLite 的桌面�
 - PDF 批注与阅读笔记；
 - 基于 E-k5 索引的多论文 RAG 问答；
 - 论文和网页材料的结构化摘要；
-- 隔离式网页预览、快照保存和网页问答；
+- 隔离式实时网页预览、完整问答记录和历史摘要；
 - 本地数据备份与恢复。
 
 ## 2. 运行时边界
@@ -31,7 +31,7 @@ Electron main process
   └─ official Docling HTTPS client
                 │
                 ├─ SQLite + userData/documents
-                └─ Docling and captured web resources
+                └─ Docling + transient live-web task memory
 ```
 
 `src/` 不是纯 renderer 目录。`src/types/` 以及部分无浏览器副作用的 `src/utils/` 同时被 Electron 主进程和 benchmark 引用。共享模块不得在导入时访问 DOM、Pinia 或 Electron renderer API。
@@ -55,7 +55,7 @@ PDF、DOCX 和 Markdown 共用一个文档记录、一个受管源文件位置�
 
 问答、E-k5 索引、摘要、高亮和笔记目前仅对 PDF 开放。这一限制由主进程在每个相关 IPC 入口按文档类型强制执行，隐藏界面控件不算数。
 
-网页内容不进入这套注册表：`WebPreviewView`、MHTML 快照、网页问答和网页摘要保持原有链路不变。
+网页内容不进入这套注册表：`WebPreviewView` 保持独立的实时网页路径，直接加载 HTTPS 网站；问答与摘要只在任务执行时读取当前渲染 DOM，网页正文不持久化。
 
 ### 论文问答
 
@@ -63,7 +63,7 @@ PDF、DOCX 和 Markdown 共用一个文档记录、一个受管源文件位置�
 
 ### 结构化摘要
 
-当前统一摘要链路为：
+当前 PDF 摘要链路为：
 
 ```text
 visualSummary store
@@ -73,7 +73,7 @@ visualSummary store
   → report cache
 ```
 
-该路径当前只支持 OpenAI-compatible 配置。`abstractCheckpoint`、旧 `document_parses` / `document_assets` 和旧 reducer 不属于这条主路径；`webSummaryCapture` 负责网页材料采集，而不是模型摘要生成。
+该路径当前只支持 OpenAI-compatible 配置。网页摘要由 `useWebSummary`、`window.preview.prepareSummary` 和 `webSummary` 仓库独立编排；`LiveWebSource` 与候选图片只存在于任务内存，完成后仅保存摘要和被 Markdown 引用的图片。
 
 ### 本地数据
 
@@ -107,7 +107,7 @@ visualSummary store
 - `ipcSecurity.ts` 只确认调用来自已注册主窗口的可信主 frame；参数运行时校验分布在 IPC handler、repository、备份校验器和服务 URL 校验器中。
 - provider 密钥在本地设置中保存，并因 renderer 直接请求 provider 而对 renderer 可见。
 - Docling 请求由主进程发往项目维护的唯一 HTTPS 地址；普通用户只能提供 API Key，请求禁止重定向。
-- 网页内容运行在隔离 preview 窗口中，通过受控快照和缓存接口进入应用数据层。
+- 网页内容运行在隔离 preview 窗口中。当前 DOM 只通过有边界的 `LiveWebSource` 进入单次任务内存；SQLite 不保存 DOM、MHTML、视觉 PDF、Cookie、HTTP 缓存或站点存储。
 - 本地文档按不可信输入处理：DOCX 在导入时由主进程做 ZIP/XML 预检（路径穿越、外部关系、altChunk、DTD/实体、膨胀预算），渲染结果先落在游离节点上净化，再放入阅读器自有的 shadow root；Markdown 禁用原始 HTML，只引用登记在本文档名下的图片。文档里的链接没有原生 `href`，只有无凭据的 HTTPS 地址会经主进程交给系统浏览器。
 - 页面 CSP 的 `connect-src` / `img-src` 只额外放行 `papermind-document:`，这是唯一的本地特权协议。
 
@@ -115,7 +115,7 @@ visualSummary store
 
 `config/docling-service.json` 是地址、60 秒时限和 OCR/公式/表格解析能力的唯一项目配置。当前 `https://docling.example.com` 是部署前占位地址，预期在正式服务上线前连接失败；失败会显式返回，不会启动 SSH、本地服务、端口探测或降级解析。
 
-普通用户只维护 `docling_config.apiKey`。PDF 和提取出的 OCR、公式、表格材料由主进程发往官方服务；网页 HTML/MHTML 材料仍在本地解析。完整字段和所有权见 [configuration.md](./configuration.md)。
+普通用户只维护 `docling_config.apiKey`。PDF 和提取出的 OCR、公式、表格材料由主进程发往官方服务；当前网页的渲染 DOM 在主进程内瞬时解析后发送给所选模型服务，不经过 Docling。完整字段和所有权见 [configuration.md](./configuration.md)。
 
 ## 7. 已知架构债务
 

@@ -12,7 +12,7 @@ The current application has seven stores:
 | `chatDrafts.ts` | Conversation-keyed drafts and selected external context |
 | `libraryImport.ts` | Batch-owned import queue and progress |
 | `libraryWorkspace.ts` | Library selection, search, sort, move/delete UI state |
-| `visualSummary.ts` | Cross-route paper/web summary preparation, generation, cache, cancel |
+| `visualSummary.ts` | PDF summary preparation, generation, cache, and cancel |
 
 Components may call `window.db` for narrowly scoped domain APIs, especially
 web composables; do not claim that every IPC call passes through a store.
@@ -84,9 +84,9 @@ directly from the renderer.
 
 ## visualSummary.ts
 
-The unified summary store:
+The PDF summary store:
 
-1. asks `documentSummary:parse` for paper/web materials;
+1. asks `documentSummary:parse` for PDF materials;
 2. binds work to source hash and parser identity;
 3. serializes model requests per source;
 4. calls `requestParsedSummary`;
@@ -96,6 +96,11 @@ The unified summary store:
 
 This path currently requires an OpenAI-compatible API. It does not use
 `abstractCheckpoint` or the legacy Hugging Face reducer.
+
+Live-web summaries are owned by `useWebSummary.ts`, not this store. They read
+the current rendered page through `window.preview.prepareSummary`, keep active
+task candidates only in main-process memory, and persist historical results
+through `window.db.webSummary`.
 
 ## State Ownership Rules
 

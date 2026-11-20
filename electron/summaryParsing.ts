@@ -3,18 +3,15 @@ import type { DoclingCredentials, OfficialDoclingConfig } from '../src/types/doc
 import { normalizeDoclingCredentials, OFFICIAL_DOCLING_CONFIG } from '../src/utils/doclingConfig'
 import { isParsedDocument, type ParsedDocument } from '../src/utils/doclingDocument'
 import type { ParsedSummaryInput } from '../src/utils/parsedSummary'
-import type { PreviewSnapshot } from '../src/types/webPreview'
 import type { DocumentSummaryRecord, DocumentSummaryWrite, SummarySourceKind } from '../src/types/documentSummary'
 import { officialDoclingConfigHash } from './docling'
 
 const PROTOCOL = 'parsed-materials-v1'
 interface Dependencies {
   readPaper: (id: string) => { base64: string; title: string; name: string } | null
-  getSnapshot: (id: string) => PreviewSnapshot | null
   getCredentials: () => unknown
   getOfficialConfig?: () => OfficialDoclingConfig
   convertPdf: (bytes: Uint8Array, name: string, credentials: DoclingCredentials) => Promise<ParsedDocument>
-  parseHtml: (snapshot: PreviewSnapshot) => Promise<ParsedDocument>
   repository: {
     get: (kind: SummarySourceKind, id: string, slot: 'materials') => DocumentSummaryRecord | null
     save: (record: DocumentSummaryWrite) => unknown
@@ -29,17 +26,18 @@ export function createSummaryParser(deps: Dependencies) {
   const pending = new Map<string, Promise<ParsedSummaryInput>>()
   let pdfQueue: Promise<unknown> = Promise.resolve()
   function identity(kind: SummarySourceKind, sourceId: string) {
-    if (!['paper', 'web'].includes(kind) || typeof sourceId !== 'string' || !sourceId || sourceId.length > 200) throw new Error('摘要来源无效')
-    const paper = kind === 'paper' ? deps.readPaper(sourceId) : null
-    const snapshot = kind === 'web' ? deps.getSnapshot(sourceId) : null
-    if (!paper && !snapshot) throw new Error('摘要原文已不存在')
-    const credentials = kind === 'paper' ? normalizeDoclingCredentials(deps.getCredentials()) : null
-    const sourceHash = paper ? hash(paper.base64) : `${sourceId}:${snapshot!.contentHash}:${snapshot!.capturedAt}`
-    const parserKey = hash(JSON.stringify({ protocol: PROTOCOL, kind,
-      ...(credentials ? { officialConfigHash: officialDoclingConfigHash(deps.getOfficialConfig?.() ?? OFFICIAL_DOCLING_CONFIG) }
-        : { htmlParser: 'html-native-mhtml-v2' }),
+    if (kind !== 'paper') throw new Error('网页摘要使用独立的实时网页接口')
+    if (typeof sourceId !== 'string' || !sourceId || sourceId.length > 200) throw new Error('摘要来源无效')
+    const paper = deps.readPaper(sourceId)
+    if (!paper) throw new Error('摘要原文已不存在')
+    const credentials = normalizeDoclingCredentials(deps.getCredentials())
+    const sourceHash = hash(paper.base64)
+    const parserKey = hash(JSON.stringify({
+      protocol: PROTOCOL,
+      kind,
+      officialConfigHash: officialDoclingConfigHash(deps.getOfficialConfig?.() ?? OFFICIAL_DOCLING_CONFIG),
     }))
-    return { kind, sourceId, sourceHash, parserKey, title: paper?.title ?? snapshot!.title, paper, snapshot, credentials }
+    return { kind, sourceId, sourceHash, parserKey, title: paper.title, paper, credentials }
   }
   function hydrate(input: ParsedSummaryInput): ParsedSummaryInput {
     const hydrated = structuredClone(input)
@@ -73,9 +71,11 @@ export function createSummaryParser(deps: Dependencies) {
           }
         } catch { /* Invalid or incomplete material caches are rebuilt from the immutable source. */ }
       }
-      const document = source.paper
-        ? await deps.convertPdf(new Uint8Array(Buffer.from(source.paper.base64, 'base64')), source.paper.name, source.credentials!)
-        : await deps.parseHtml(source.snapshot!)
+      const document = await deps.convertPdf(
+        new Uint8Array(Buffer.from(source.paper.base64, 'base64')),
+        source.paper.name,
+        source.credentials,
+      )
       check()
       if (!isParsedDocument(document) || !document.items.length) throw new Error('原文未解析出可用于摘要的材料')
       const input: ParsedSummaryInput = { kind, sourceId, title: source.title, sourceHash: source.sourceHash, parserKey: source.parserKey, document: structuredClone(document) }
@@ -89,8 +89,8 @@ export function createSummaryParser(deps: Dependencies) {
       deps.repository.save({ kind, sourceId, slot: 'materials', sourceHash: source.sourceHash, payload: JSON.stringify({ protocol: PROTOCOL, input }) })
       return hydrate(input)
     }
-    const task = kind === 'paper' ? pdfQueue.then(run) : Promise.resolve().then(run)
-    if (kind === 'paper') pdfQueue = task.catch(() => {})
+    const task = pdfQueue.then(run)
+    pdfQueue = task.catch(() => {})
     pending.set(key, task)
     void task.finally(() => { if (pending.get(key) === task) pending.delete(key) }).catch(() => {})
     return task

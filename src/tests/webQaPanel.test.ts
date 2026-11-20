@@ -1,105 +1,69 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
 import WebQaPanel from '../components/WebQaPanel.vue'
-import type { WebQaSessionDetail } from '../types/webQa'
+import type { LiveWebQaSavedSession } from '../types/webQa'
 
-const session: WebQaSessionDetail = {
-  id: 's1', snapshotId: 's1', finalUrl: 'https://example.org/old', title: '旧页',
-  capturedAt: 1, byteLength: 20, createdAt: 1, updatedAt: 1,
-  snapshot: { finalUrl: 'https://example.org/old', title: '旧页', html: '<html>旧页</html>',
-    capturedAt: 1, contentHash: 'hash', byteLength: 20 },
-  messages: [{ id: 'm1', sessionId: 's1', role: 'user', content: '旧问题', status: 'completed',
-    error: '', modelId: '', createdAt: 1 }],
+const session: LiveWebQaSavedSession = {
+  id: 's1', pageId: 'page-1', createdAt: 1, updatedAt: 2, firstQuestion: '旧问题',
+  messages: [
+    { id: 'q1', sessionId: 's1', role: 'user', content: '旧问题', status: 'completed', error: '',
+      modelId: 'model', createdAt: 1, sourceUrl: 'https://example.org/final', sourceTitle: '旧页',
+      sourceHash: 'a'.repeat(64), sourceReadAt: 1700000000000 },
+    { id: 'a1', sessionId: 's1', role: 'assistant', content: '旧回答', status: 'completed', error: '',
+      modelId: 'model', createdAt: 2 },
+  ],
+}
+
+const defaults = {
+  session: null, sessions: [], pages: [], selectedPageId: '', busy: false,
+  error: '', streamedText: '', canAsk: true, modelName: 'Model A',
 }
 
 describe('web QA panel', () => {
   it('lets a starter question fill the composer without sending until confirmed', async () => {
-    const wrapper = mount(WebQaPanel, { props: {
-      session: null, sessions: [], busy: false, error: '', streamedText: '',
-      canAsk: true, sourceChanged: false, modelName: 'Model A',
-    } })
-    const starters = wrapper.findAll('.starter-question')
-    expect(starters.map(button => button.text())).toEqual(['概括核心观点', '解释关键内容', '分析局限与启发'])
-    await starters[0].trigger('click')
+    const wrapper = mount(WebQaPanel, { props: defaults })
+    await wrapper.findAll('.starter-question')[0].trigger('click')
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('请概括这篇网页的核心观点和主要结论。')
     expect(wrapper.emitted('send')).toBeUndefined()
     await wrapper.get('[aria-label="发送消息"]').trigger('click')
     expect(wrapper.emitted('send')).toEqual([['请概括这篇网页的核心观点和主要结论。']])
-    wrapper.unmount()
   })
 
-  it('keeps webpage history in a collapsed disclosure and allows selecting a saved page', async () => {
+  it('shows live page record counts and emits history selection', async () => {
     const wrapper = mount(WebQaPanel, { props: {
-      session: null, sessions: [], busy: false, error: '', streamedText: '',
-      canAsk: false, sourceChanged: false, modelName: 'Model A',
-      pages: [{ id: 'page-1', title: '保存的文章', canonicalUrl: 'https://example.org',
-        createdAt: 1, lastOpenedAt: 1, latestSnapshotId: 'snap-1', snapshotCount: 1,
-        sessionCount: 0, totalBytes: 20 }],
+      ...defaults,
+      pages: [{ id: 'page-1', title: '保存的文章', entryUrl: 'https://example.org',
+        lastFinalUrl: 'https://example.org/final', createdAt: 1, lastOpenedAt: 2,
+        sessionCount: 2, summaryCount: 3 }],
+      selectedPageId: 'page-1',
     } })
-    const disclosure = wrapper.get('details')
-    expect(disclosure.attributes('open')).toBeUndefined()
-    expect(disclosure.get('summary').text()).toContain('网页与来源')
-    await disclosure.get('[data-action="history-page"]').setValue('page-1')
+    expect(wrapper.text()).toContain('2 个问答会话 · 3 个摘要 · 最近打开')
+    await wrapper.get('[data-action="history-page"]').setValue('page-1')
     expect(wrapper.emitted('select-page')).toEqual([['page-1']])
-    wrapper.unmount()
   })
 
-  it('offers saved profiles without losing the question and prevents switching during generation', async () => {
+  it('shows the saved fingerprint, read time and URL for the question', () => {
     const wrapper = mount(WebQaPanel, { props: {
-      session: null, sessions: [], busy: false, error: '', streamedText: '',
-      canAsk: true, sourceChanged: false, modelName: 'First', profileId: 'first',
-      profiles: [
-        { id: 'first', name: 'First', provider: 'openai', model: 'model-a' },
-        { id: 'second', name: 'Second', provider: 'anthropic', model: 'model-b' },
-      ],
+      ...defaults, session, sessions: [session], error: '本次问答读取失败',
     } })
-    await wrapper.get('textarea').setValue('待发送的问题')
-    const select = wrapper.get('select[aria-label="选择对话配置"]')
-    expect(select.findAll('option').map(option => option.text())).toEqual([
-      'First · openai · model-a', 'Second · anthropic · model-b',
-    ])
-    await select.setValue('second')
-    expect(wrapper.emitted('select-profile')).toEqual([['second']])
-    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('待发送的问题')
-    await wrapper.setProps({ busy: true })
-    expect(select.attributes('disabled')).toBeDefined()
-    wrapper.unmount()
+    expect(wrapper.get('.msg-source').text()).toBe('来源指纹 ' + 'a'.repeat(64))
+    expect(wrapper.get('.question-source').text()).toContain('读取于')
+    expect(wrapper.get('.question-source').text()).toContain('https://example.org/final')
+    expect(wrapper.text()).toContain('旧回答')
+    expect(wrapper.get('[role="alert"]').text()).toBe('本次问答读取失败')
   })
 
-  it('disables the first question until a page is loaded', async () => {
-    const wrapper = mount(WebQaPanel, { props: {
-      session: null, sessions: [], busy: false, error: '', streamedText: '',
-      canAsk: false, sourceChanged: false, modelName: 'Model A',
-    } })
-    await wrapper.get('[aria-label="问题输入框"]').setValue('问题')
-    expect(wrapper.get('[data-action="send-question"]').attributes('disabled')).toBeDefined()
-    expect(wrapper.text()).toContain('先在左侧打开或从历史中选择网页')
+  it('uses the approved disclosure and makes no cookie claim', () => {
+    const wrapper = mount(WebQaPanel, { props: defaults })
+    expect(wrapper.text()).toContain('PaperMind 将读取当前网页内容并发送给所选模型服务。网页本身不会保存，问答或摘要结果会保存在本机。')
+    expect(wrapper.text()).not.toContain('Cookie')
   })
-
-  it('keeps restored history visible and marks it as pinned when the page changed', () => {
-    const wrapper = mount(WebQaPanel, { props: {
-      session, sessions: [session], busy: false, error: '', streamedText: '',
-      canAsk: true, sourceChanged: true, modelName: 'Model A',
-    }, global: { stubs: { MarkdownContent: true } } })
-    expect(wrapper.text()).toContain('旧问题')
-    expect(wrapper.text()).toContain('当前网页已变化')
-    expect(wrapper.get('[data-action="new-session"]').attributes('aria-label')).toBe('新建网页问答')
-    expect(wrapper.text()).toContain('旧页')
-  })
-
-  it('clears a retried question draft after its answer completes', async () => {
-    const failed: WebQaSessionDetail = { ...session, messages: [
-      { ...session.messages[0], content: '重试问题' },
-      { id: 'm2', sessionId: 's1', role: 'assistant', content: '', status: 'failed',
-        error: '超时', modelId: 'model-a', createdAt: 2 },
-    ] }
-    const wrapper = mount(WebQaPanel, { props: {
-      session: failed, sessions: [failed], busy: false, error: '', streamedText: '',
-      canAsk: true, sourceChanged: false, modelName: 'Model A',
-    }, global: { stubs: { MarkdownContent: true } } })
-    await wrapper.get('[aria-label="问题输入框"]').setValue('重试问题')
-    await wrapper.setProps({ session: { ...failed, messages: [failed.messages[0],
-      { ...failed.messages[1], content: '回答', status: 'completed', error: '' }] } })
-    expect((wrapper.get('[aria-label="问题输入框"]').element as HTMLTextAreaElement).value).toBe('')
+  it('keeps newly edited text when an earlier submission finishes', async () => {
+    const view = mount(WebQaPanel, { props: defaults })
+    await view.get('textarea').setValue('first question')
+    const clear = view.vm.submittedDraft()
+    await view.get('textarea').setValue('my next question')
+    clear()
+    expect(view.get('textarea').element.value).toBe('my next question')
   })
 })

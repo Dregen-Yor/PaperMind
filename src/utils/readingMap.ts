@@ -1,6 +1,6 @@
 import type { Conversation } from '../types/chat'
 import type { LocalDocument } from '../types/document'
-import type { WebPageSummary } from '../types/webQa'
+import type { LiveWebPageSummary } from '../types/webQa'
 
 export type ReadingSource = 'pdf' | 'web'
 export type ReadingFilter = ReadingSource | 'all'
@@ -49,7 +49,7 @@ export function starPosition(id: string): { x: number; y: number } {
   return { x: 5 + x * 90, y: 8 + ((hash >>> 0) / 4294967296) * 82 }
 }
 
-export function buildReadingMap(papers: LocalDocument[], pages: WebPageSummary[], conversations: Conversation[]): ReadingStar[] {
+export function buildReadingMap(papers: LocalDocument[], pages: LiveWebPageSummary[], conversations: Conversation[]): ReadingStar[] {
   return [
     ...papers.map((paper): ReadingStar => {
       const recent = latestPaperConversation(conversations, paper.id)
@@ -64,8 +64,8 @@ export function buildReadingMap(papers: LocalDocument[], pages: WebPageSummary[]
       }
     }),
     ...pages.map((page): ReadingStar => ({
-      id: `web:${page.id}`, sourceId: page.id, source: 'web', title: page.title || page.canonicalUrl,
-      detail: page.canonicalUrl, addedAt: page.createdAt, activityAt: page.lastOpenedAt,
+      id: `web:${page.id}`, sourceId: page.id, source: 'web', title: page.title || page.entryUrl,
+      detail: page.lastFinalUrl || page.entryUrl, addedAt: page.createdAt, activityAt: page.lastOpenedAt,
       activityLabel: '网页打开', conversationCount: page.sessionCount, position: starPosition(`web:${page.id}`),
     })),
   ]

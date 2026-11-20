@@ -11,7 +11,7 @@
 | `LibraryView.vue` | `/library` | 知识库、PDF/DOCX/Markdown 导入、类型筛选、搜索和批量操作 |
 | `ReadingMapView.vue` | `/reading-map` | 跨论文阅读关系与摘要入口 |
 | `DocumentReaderView.vue` | `/library/:documentId` | 文档加载/补回、共享阅读壳、三个格式适配器的注册、PDF 批注/问答/摘要扩展 |
-| `WebPreviewView.vue` | `/web-preview` | 隔离网页预览、保存和网页问答 |
+| `WebPreviewView.vue` | `/web-preview` | 隔离实时网页预览、页面记录、问答和历史摘要 |
 | `ChatView.vue` | `/chat` | 通用对话与外部上下文 |
 | `SettingsView.vue` | `/settings` | provider、官方 Docling API Key 和数据设置 |
 
@@ -27,7 +27,7 @@ history；`LibraryView` 静态导入，其余页面懒加载。
 - 阅读与资料：`PdfViewer.vue`、`NotesPanel.vue`、
   `PaperMetadataEditor.vue`、`ReadingStarMap.vue`；
 - 摘要与网页：`PaperAbstractPanel.vue`、`WebAbstractPanel.vue`、
-  `WebQaPanel.vue`、`WebCachedPreview.vue`；
+  `WebQaPanel.vue`；
 - 内容渲染：`MarkdownContent.vue`。
 
 `document/` 子目录是统一阅读器，不计入上面的 13 个组件：
@@ -56,7 +56,7 @@ DOCX 与 Markdown 适配器声明目录、搜索、选区和阅读样式四项�
 | `chatDrafts.ts` | 按会话保存草稿和外部上下文 |
 | `libraryImport.ts` | 批量导入队列和进度 |
 | `libraryWorkspace.ts` | Library 页面选择、搜索、排序和移动/删除状态 |
-| `visualSummary.ts` | 论文/网页摘要材料、生成、缓存和取消 |
+| `visualSummary.ts` | PDF 摘要材料、生成、缓存和取消 |
 
 `chat.ts` 是当前实际编排中心。未来可以拆出 provider、run、retrieval 和 summary service，但这些层目前尚未实现。
 
@@ -104,21 +104,21 @@ DOCX 与 Markdown 适配器声明目录、搜索、选区和阅读样式四项�
 | `docxPreflight.ts` | DOCX 的 ZIP 中央目录与 XML 安全预检 |
 | `doclingClient.ts` | 只使用项目官方配置的 Docling HTTPS 请求和转换 |
 | `docling.ts` | PDF 解析缓存编排和官方配置身份 |
-| `summaryParsing.ts` | 论文/网页统一材料解析和缓存身份 |
-| `htmlSummary.ts` | HTML/MHTML 到 `ParsedDocument` |
-| `webPreview.ts` | live/cached preview controller |
-| `webSummaryCapture.ts` | DOM、MHTML 和 visual-PDF 快照采集 |
+| `summaryParsing.ts` | PDF 材料解析和缓存身份 |
+| `htmlSummary.ts` | 瞬时 `LiveWebSource` 到 `ParsedDocument` |
+| `webPreview.ts` | 隔离的 live-only preview controller |
+| `webSummaryCapture.ts` | 同一 Chromium 会话内的瞬时图片获取和摘要材料准备 |
 
 `preview:*` channel 由 `electron/ipc.ts` 注册，再委托给 `webPreview.ts` controller。`ipcSecurity.ts` 不负责所有 payload 校验。
 
 ### `electron/db/`
 
-SQLite 当前文档 schema 包含 21 张表，覆盖：
+SQLite 当前应用 schema 包含 22 张表，覆盖：
 
 - knowledge base、document、highlight；
 - conversation、message 和 settings 中的 profile 配置；
 - index、tree 与 E-k5 状态；
-- web snapshot、网页问答；
+- live-web 页面元数据、网页问答、历史摘要及其引用图片；
 - document abstract 与统一 document summary；
 - document resource 与 schema version；
 - legacy parse/asset/checkpoint compatibility data。
@@ -145,13 +145,13 @@ SQLite 当前文档 schema 包含 21 张表，覆盖：
 
 ## IPC Surface
 
-`window.db` 暴露 13 个 namespace：
+`window.db` 暴露 14 个 namespace：
 
-`document`、`documentSummary`、`webQa`、`docling`、`abstractCheckpoint`、`paperAbstract`、`kb`、`chat`、`highlight`、`settings`、`data`、`index`、`tree`。
+`document`、`documentSummary`、`webQa`、`webSummary`、`docling`、`abstractCheckpoint`、`paperAbstract`、`kb`、`chat`、`highlight`、`settings`、`data`、`index`、`tree`。
 
 `paperAbstract` 这类名称指的是 PDF 专属的产品概念（论文摘要报告），参数和持久化字段都使用 `documentId`。
 
-`window.preview` 独立暴露实时/缓存 preview 控制和状态订阅。修改 channel 时至少检查：
+`window.preview` 独立暴露实时 preview 控制、当前来源读取、摘要准备和状态订阅。修改 channel 时至少检查：
 
 1. `src/types/ipcContract.ts`；
 2. `electron/ipc.ts`；

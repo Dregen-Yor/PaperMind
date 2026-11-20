@@ -11,14 +11,15 @@ import { createDocumentSummaryRepository } from './documentSummary'
 import { createAbstractCheckpointRepository } from './abstractCheckpoint'
 import { createPaperAbstractRepository, PAPER_ABSTRACT_PIPELINE_VERSION } from './paperAbstract'
 import { createWebQaRepository } from './webQa'
-import { migrateWebPageHistory } from './webQaMigration'
+import { createWebSummaryRepository } from './webSummary'
+import { migrateLiveWebRecords } from './webQaMigration'
 import { normalizeLegacyDocumentReferences, normalizeSourceList } from '../../src/utils/sourceRef'
 import { stripApiKeysFromSettings } from '../../src/utils/exportSanitize'
 import { planFragmentMerge } from '../../src/utils/highlightMerge'
 import { migrateChatRuns } from './chatRun'
-import { normalizeBackupToDocuments, validateChatMessageWrite, validateChatMessagePatch } from './backupValidation'
+import { normalizeBackupToVersion3, validateChatMessageWrite, validateChatMessagePatch } from './backupValidation'
 import { recoverLegacyPaperFiles } from './legacyPaperRecovery'
-import type { DocumentBackupV2 } from '../../src/types/backup'
+import type { DocumentBackupV3 } from '../../src/types/backup'
 import type { Highlight, KnowledgeBase, LocalDocument } from '../../src/types/document'
 
 let db: Database.Database
@@ -91,9 +92,9 @@ export function initDb() {
   documentFiles = createDocumentFiles(db, documentsRoot)
   documentFiles.recover()
   migrateChatRuns(db)
-  migrateWebPageHistory(db)
-  const webSnapshotColumns = (db.prepare('PRAGMA table_info(web_snapshots)').all() as Array<{ name: string }>).map(row => row.name)
-  if (!webSnapshotColumns.includes('visual_pdf')) db.exec('ALTER TABLE web_snapshots ADD COLUMN visual_pdf BLOB')
+  migrateLiveWebRecords(db)
+  createWebSummaryRepository(db).interruptRunning(Date.now())
+  createWebQaRepository(db).interruptRunning()
 
   // Seed default knowledge base
   const count = (db.prepare('SELECT COUNT(*) AS n FROM knowledge_bases').get() as { n: number }).n
@@ -334,9 +335,10 @@ export const getDocumentSummaryRepository = () => createDocumentSummaryRepositor
 export const getAbstractCheckpointRepository = () => createAbstractCheckpointRepository(db)
 export const getPaperAbstractRepository = () => createPaperAbstractRepository(db)
 export const getWebQaRepository = () => createWebQaRepository(db)
+export const getWebSummaryRepository = () => createWebSummaryRepository(db)
 
 /** 全量导出。默认剔除设置里的明文 API Key，勾选后才原样带出（#5）。 */
-export function exportAll(opts: { includeApiKey?: boolean } = {}): DocumentBackupV2 {
+export function exportAll(opts: { includeApiKey?: boolean } = {}): DocumentBackupV3 {
   documentFiles.recover()
   const documents = (db.prepare(`SELECT id,knowledge_base_id AS knowledgeBaseId,type,title,creators,description,year,tags,status,
     source_name AS sourceName,source_hash AS sourceHash,source_size AS sourceSize,added_at AS addedAt,updated_at AS updatedAt
@@ -371,9 +373,10 @@ export function exportAll(opts: { includeApiKey?: boolean } = {}): DocumentBacku
   const summary = getDocumentSummaryRepository().exportBackup()
   const settingsRows = db.prepare('SELECT * FROM settings').all() as Array<{ key: string; value: string }>
   const webQa = getWebQaRepository().exportBackup()
+  const webSummary = getWebSummaryRepository().exportBackup()
   const settings = opts.includeApiKey ? settingsRows : stripApiKeysFromSettings(settingsRows)
-  const backup = normalizeBackupToDocuments({
-    version: 2, exportedAt: Date.now(), knowledgeBases: kbApi.list(), documents, resources,
+  const backup = normalizeBackupToVersion3({
+    version: 3, exportedAt: Date.now(), knowledgeBases: kbApi.list(), documents, resources,
     conversations: chatReferences(normalizeLegacyDocumentReferences(chatApi.listConversations())),
     highlights: db.prepare('SELECT * FROM highlights').all(),
     documentIndexes: db.prepare('SELECT document_id,index_json,pages_json,created_at FROM document_indexes').all(),
@@ -384,30 +387,33 @@ export function exportAll(opts: { includeApiKey?: boolean } = {}): DocumentBacku
       records: summary.records.map(row => ({ ...row, kind: row.kind === 'paper' ? 'document' : row.kind })),
       assets: summary.assets.map(row => ({ ...row, kind: row.kind === 'paper' ? 'document' : row.kind })),
     },
-    webQa,
+    liveWeb: {
+      ...webQa,
+      summaries: webSummary.summaries,
+      summaryAssets: webSummary.assets,
+    },
     settings,
   })
-  // Web exports retain their established preview payload; imports still rebuild it.
-  return { ...backup, webQa, settings }
+  return { ...backup, settings }
 }
 
 export function clearAll() {
   documentFiles.recover()
   const documents = db.prepare('SELECT id, type FROM documents').all() as Array<{ id: string; type: LocalDocument['type'] }>
   documentFiles.run(documentRemovals(documents), () => {
-    db.exec('DELETE FROM web_qa_messages; DELETE FROM web_qa_sessions; DELETE FROM web_snapshots; DELETE FROM web_pages; DELETE FROM messages; DELETE FROM conversations; DELETE FROM highlights; DELETE FROM documents; DELETE FROM knowledge_bases; DELETE FROM settings;')
+    db.exec('DELETE FROM web_summary_assets; DELETE FROM web_summaries; DELETE FROM web_qa_messages; DELETE FROM web_qa_sessions; DELETE FROM web_pages; DELETE FROM messages; DELETE FROM conversations; DELETE FROM highlights; DELETE FROM documents; DELETE FROM knowledge_bases; DELETE FROM settings;')
     db.prepare('INSERT INTO knowledge_bases (id, name, description, color, created_at) VALUES (?, ?, ?, ?, ?)')
       .run('default', '默认知识库', '未分类论文', '#3db8a0', Date.now())
   })
 }
 
 export function importAll(input: unknown) {
-  const normalized = normalizeBackupToDocuments(input)
+  const normalized = normalizeBackupToVersion3(input)
   // A previous failed rollback can still hold PDFs in quarantine. Restore them
   // before discovering old files, otherwise this operation would omit them.
   documentFiles.recover()
   const { knowledgeBases: kbs, documents, conversations, highlights, documentIndexes: indexes,
-    documentTrees: trees, settings, documentAbstracts, webQa } = normalized
+    documentTrees: trees, settings, documentAbstracts, liveWeb } = normalized
 
   // Discover orphan directories too. Check the entire root before staging;
   // symlinks, path aliases and non-regular entries must never be replaced.
@@ -431,7 +437,7 @@ export function importAll(input: unknown) {
   }
 
   documentFiles.run([...fileChanges.values()], () => {
-    db.exec('DELETE FROM web_qa_messages; DELETE FROM web_qa_sessions; DELETE FROM web_snapshots; DELETE FROM web_pages; DELETE FROM messages; DELETE FROM conversations; DELETE FROM highlights; DELETE FROM document_indexes; DELETE FROM document_trees; DELETE FROM document_parses; DELETE FROM document_assets; DELETE FROM abstract_checkpoints; DELETE FROM document_abstracts; DELETE FROM documents; DELETE FROM knowledge_bases; DELETE FROM settings;')
+    db.exec('DELETE FROM web_summary_assets; DELETE FROM web_summaries; DELETE FROM web_qa_messages; DELETE FROM web_qa_sessions; DELETE FROM web_pages; DELETE FROM messages; DELETE FROM conversations; DELETE FROM highlights; DELETE FROM document_indexes; DELETE FROM document_trees; DELETE FROM document_parses; DELETE FROM document_assets; DELETE FROM abstract_checkpoints; DELETE FROM document_abstracts; DELETE FROM documents; DELETE FROM knowledge_bases; DELETE FROM settings;')
 
     for (const kb of kbs) {
       db.prepare('INSERT INTO knowledge_bases (id, name, description, color, created_at) VALUES (?, ?, ?, ?, ?)')
@@ -494,7 +500,17 @@ export function importAll(input: unknown) {
       parses: normalized.docling.parses.map(({ document_id, ...row }) => ({ ...row, paper_id: document_id })),
       assets: normalized.docling.assets.map(({ document_id, ...row }) => ({ ...row, paper_id: document_id })),
     })
-    getWebQaRepository().importBackup(webQa)
+    getWebQaRepository().importBackup({
+      pages: liveWeb.pages,
+      sessions: liveWeb.sessions,
+      messages: liveWeb.messages,
+    })
+    getWebSummaryRepository().importValidatedBackup({
+      summaries: liveWeb.summaries,
+      summaryAssets: liveWeb.summaryAssets,
+    })
+    getWebSummaryRepository().interruptRunning(Date.now())
+    getWebQaRepository().interruptRunning()
     getDocumentSummaryRepository().importBackup({
       records: normalized.documentSummary.records.map(row => ({ ...row, kind: row.kind === 'document' ? 'paper' : row.kind })),
       assets: normalized.documentSummary.assets.map(row => ({ ...row, kind: row.kind === 'document' ? 'paper' : row.kind })),

@@ -91,7 +91,8 @@ function prepareMessages(input: ParsedSummaryInput, profile: LLMProfile, previou
           { type: 'image_url', image_url: { url: image.data } })
         if (image.assetId) allowedAssets.add(image.assetId)
       }
-      return { ...identity, availability: image.data !== undefined ? 'provided' : 'unavailable' }
+      const attached = image.data !== undefined || (!pdf && !!image.assetId && allowedAssets.has(image.assetId))
+      return { ...identity, availability: attached ? 'provided' : 'unavailable' }
     }),
   }))
   if (!items.length) throw new Error('没有可供摘要阅读的解析材料，请先解析文档')

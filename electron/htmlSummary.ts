@@ -1,7 +1,6 @@
 import { parse, serializeOuter, type DefaultTreeAdapterTypes } from 'parse5'
-import sharp from 'sharp'
-import { MAX_IMAGE_BYTES, type DocumentItem, type ParsedDocument } from '../src/utils/doclingDocument'
-import type { PreviewSnapshot } from '../src/types/webPreview'
+import type { DocumentItem, ParsedDocument } from '../src/utils/doclingDocument'
+import type { LiveWebSource } from '../src/types/webPreview'
 
 type HtmlNode = {
   nodeName: string
@@ -10,10 +9,6 @@ type HtmlNode = {
   childNodes?: HtmlNode[]
   parentNode?: HtmlNode
 }
-type ArchiveResource = { mime: string; bytes: Buffer }
-const MAX_HTML_BYTES = 16 * 1024 * 1024
-const MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
-const MAX_IMAGE_PIXELS = 40 * 1024 * 1024
 const ignored = new Set(['script', 'style', 'nav', 'footer', 'aside', 'form', 'iframe', 'object', 'embed', 'template', 'noscript', 'head', 'button', 'input', 'select', 'textarea'])
 const blocks = new Set(['address', 'article', 'blockquote', 'dd', 'details', 'div', 'dl', 'dt', 'figcaption', 'figure', 'header', 'hr', 'li', 'main', 'ol', 'p', 'pre', 'section', 'summary', 'table', 'ul', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
 const pictureTags = new Set(['img', 'svg', 'canvas'])
@@ -36,7 +31,6 @@ function descendants(node: HtmlNode, predicate: (child: HtmlNode) => boolean, st
   }
   return found
 }
-
 function textOf(node: HtmlNode, preserveWhitespace = false, skipLists = false): string {
   if (excluded(node) || skipLists && ['ul', 'ol'].includes(node.nodeName)) return ''
   if (node.nodeName === '#text') return node.value ?? ''
@@ -53,11 +47,6 @@ function sourceAnchor(node: HtmlNode): string | undefined {
   }
 }
 
-function absoluteResource(value: string, base: string): string {
-  if (/^cid:/i.test(value)) return `cid:${value.slice(4).replace(/^<|>$/g, '')}`
-  try { const url = new URL(value, base); url.hash = ''; return url.href } catch { return value }
-}
-
 function srcsetSources(value: string): string[] {
   const sources: string[] = []
   let remaining = value
@@ -72,126 +61,36 @@ function srcsetSources(value: string): string[] {
   return sources
 }
 
-function decodeBase64(value: string, limit: number): Buffer {
-  const encoded = value.replace(/[\r\n\t ]/g, '')
-  if (encoded.length > Math.ceil(limit / 3) * 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded) || encoded.length % 4 === 1) throw new Error('图片或归档大小超限或编码无效')
-  const bytes = Buffer.from(encoded, 'base64')
-  if (bytes.length > limit || bytes.toString('base64').replace(/=+$/, '') !== encoded.replace(/=+$/, '')) throw new Error('图片或归档编码无效')
-  return bytes
+export interface RenderedWebResource {
+  materialId: string
+  kind: 'url' | 'blob' | 'canvas' | 'capture'
+  url?: string
+  path: number[]
+  tag: string
+  rect?: { x: number; y: number; width: number; height: number }
 }
 
-function mimeEntity(raw: string): { headers: Map<string, string>; body: string } {
-  const separator = /\r?\n\r?\n/.exec(raw)
-  if (!separator) return { headers: new Map(), body: '' }
-  const headerText = raw.slice(0, separator.index).replace(/\r?\n[\t ]+/g, ' ')
-  const headers = new Map<string, string>()
-  for (const line of headerText.split(/\r?\n/)) {
-    const colon = line.indexOf(':')
-    if (colon > 0) headers.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim())
+export interface RenderedWebParse {
+  document: ParsedDocument
+  resources: RenderedWebResource[]
+  limitations: string[]
+}
+
+function elementPath(node: HtmlNode): number[] {
+  const path: number[] = []
+  for (let current = node; current.parentNode && current.nodeName !== 'html'; current = current.parentNode) {
+    path.unshift(children(current.parentNode).filter(child => !child.nodeName.startsWith('#')).indexOf(current))
   }
-  return { headers, body: raw.slice(separator.index + separator[0].length) }
+  return path
 }
 
-function archiveResources(snapshot: PreviewSnapshot, warnings: string[]): Map<string, ArchiveResource> {
-  const resources = new Map<string, ArchiveResource>()
-  if (!snapshot.archiveMhtml) return resources
-  const bytes = decodeBase64(snapshot.archiveMhtml, MAX_ARCHIVE_BYTES)
-  const visit = (raw: string, base: string, depth: number) => {
-    if (depth > 8) throw new Error('网页归档 MIME 嵌套超出安全上限')
-    const { headers, body } = mimeEntity(raw)
-    const type = headers.get('content-type') ?? ''
-    const location = headers.get('content-location')
-    const contentBase = headers.get('content-base')
-    const entityBase = contentBase ? absoluteResource(contentBase, base) : location ? absoluteResource(location, base) : base
-    if (/^multipart\//i.test(type)) {
-      const boundary = /(?:^|;)\s*boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))/i.exec(type)
-      if (!boundary) { warnings.push('网页原貌归档缺少 MIME boundary，部分图片可能不可用'); return }
-      const marker = `--${boundary[1] ?? boundary[2]}`
-      let part: string[] | undefined
-      for (const line of body.split(/\r?\n/)) {
-        if (line.trimEnd() === marker || line.trimEnd() === `${marker}--`) {
-          if (part) visit(part.join('\r\n'), entityBase, depth + 1)
-          part = line.trimEnd() === `${marker}--` ? undefined : []
-        } else if (part) part.push(line)
-      }
-      if (part?.length) visit(part.join('\r\n'), entityBase, depth + 1)
-      return
-    }
-    const mime = type.split(';')[0].trim().toLowerCase()
-    if (!mime.startsWith('image/')) return
-    try {
-      const encoding = (headers.get('content-transfer-encoding') ?? 'binary').toLowerCase()
-      let data: Buffer
-      if (encoding === 'base64') data = decodeBase64(body, MAX_IMAGE_BYTES)
-      else if (encoding === 'quoted-printable') {
-        const unfolded = body.replace(/=\r?\n/g, '')
-        const values: number[] = []
-        for (let i = 0; i < unfolded.length; i++) {
-          if (unfolded[i] === '=' && /^[\da-f]{2}$/i.test(unfolded.slice(i + 1, i + 3))) {
-            values.push(parseInt(unfolded.slice(i + 1, i + 3), 16)); i += 2
-          } else values.push(unfolded.charCodeAt(i) & 255)
-          if (values.length > MAX_IMAGE_BYTES) throw new Error('图片大小超出安全上限')
-        }
-        data = Buffer.from(values)
-      } else if (['binary', '8bit', '7bit'].includes(encoding)) data = Buffer.from(body, 'latin1')
-      else throw new Error('不支持的图片 MIME 编码')
-      if (data.length > MAX_IMAGE_BYTES) throw new Error('图片大小超出安全上限')
-      const resource = { mime, bytes: data }
-      if (location) resources.set(absoluteResource(location, contentBase ? absoluteResource(contentBase, base) : base), resource)
-      const cid = headers.get('content-id')?.replace(/^<|>$/g, '')
-      if (cid) resources.set(`cid:${cid}`, resource)
-    } catch { warnings.push('网页归档中有图片编码无效或大小超限，将保留图片缺失说明') }
+/** Parse only the already-rendered top document. Resource bytes remain a main-process concern. */
+export function parseRenderedHtml(source: LiveWebSource): RenderedWebParse {
+  if (!source || typeof source.html !== 'string'
+    || Buffer.byteLength(source.html, 'utf8') > 8 * 1024 * 1024) {
+    throw new Error('实时网页 HTML 大小超出 8 MiB 安全上限')
   }
-  visit(bytes.toString('latin1'), snapshot.finalUrl, 0)
-  return resources
-}
-
-async function imageData(source: string, base: string, resources: Map<string, ArchiveResource>): Promise<string> {
-  let resource: ArchiveResource | undefined
-  if (/^data:/i.test(source)) {
-    const match = /^data:(image\/[\w.+-]+)((?:;[^,]*)?),(.*)$/is.exec(source)
-    if (!match) throw new Error('图片 data URL 无效')
-    resource = { mime: match[1].toLowerCase(), bytes: /;base64(?:;|$)/i.test(match[2])
-      ? decodeBase64(match[3], MAX_IMAGE_BYTES) : Buffer.from(decodeURIComponent(match[3]), 'utf8') }
-  } else resource = resources.get(absoluteResource(source, base))
-  if (!resource) throw new Error('同一归档中没有图片资源')
-  if (!resource.bytes.length || resource.bytes.length > MAX_IMAGE_BYTES) throw new Error('图片大小超出安全上限')
-  // Rasterization must not load external SVG references or process XML entities.
-  if (resource.mime === 'image/svg+xml' || resource.bytes.includes(Buffer.from('<svg'))) {
-    const svg = resource.bytes.toString('utf8')
-    if (!Buffer.from(svg, 'utf8').equals(resource.bytes)) throw new Error('SVG 必须使用 UTF-8 编码')
-    if (/<!DOCTYPE|<!ENTITY|<script|<foreignObject|@import|\\/i.test(svg)) throw new Error('SVG 包含不支持的外部或主动内容')
-    const tree = parse(svg) as unknown as HtmlNode
-    const nodes = descendants(tree, () => true)
-    for (const node of nodes) {
-      const href = attr(node, 'href')
-      if (href && !href.startsWith('#')) throw new Error('SVG 包含外部或嵌套图片资源，无法安全转换')
-    }
-    for (const match of svg.matchAll(/url\(\s*['"]?([^)'"\s]+)/gi)) if (!match[1].startsWith('#')) throw new Error('SVG 引用了归档外的资源')
-  } else {
-    // Do not let a false image MIME type route XML (including UTF-16 SVG) to librsvg.
-    const signature = resource.bytes.subarray(0, 16)
-    const raster = signature.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
-      || signature.subarray(0, 3).equals(Buffer.from([255, 216, 255]))
-      || /^GIF8[79]a/.test(signature.toString('latin1'))
-      || signature.subarray(0, 4).toString() === 'RIFF' && signature.subarray(8, 12).toString() === 'WEBP'
-      || signature.subarray(0, 4).equals(Buffer.from([73, 73, 42, 0])) || signature.subarray(0, 4).equals(Buffer.from([77, 77, 0, 42]))
-      || signature.subarray(4, 8).toString() === 'ftyp' && /^(avif|avis|heic|heix|mif1)$/.test(signature.subarray(8, 12).toString())
-    if (!raster) throw new Error('图片内容不是支持的图像格式')
-  }
-  const renderer = sharp(resource.bytes, { limitInputPixels: MAX_IMAGE_PIXELS, failOn: 'warning' })
-  const metadata = await renderer.metadata()
-  if (!metadata.width || !metadata.height || metadata.width * metadata.height > MAX_IMAGE_PIXELS) throw new Error('图片像素超出安全上限')
-  const supported = ['png', 'jpeg', 'webp'].includes(metadata.format ?? '')
-  const data = supported ? resource.bytes : await renderer.png().toBuffer()
-  if (data.length > MAX_IMAGE_BYTES) throw new Error('转换后的图片大小超出安全上限')
-  return `data:image/${supported ? metadata.format : 'png'};base64,${data.toString('base64')}`
-}
-
-export async function parseHtmlSummary(snapshot: PreviewSnapshot): Promise<ParsedDocument> {
-  if (typeof snapshot.html !== 'string' || Buffer.byteLength(snapshot.html) > MAX_HTML_BYTES) throw new Error('网页 HTML 大小超出 16 MB 安全上限')
-  const tree = parse(snapshot.html) as unknown as HtmlNode
-  // Reject pathological trees explicitly; never summarize a silently clipped prefix.
+  const tree = parse(source.html) as unknown as HtmlNode
   const stack = [{ node: tree, depth: 0 }]
   let nodeCount = 0
   while (stack.length) {
@@ -199,179 +98,166 @@ export async function parseHtmlSummary(snapshot: PreviewSnapshot): Promise<Parse
     if (++nodeCount > 200000 || depth > 512) throw new Error('网页结构复杂度超出安全上限')
     for (const child of children(node)) stack.push({ node: child, depth: depth + 1 })
   }
+
+  const base = descendants(tree, node => node.nodeName === 'base' && !!attr(node, 'href'))[0]
+  let baseUrl = source.finalUrl
+  if (base) {
+    try { baseUrl = new URL(attr(base, 'href')!, source.finalUrl).href } catch {}
+  }
   const items: DocumentItem[] = []
+  const resources: RenderedWebResource[] = []
+  const limitations: string[] = []
   const warnings: string[] = []
-  const resources = archiveResources(snapshot, warnings)
-  const baseNode = descendants(tree, node => node.nodeName === 'base')[0]
-  const base = attr(baseNode ?? tree, 'href') ? absoluteResource(attr(baseNode!, 'href')!, snapshot.finalUrl) : snapshot.finalUrl
   const counts = { text: 0, heading: 0, picture: 0, table: 0, formula: 0 }
-  const pendingImages: { item: DocumentItem; sources: string[]; missingReason?: string }[] = []
-  const add = (kind: DocumentItem['kind'], node: HtmlNode, text: string, extra: Partial<DocumentItem> = {}) => {
+  const add = (kind: DocumentItem['kind'], node: HtmlNode, text: string,
+    extra: Partial<DocumentItem> = {}) => {
     const anchor = sourceAnchor(node)
-    const item: DocumentItem = { id: `${kind}-${++counts[kind]}`, kind, text, caption: '', pages: [], regions: [], images: [], ...(anchor ? { anchor } : {}), ...extra }
+    const item: DocumentItem = {
+      id: `${kind}-${++counts[kind]}`,
+      kind,
+      text,
+      caption: '',
+      pages: [],
+      regions: [],
+      images: [],
+      ...(anchor ? { anchor } : {}),
+      ...extra,
+    }
     items.push(item)
     return item
   }
-  const formula = (node: HtmlNode) => node.nodeName === 'math' || /(?:^|\s)(?:katex|MathJax)(?:\s|$)/.test(attr(node, 'class') ?? '')
-    || attr(node, 'data-latex') !== undefined || texScript(node)
-  const picture = (node: HtmlNode) => {
-    if (['presentation', 'none'].includes(attr(node, 'role') ?? '')) return
-    let figure = node.parentNode
-    while (figure && figure.nodeName !== 'figure') figure = figure.parentNode
-    const captionNode = figure && descendants(figure, child => child.nodeName === 'figcaption')[0]
-    const caption = captionNode ? clean(textOf(captionNode)) : attr(node, 'title') ?? ''
-    if (attr(node, 'alt') === '' && !caption && !attr(node, 'aria-label')) return
-    const title = children(node).find(child => child.nodeName === 'title')
-    const label = attr(node, 'alt') || attr(node, 'aria-label') || (title ? clean(textOf(title)) : '')
-    const item = add('picture', node, label, { caption, inBody: true })
-    if (node.nodeName === 'canvas') {
-      pendingImages.push({ item, sources: [], missingReason: 'HTML 快照不包含 canvas 像素，无法还原原图' })
+  const formulaNode = (node: HtmlNode) => node.nodeName === 'math'
+    || /(?:^|\s)(?:katex|mathjax|MathJax|mjx-container)(?:\s|$)/.test(attr(node, 'class') ?? '')
+    || node.nodeName === 'mjx-container' || attr(node, 'data-latex') !== undefined || texScript(node)
+  const formula = (node: HtmlNode) => {
+    if (node.nodeName === 'math') {
+      add('formula', node, serializeOuter(node as DefaultTreeAdapterTypes.Element), { formulaFormat: 'mathml' })
       return
     }
-    if (node.nodeName === 'svg') {
-      const svg = serializeOuter(node as DefaultTreeAdapterTypes.Element)
-      pendingImages.push({ item, sources: [`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`] })
+    const annotation = descendants(node, child => child.nodeName === 'annotation'
+      && /^(?:application|text)\/(?:x-)?(?:la)?tex$/i.test((attr(child, 'encoding') ?? '').trim()))[0]
+    const semantic = annotation && textOf(annotation, true).trim()
+    const latex = [attr(node, 'data-latex'), semantic, attr(node, 'alttext'),
+      texScript(node) ? textOf(node, true) : undefined].find(value => value?.trim())?.trim()
+    if (latex) {
+      add('formula', node, latex, { formulaFormat: 'latex' })
       return
     }
-    const sources = [attr(node, 'src'), attr(node, 'data-src'), ...srcsetSources(attr(node, 'srcset') ?? '')]
-    if (node.parentNode?.nodeName === 'picture') {
-      for (const source of children(node.parentNode).filter(child => child.nodeName === 'source')) sources.push(...srcsetSources(attr(source, 'srcset') ?? ''))
+    const label = attr(node, 'aria-label') || descendants(node, child =>
+      attr(child, 'aria-label') !== undefined)[0] && attr(descendants(node, child =>
+      attr(child, 'aria-label') !== undefined)[0], 'aria-label')
+    if (label?.trim()) {
+      const item = add('formula', node, label.trim(), { formulaFormat: 'latex' })
+      warnings.push(`${item.id} 仅找到 MathJax 可访问标签，公式转写可能受限`)
+      return
     }
-    pendingImages.push({ item, sources: [...new Set(sources.filter((source): source is string => Boolean(source)))] })
-  }
-  const embedded = (node: HtmlNode, skipLists = false) => {
-    for (const child of children(node)) {
-      if (excluded(child) || skipLists && ['ul', 'ol'].includes(child.nodeName)) continue
-      if (pictureTags.has(child.nodeName) || child.nodeName === 'table' || formula(child)) visit(child)
-      else embedded(child, skipLists)
-    }
+    const item = add('picture', node, clean(textOf(node)) || '无法可靠转写的可见公式', { inBody: true })
+    resources.push({ materialId: item.id, kind: 'capture', path: elementPath(node), tag: node.nodeName })
+    warnings.push(`${item.id} 公式缺少 MathML、TeX 或可访问标签，附带可见区域图像供核对`)
   }
   const table = (node: HtmlNode) => {
     const rows = descendants(node, child => child.nodeName === 'tr', child => child !== node && child.nodeName === 'table')
     const cells: NonNullable<DocumentItem['table']>['cells'] = []
-    const occupied = new Map<number, Set<number>>()
-    const groupCounts = new Map<HtmlNode | undefined, number>()
-    const groupPositions = new Map<HtmlNode | undefined, number>()
-    for (const row of rows) groupCounts.set(row.parentNode, (groupCounts.get(row.parentNode) ?? 0) + 1)
     let numCols = 0
-    let occupiedCount = 0
     for (const [row, tr] of rows.entries()) {
-      const groupPosition = groupPositions.get(tr.parentNode) ?? 0
-      const groupRemaining = groupCounts.get(tr.parentNode)! - groupPosition
-      groupPositions.set(tr.parentNode, groupPosition + 1)
       let column = 0
       for (const cell of children(tr).filter(child => ['td', 'th'].includes(child.nodeName))) {
-        while (occupied.get(row)?.has(column)) column++
-        const readSpan = (name: string) => {
-          const value = Number(attr(cell, name) ?? 1)
-          if (!Number.isInteger(value) || value < 0) return 1
-          if (value > 1000) throw new Error('网页表格合并单元格超出安全上限')
-          return value || (name === 'rowspan' ? groupRemaining : 1)
-        }
-        const rowSpan = Math.min(readSpan('rowspan'), groupRemaining)
-        const colSpan = readSpan('colspan')
-        occupiedCount += rowSpan * colSpan
-        if (occupiedCount > 200000) throw new Error('网页表格大小超出安全上限')
-        for (let y = row; y < row + rowSpan; y++) {
-          const cols = occupied.get(y) ?? new Set<number>()
-          for (let x = column; x < column + colSpan; x++) cols.add(x)
-          occupied.set(y, cols)
-        }
+        const rowSpan = Math.max(1, Math.min(rows.length - row, Number(attr(cell, 'rowspan') ?? 1) || 1))
+        const colSpan = Math.max(1, Number(attr(cell, 'colspan') ?? 1) || 1)
         const scope = attr(cell, 'scope')
         const rowHeader = cell.nodeName === 'th' && ['row', 'rowgroup'].includes(scope ?? '')
-        cells.push({ text: clean(textOf(cell)), row, column, rowSpan, colSpan, columnHeader: cell.nodeName === 'th' && !rowHeader, rowHeader })
+        cells.push({
+          text: clean(textOf(cell)), row, column, rowSpan, colSpan,
+          columnHeader: cell.nodeName === 'th' && !rowHeader, rowHeader,
+        })
         column += colSpan
-        numCols = Math.max(numCols, column)
       }
+      numCols = Math.max(numCols, column)
     }
     const captionNode = children(node).find(child => child.nodeName === 'caption')
     add('table', node, cells.map(cell => `[row ${cell.row + 1}, col ${cell.column + 1}] ${cell.text}`).join('\n'), {
-      caption: captionNode ? clean(textOf(captionNode)) : '', table: { numRows: rows.length, numCols, cells },
+      caption: captionNode ? clean(textOf(captionNode)) : '',
+      table: { numRows: rows.length, numCols, cells },
     })
-    embedded(node)
   }
-  const flow = (node: HtmlNode) => {
-    let buffer = ''
-    const flush = () => { const text = clean(buffer); if (text) add('text', node, text); buffer = '' }
-    const inline = (child: HtmlNode): void => {
-      if (excluded(child)) return
-      if (child.nodeName === '#text') { buffer += child.value ?? ''; return }
-      if (child.nodeName === 'br') { buffer += '\n'; return }
-      if (blocks.has(child.nodeName) || pictureTags.has(child.nodeName) || formula(child)) { flush(); visit(child); return }
-      if (child.nodeName === 'code') { buffer += `\`${textOf(child, true)}\``; return }
-      for (const nested of children(child)) inline(nested)
+  const picture = (node: HtmlNode) => {
+    const label = attr(node, 'alt') || attr(node, 'aria-label') || attr(node, 'title') || ''
+    const item = add('picture', node, clean(label), { inBody: true })
+    const binding = { path: elementPath(node), tag: node.nodeName }
+    if (node.nodeName === 'canvas') {
+      resources.push({ materialId: item.id, kind: 'canvas', ...binding })
+      limitations.push(`${item.id} 来自实时 canvas 像素，仅能使用当时可见区域`)
+      return
     }
-    for (const child of children(node)) inline(child)
-    flush()
+    if (node.nodeName === 'svg') {
+      resources.push({ materialId: item.id, kind: 'capture', ...binding })
+      return
+    }
+    const raw = attr(node, 'src') || attr(node, 'data-src') || srcsetSources(attr(node, 'srcset') ?? '')[0]
+    if (!raw) {
+      resources.push({ materialId: item.id, kind: 'capture', ...binding })
+      return
+    }
+    let url: URL
+    try { url = new URL(raw, baseUrl) } catch {
+      warnings.push(`${item.id} 图片地址无效`)
+      return
+    }
+    if (url.protocol === 'https:' || url.protocol === 'http:') {
+      resources.push({ materialId: item.id, kind: 'url', url: url.href, ...binding })
+    } else if (url.protocol === 'blob:' || url.protocol === 'data:') {
+      resources.push({ materialId: item.id, kind: 'blob', url: url.href, ...binding })
+    } else warnings.push(`${item.id} 图片协议不受支持`)
   }
   const visit = (node: HtmlNode): void => {
     if (excluded(node)) return
-    if (pictureTags.has(node.nodeName) && !formula(node)) { picture(node); return }
-    if (formula(node)) {
-      const math = node.nodeName === 'math' ? node : descendants(node, child => child.nodeName === 'math')[0]
-      const annotation = descendants(node, child => child.nodeName === 'annotation'
-        && /^(?:application|text)\/(?:x-)?(?:la)?tex$/i.test((attr(child, 'encoding') ?? '').trim()))[0]
-      const latex = [attr(node, 'data-latex'), annotation && textOf(annotation, true),
-        math && attr(math, 'data-latex'), attr(node, 'alttext'), math && attr(math, 'alttext'),
-        texScript(node) ? textOf(node, true) : undefined].find(value => value?.trim())?.trim()
-      if (latex) add('formula', node, latex, { formulaFormat: 'latex' })
-      else if (math) {
-        const item = add('formula', node, serializeOuter(math as DefaultTreeAdapterTypes.Element), { formulaFormat: 'mathml' })
-        warnings.push(`${item.id} 保留完整 MathML 原式，未转换为 LaTeX`)
-      } else {
-        const text = clean(textOf(node))
-        const item = add('text', node, `[公式缺少原式，仅保留可见文本] ${text}`)
-        warnings.push(`${item.id} 公式缺少 LaTeX 或 MathML 原式，不能可靠还原公式结构`)
-      }
+    if (node.nodeName === '#text') {
+      const value = clean(node.value ?? '')
+      if (value) add('text', node, value)
       return
+    }
+    if (formulaNode(node)) { formula(node); return }
+    if (node.nodeName === 'table') { table(node); return }
+    if (pictureTags.has(node.nodeName)) { picture(node); return }
+    const embedded = (child: HtmlNode) => pictureTags.has(child.nodeName) || formulaNode(child) || child.nodeName === 'table'
+    const visitEmbedded = () => {
+      for (const child of descendants(node, child => !excluded(child) && embedded(child), child => excluded(child) || embedded(child))) visit(child)
     }
     if (/^h[1-6]$/.test(node.nodeName)) {
-      const text = clean(textOf(node))
-      if (text) add('heading', node, text, { level: Number(node.nodeName[1]) })
-      embedded(node)
+      const value = clean(textOf(node))
+      if (value) add('heading', node, value, { level: Number(node.nodeName[1]) })
+      visitEmbedded()
       return
     }
-    if (node.nodeName === 'pre') {
-      const text = textOf(node, true).replace(/^\n|\n$/g, '')
-      if (text) add('text', node, `\`\`\`\n${text}\n\`\`\``)
-      embedded(node)
+    if (['p', 'blockquote', 'pre', 'li'].includes(node.nodeName)) {
+      const value = clean(textOf(node, node.nodeName === 'pre'))
+      if (value) add('text', node, node.nodeName === 'li' ? `- ${value}` : value)
+      visitEmbedded()
       return
     }
-    if (node.nodeName === 'table') { table(node); return }
-    if (node.nodeName === 'li') {
-      const parent = node.parentNode
-      const siblings = parent ? children(parent).filter(child => child.nodeName === 'li') : []
-      const start = Number(attr(parent ?? node, 'start') ?? 1)
-      const marker = parent?.nodeName === 'ol' ? `${(Number.isSafeInteger(start) ? start : 1) + siblings.indexOf(node)}. ` : '- '
-      const text = clean(textOf(node, false, true))
-      if (text) add('text', node, `${marker}${text}`)
-      embedded(node, true)
-      for (const list of descendants(node, child => ['ul', 'ol'].includes(child.nodeName), child => ['ul', 'ol'].includes(child.nodeName))) visit(list)
-      return
-    }
-    if (node.nodeName === 'figcaption' && node.parentNode?.nodeName === 'figure'
-      && descendants(node.parentNode, child => pictureTags.has(child.nodeName)).length) return
-    flow(node)
-  }
-  const mains = descendants(tree, node => node.nodeName === 'main' && !excluded(node), excluded)
-  const articles = mains.length ? [] : descendants(tree, node => node.nodeName === 'article' && !excluded(node), child => excluded(child) || child.nodeName === 'article')
-  const roots = mains.length ? mains : articles.length ? articles : [descendants(tree, node => node.nodeName === 'body')[0] ?? tree]
-  for (const root of roots) visit(root)
-  const decodedImages = new Map<string, Promise<string>>()
-  for (const { item, sources, missingReason } of pendingImages) {
-    let reason = missingReason ?? '同一归档中没有图片资源'
-    for (const source of sources) {
+    const style = attr(node, 'style') ?? ''
+    for (const match of style.matchAll(/background(?:-image)?\s*:[^;]*url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))/gi)) {
+      const raw = match[1] || match[2] || match[3]
       try {
-        const key = /^data:/i.test(source) ? source : absoluteResource(source, base)
-        let decoded = decodedImages.get(key)
-        if (!decoded) { decoded = imageData(source, base, resources); decodedImages.set(key, decoded) }
-        item.images.push({ data: await decoded })
-        break
-      }
-      catch (error) { reason = error instanceof Error ? error.message : '图片解析失败' }
+        const url = new URL(raw, baseUrl)
+        if (['http:', 'https:', 'blob:', 'data:'].includes(url.protocol)) {
+          const item = add('picture', node, attr(node, 'aria-label') ?? '', { inBody: true })
+          resources.push({ materialId: item.id, kind: url.protocol === 'blob:' || url.protocol === 'data:' ? 'blob' : 'url', url: url.href, path: elementPath(node), tag: node.nodeName })
+        }
+      } catch {}
     }
-    if (!item.images.length) warnings.push(`${item.id} 图片不可用：${reason}`)
+    for (const child of children(node)) visit(child)
   }
-  if (!items.length) throw new Error('网页快照没有可用于摘要的正文或图片')
-  return { version: 1, items, warnings }
+
+  const body = descendants(tree, node => node.nodeName === 'body')[0] ?? tree
+  visit(body)
+  const iframeCount = descendants(body, node => node.nodeName === 'iframe').length
+  const videoCount = descendants(body, node => node.nodeName === 'video').length
+  const closedShadowCount = descendants(body, node => attr(node, 'data-papermind-closed-shadow') === 'true').length
+  if (iframeCount) limitations.push(`顶层 DOM 不包含 ${iframeCount} 个嵌入 frame 的内部内容`)
+  if (videoCount) limitations.push(`未读取 ${videoCount} 个视频的帧或音轨内容`)
+  if (closedShadowCount) limitations.push(`未读取 ${closedShadowCount} 个 closed shadow root 的内部内容`)
+  warnings.push(...limitations)
+  if (!items.length) throw new Error('实时网页没有可用于摘要的正文、公式、表格或图片')
+  return { document: { version: 1, items, warnings }, resources, limitations }
 }

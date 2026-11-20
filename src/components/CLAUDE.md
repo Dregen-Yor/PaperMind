@@ -2,7 +2,7 @@
 
 # src/components/ — Reusable UI
 
-There are 13 reusable Vue components at the top level:
+There are 12 reusable Vue components at the top level:
 
 | Component | Responsibility |
 |---|---|
@@ -15,9 +15,8 @@ There are 13 reusable Vue components at the top level:
 | `NotesPanel.vue` | Notes and shared highlight state |
 | `PaperMetadataEditor.vue` | Metadata editing for any local document; PDF keeps paper wording |
 | `PaperAbstractPanel.vue` | Parsed PDF summary lifecycle |
-| `WebAbstractPanel.vue` | Parsed web summary lifecycle |
-| `WebQaPanel.vue` | Archived-page QA sessions |
-| `WebCachedPreview.vue` | Offline cached-page rendering |
+| `WebAbstractPanel.vue` | Historical live-web summary lifecycle |
+| `WebQaPanel.vue` | Page-owned QA sessions and per-question source metadata |
 | `ReadingStarMap.vue` | Star-map canvas and list representation |
 
 ## document/ — Unified Reader
@@ -58,12 +57,13 @@ An adapter exposes `DocumentRendererExpose` (see
 - `ChatPanel` does not own conversation persistence; it calls `chatStore`.
   Draft text belongs to `chatDrafts` and is keyed by conversation.
 - `MarkdownContent` resolves only allow-listed local summary assets through
-  `documentSummary:readAsset`. It must not render arbitrary filesystem paths.
+  `documentSummary:readAsset` or `webSummary:readAsset`. It must not render
+  arbitrary filesystem paths.
 - Source links use `SourceRef`. Jumpability requires a `documentId` and numeric
   start page; pure labels remain non-interactive. References saved with the
   older `paperId` field are read as `documentId`.
-- Paper and web abstract panels share `visualSummary` behavior but keep
-  source-specific preparation and presentation.
+- Paper summaries use `visualSummary`; web summaries use `useWebSummary` and
+  the transient live-preview preparation path.
 
 ## Editing Guidance
 

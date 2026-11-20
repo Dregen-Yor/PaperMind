@@ -44,7 +44,7 @@ requires an OpenAI-compatible API.
 
 ## Database and IPC Changes
 
-The current document schema has 21 tables. When changing a database or IPC API, check
+The current application schema has 22 tables. When changing a database or IPC API, check
 all affected layers rather than treating TypeScript types as runtime
 validation:
 

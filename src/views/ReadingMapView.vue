@@ -12,7 +12,7 @@
         </button>
         <label class="map-search">搜索星光<input aria-label="搜索资料标题" type="search" :value="query" placeholder="搜索资料标题…" @input="setQuery(($event.target as HTMLInputElement).value)" /></label>
         <div class="filter-note"><span class="local-dot" /> 本地资料<p>每颗亮星，都是你保存过的一份资料。<br />点击星光，回到阅读与对话。</p></div>
-        <p class="filter-hint">PDF 续接最近对话；网页恢复最近会话的原快照。PDF 暂不保留上次页码。</p>
+        <p class="filter-hint">PDF 续接最近对话；网页重新访问原网址并恢复问答记录。PDF 暂不保留上次页码。</p>
       </aside>
       <section class="map-stage" aria-label="本地阅读星空" :aria-busy="loading || opening">
         <ReadingStarMap :stars="visible" :total="stars.length" :disabled="opening" @open="openStar" />

@@ -69,6 +69,9 @@ test('documentation matches the schema, IPC namespaces, stores and renderers in 
   const schema = read('electron/db/schema.ts')
   const prepared = schema.slice(schema.indexOf('export const PREPARED_DOCUMENT_SCHEMA'))
   const tables = new Set([...prepared.matchAll(/CREATE TABLE IF NOT EXISTS (\w+)/g)].map(match => match[1]))
+  // The prepared template retains this one legacy-only table solely as an
+  // input to the live-web migration; it is not part of the current schema.
+  tables.delete('web_snapshots')
   for (const path of ['docs/architecture/modules.md', 'electron/db/CLAUDE.md', 'AGENTS.md', 'CLAUDE.md']) {
     assert.match(read(path), new RegExp(`${tables.size}[- ]?(?:张表|tables?)`), `${path} must state ${tables.size} tables`)
   }

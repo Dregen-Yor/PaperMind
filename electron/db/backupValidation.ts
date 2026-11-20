@@ -1,4 +1,6 @@
-import type { BackupDocument, BackupRow, DocumentBackupV2 } from '../../src/types/backup'
+import { validateWebSummaryImage } from './webSummaryAssetValidation'
+import { webSummaryAssetReferences, WEB_SUMMARY_TOTAL_ASSET_LIMIT } from '../../src/utils/webSummaryAssets'
+import type { BackupDocument, BackupRow, DocumentBackupV2, DocumentBackupV3, LegacyWebQaBackup, LiveWebBackup } from '../../src/types/backup'
 import { validateDocumentId } from '../../src/utils/documentValidation'
 import { normalizeLegacyDocumentReferences } from '../../src/utils/sourceRef'
 import { isParsedDocument, MAX_IMAGE_BYTES, ASSET_ID_PATTERN } from '../../src/utils/doclingDocument'
@@ -7,13 +9,19 @@ import { preflightDocxSync } from '../docxPreflight'
 import { imageIdentity } from './docling'
 import { createHash } from 'crypto'
 import type { ChatMessageWrite, ChatMessagePatch } from '../../src/types/chatRun'
-import type { WebQaBackup } from '../../src/types/webQa'
-import { canonicalWebPageUrl } from '../../src/utils/webPageUrl'
+import { canonicalWebPageUrl, normalizeWebEntryUrl } from '../../src/utils/webPageUrl'
 import { normalizeDoclingCredentials } from '../../src/utils/doclingConfig'
 import { validateDocumentSummaryBackup } from './documentSummary'
-import { decodeWebVisualPdf } from './webVisualPdf'
 
 const runStatuses = new Set(['preparing', 'streaming', 'completed', 'failed', 'cancelled', 'interrupted'])
+
+function validateLegacyWebVisualPdf(value: unknown): void {
+  if (typeof value !== 'string' || !value || value.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)
+    || value.length > 64 * 1024 * 1024 * 1.4) invalid('网页视觉 PDF')
+  const bytes = Buffer.from(value, 'base64')
+  if (bytes.length > 64 * 1024 * 1024 || !bytes.subarray(0, 5).equals(Buffer.from('%PDF-'))
+    || bytes.toString('base64') !== value) invalid('网页视觉 PDF')
+}
 
 function invalid(detail: string): never {
   throw new Error(`备份文件内容无效：${detail}`)
@@ -134,14 +142,14 @@ export function normalizeSettingForImport(row: { key: string; value: string }): 
   }
 }
 
-export function normalizeWebQaBackup(value: unknown): WebQaBackup {
+export function normalizeWebQaBackup(value: unknown): LegacyWebQaBackup {
   const backup = object(value, 'webQa')
   const hasPages = backup.pages !== undefined
   const pageRows = entries(backup.pages, 'webQa.pages')
   const snapshots = entries(backup.snapshots, 'webQa.snapshots')
   const sessions = entries(backup.sessions, 'webQa.sessions')
   const messages = entries(backup.messages, 'webQa.messages')
-  const pages: WebQaBackup['pages'] = []
+  const pages: LegacyWebQaBackup['pages'] = []
   const pageIds = new Set<string>()
   const pageByUrl = new Map<string, string>()
   const snapshotIds = new Set<string>()
@@ -168,7 +176,7 @@ export function normalizeWebQaBackup(value: unknown): WebQaBackup {
     pages.push({ id: pageId, canonicalUrl, title: text(p.title, '网页标题'),
       createdAt: time(p.createdAt, '网页创建时间'), lastOpenedAt: time(p.lastOpenedAt, '网页打开时间') })
   }
-  const normalizedSnapshots: WebQaBackup['snapshots'] = []
+  const normalizedSnapshots: LegacyWebQaBackup['snapshots'] = []
   for (const s of snapshots) {
     const snapshotId = id(s.id, '网页快照 ID')
     uniqueId(snapshotId, snapshotIds, '网页快照 ID')
@@ -184,7 +192,7 @@ export function normalizeWebQaBackup(value: unknown): WebQaBackup {
     if (createHash('sha256').update(html, 'utf8').digest('hex') !== s.contentHash) invalid('网页快照指纹')
     const archiveMhtml = s.archiveMhtml === undefined ? undefined : string(s.archiveMhtml, '网页原貌缓存')
     const visualPdf = s.visualPdf === undefined ? undefined : string(s.visualPdf, '网页视觉 PDF')
-    if (visualPdf !== undefined) decodeWebVisualPdf(visualPdf)
+    if (visualPdf !== undefined) validateLegacyWebVisualPdf(visualPdf)
     if (archiveMhtml !== undefined && (!/^[A-Za-z0-9+/]+={0,2}$/.test(archiveMhtml)
       || archiveMhtml.length % 4 !== 0 || Buffer.byteLength(archiveMhtml, 'base64') > 32 * 1024 * 1024
       || Buffer.from(archiveMhtml, 'base64').toString('base64') !== archiveMhtml)) invalid('网页原貌缓存')
@@ -209,7 +217,7 @@ export function normalizeWebQaBackup(value: unknown): WebQaBackup {
       lastSeenAt: time(s.lastSeenAt ?? capturedAt, '网页快照最近查看时间'),
       preview: { blocks: [], truncated: false } })
   }
-  const normalizedSessions: WebQaBackup['sessions'] = []
+  const normalizedSessions: LegacyWebQaBackup['sessions'] = []
   for (const s of sessions) {
     const sessionId = id(s.id, '网页会话 ID')
     uniqueId(sessionId, sessionIds, '网页会话 ID')
@@ -218,7 +226,7 @@ export function normalizeWebQaBackup(value: unknown): WebQaBackup {
     normalizedSessions.push({ id: sessionId, snapshotId,
       createdAt: time(s.createdAt, '网页会话时间'), updatedAt: time(s.updatedAt, '网页会话时间') })
   }
-  const normalizedMessages: WebQaBackup['messages'] = []
+  const normalizedMessages: LegacyWebQaBackup['messages'] = []
   for (const m of messages) {
     const messageId = id(m.id, '网页消息 ID')
     uniqueId(messageId, messageIds, '网页消息 ID')
@@ -228,7 +236,7 @@ export function normalizeWebQaBackup(value: unknown): WebQaBackup {
     const content = text(m.content, '网页消息内容')
     if (!['completed', 'streaming', 'failed', 'cancelled', 'interrupted'].includes(String(m.status))) invalid('网页消息状态')
     normalizedMessages.push({ id: messageId, sessionId, role: m.role, content,
-      status: m.status as WebQaBackup['messages'][number]['status'],
+      status: m.status as LegacyWebQaBackup['messages'][number]['status'],
       error: text(m.error, '网页消息错误'), modelId: text(m.modelId, '网页消息模型'),
       createdAt: time(m.createdAt, '网页消息时间') })
   }
@@ -276,17 +284,18 @@ function binaryBackupField(path: string[], legacy: boolean) {
     if (!legacy && path[0] === 'resources' && path[2] === 'data') return true
   }
   if (path.length === 4 && /^(0|[1-9]\d*)$/.test(path[2]!)) {
+    if (path[0] === 'liveWeb' && path[1] === 'summaryAssets' && path[3] === 'data') return true
     if ((path[0] === 'docling' || path[0] === 'documentSummary') && path[1] === 'assets' && path[3] === 'data') return true
     if (path[0] === 'webQa' && path[1] === 'snapshots' && (path[3] === 'archiveMhtml' || path[3] === 'visualPdf')) return true
   }
   return false
 }
 
-function checkBudget(input: unknown, legacy: boolean) {
+function checkBudget(input: unknown, legacy: boolean, limit: number) {
   let total = 0
   let nodes = 0
   const charge = (amount: number) => {
-    if (!Number.isSafeInteger(amount) || amount < 0 || amount > MAX_BACKUP_BYTES - total) invalid('总大小超过 1 GiB')
+    if (!Number.isSafeInteger(amount) || amount < 0 || amount > limit - total) invalid('总大小超过 1 GiB')
     total += amount
   }
   const pending: Array<{ value: unknown; path: string[]; depth: number }> = [{ value: input, path: [], depth: 0 }]
@@ -362,11 +371,21 @@ function references(value: unknown, documentIds: Set<string>) {
 }
 
 /** Validate and copy into one canonical, portable envelope before any restore write. */
-export function normalizeBackupToDocuments(input: unknown): DocumentBackupV2 {
+export function normalizeBackupToDocuments(input: unknown, budgetBytes = MAX_BACKUP_BYTES): DocumentBackupV2 {
+  if (!Number.isSafeInteger(budgetBytes) || budgetBytes <= 0 || budgetBytes > MAX_BACKUP_BYTES) {
+    throw new Error('备份校验预算无效')
+  }
   const data = object(input, '顶层对象')
   if (data.version !== 1 && data.version !== 2) throw new Error('不支持的备份文件格式（version 必须为 1 或 2）')
   const legacy = data.version === 1
-  const chargeBudget = checkBudget(data, legacy)
+  const chargeBudget = checkBudget(data, legacy, budgetBytes)
+  if (data.liveWeb) {
+    const web = object(data.liveWeb, 'liveWeb')
+    for (const row of entries(web.summaryAssets, 'liveWeb.summaryAssets')) {
+      if (typeof row.data !== 'string') invalid('liveWeb.summaryAssets.data')
+      chargeBudget(Buffer.byteLength(row.data, 'base64'))
+    }
+  }
   // These callers supply only data URIs already accepted by their owning validators.
   const chargeDataUri = (value: string) => {
     const separator = value.indexOf(',') + 1
@@ -576,6 +595,281 @@ export function normalizeBackupToDocuments(input: unknown): DocumentBackupV2 {
     conversations, highlights, documentIndexes, documentTrees, documentAbstracts, docling, documentSummary, webQa, settings } as DocumentBackupV2
 }
 
+const WEB_SUMMARY_ASSET_BYTES = 12 * 1024 * 1024
+export const MAX_WEB_SUMMARY_BACKUP_ASSET_BYTES = WEB_SUMMARY_TOTAL_ASSET_LIMIT
+const webStatuses = new Set(['completed', 'streaming', 'failed', 'cancelled', 'interrupted'])
+const summaryStatuses = new Set(['generating', 'completed', 'failed', 'cancelled', 'interrupted'])
+
+function exactHttpsUrl(value: unknown, detail: string) {
+  const raw = string(value, detail)
+  let normalized: string
+  try { normalized = normalizeWebEntryUrl(raw) } catch { invalid(detail) }
+  if (normalized! !== raw) invalid(detail)
+  return normalized!
+}
+
+function webId(value: unknown, detail: string) {
+  const result = string(value, detail)
+  if (!/^[\w-]{1,128}$/.test(result)) invalid(detail)
+  return result
+}
+
+export function normalizeLiveWebBackup(value: unknown): LiveWebBackup {
+  const input = object(value, 'liveWeb')
+  for (const field of ['pages', 'sessions', 'messages', 'summaries', 'summaryAssets']) {
+    if (!Array.isArray(input[field])) invalid(`liveWeb.${field}`)
+  }
+  const pageIds = new Set<string>()
+  const pageUrls = new Set<string>()
+  const pages: LiveWebBackup['pages'] = entries(input.pages, 'liveWeb.pages').map((row, index) => {
+    const detail = `liveWeb.pages[${index}]`
+    const pageId = webId(row.id, `${detail}.id`)
+    uniqueId(pageId, pageIds, `${detail}.id`)
+    const entryUrl = exactHttpsUrl(row.entryUrl, `${detail}.entryUrl`)
+    uniqueId(entryUrl, pageUrls, `${detail}.entryUrl`)
+    const createdAt = integer(row.createdAt, `${detail}.createdAt`)
+    const lastOpenedAt = integer(row.lastOpenedAt, `${detail}.lastOpenedAt`)
+    if (lastOpenedAt < createdAt) invalid(`${detail}.lastOpenedAt`)
+    return {
+      id: pageId,
+      entryUrl,
+      lastFinalUrl: exactHttpsUrl(row.lastFinalUrl, `${detail}.lastFinalUrl`),
+      title: string(row.title, `${detail}.title`),
+      createdAt,
+      lastOpenedAt,
+    }
+  })
+  const sessionIds = new Set<string>()
+  const sessions: LiveWebBackup['sessions'] = entries(input.sessions, 'liveWeb.sessions').map((row, index) => {
+    const detail = `liveWeb.sessions[${index}]`
+    const sessionId = webId(row.id, `${detail}.id`)
+    uniqueId(sessionId, sessionIds, `${detail}.id`)
+    const pageId = webId(row.pageId, `${detail}.pageId`)
+    if (!pageIds.has(pageId)) invalid(`${detail}.pageId`)
+    const createdAt = integer(row.createdAt, `${detail}.createdAt`)
+    const updatedAt = integer(row.updatedAt, `${detail}.updatedAt`)
+    if (updatedAt < createdAt) invalid(`${detail}.updatedAt`)
+    return { id: sessionId, pageId, createdAt, updatedAt }
+  })
+  const messageIds = new Set<string>()
+  const messages: LiveWebBackup['messages'] = entries(input.messages, 'liveWeb.messages').map((row, index) => {
+    const detail = `liveWeb.messages[${index}]`
+    const messageId = webId(row.id, `${detail}.id`)
+    uniqueId(messageId, messageIds, `${detail}.id`)
+    const sessionId = webId(row.sessionId, `${detail}.sessionId`)
+    if (!sessionIds.has(sessionId)) invalid(`${detail}.sessionId`)
+    if (row.role !== 'user' && row.role !== 'assistant') invalid(`${detail}.role`)
+    if (!webStatuses.has(String(row.status))) invalid(`${detail}.status`)
+    const sourceFields = [row.sourceUrl, row.sourceTitle, row.sourceHash, row.sourceReadAt]
+    if (row.role === 'user' && sourceFields.some(field => field === undefined || field === null)) invalid(`${detail}.source`)
+    if (row.role === 'assistant' && sourceFields.some(field => field !== undefined && field !== null)) invalid(`${detail}.source`)
+    return {
+      id: messageId,
+      sessionId,
+      role: row.role,
+      content: text(row.content, `${detail}.content`),
+      status: row.status as LiveWebBackup['messages'][number]['status'],
+      error: text(row.error, `${detail}.error`),
+      modelId: text(row.modelId, `${detail}.modelId`),
+      createdAt: integer(row.createdAt, `${detail}.createdAt`),
+      sourceUrl: row.role === 'user' ? exactHttpsUrl(row.sourceUrl, `${detail}.sourceUrl`) : null,
+      sourceTitle: row.role === 'user' ? string(row.sourceTitle, `${detail}.sourceTitle`) : null,
+      sourceHash: row.role === 'user' ? hash(row.sourceHash, `${detail}.sourceHash`) : null,
+      sourceReadAt: row.role === 'user' ? integer(row.sourceReadAt, `${detail}.sourceReadAt`) : null,
+    }
+  })
+  const tails = new Map<string, LiveWebBackup['messages'][number]>()
+  for (const message of messages) {
+    const previous = tails.get(message.sessionId)
+    if (message.role !== (previous?.role === 'user' ? 'assistant' : 'user')
+      || previous && previous.createdAt > message.createdAt
+      || message.role === 'user' && message.status !== 'completed') invalid('网页问答配对或顺序')
+    tails.set(message.sessionId, message)
+  }
+  if ([...tails.values()].some(message => message.role === 'user')) invalid('网页问答缺少回答')
+  const summaryIds = new Set<string>()
+  const summaries: LiveWebBackup['summaries'] = entries(input.summaries, 'liveWeb.summaries').map((row, index) => {
+    const detail = `liveWeb.summaries[${index}]`
+    const summaryId = webId(row.id, `${detail}.id`)
+    uniqueId(summaryId, summaryIds, `${detail}.id`)
+    const pageId = webId(row.pageId, `${detail}.pageId`)
+    if (!pageIds.has(pageId)) invalid(`${detail}.pageId`)
+    if (!summaryStatuses.has(String(row.status))) invalid(`${detail}.status`)
+    if (typeof row.truncated !== 'boolean') invalid(`${detail}.truncated`)
+    const createdAt = integer(row.createdAt, `${detail}.createdAt`)
+    const updatedAt = integer(row.updatedAt, `${detail}.updatedAt`)
+    if (updatedAt < createdAt) invalid(`${detail}.updatedAt`)
+    return {
+      id: summaryId,
+      pageId,
+      content: text(row.content, `${detail}.content`),
+      status: row.status as LiveWebBackup['summaries'][number]['status'],
+      error: text(row.error, `${detail}.error`),
+      modelId: string(row.modelId, `${detail}.modelId`),
+      truncated: row.truncated,
+      sourceUrl: exactHttpsUrl(row.sourceUrl, `${detail}.sourceUrl`),
+      sourceTitle: string(row.sourceTitle, `${detail}.sourceTitle`),
+      sourceHash: hash(row.sourceHash, `${detail}.sourceHash`),
+      sourceReadAt: integer(row.sourceReadAt, `${detail}.sourceReadAt`),
+      createdAt,
+      updatedAt,
+    }
+  })
+  const owners = new Map(summaries.map(summary => [summary.id, summary]))
+  const assets = new Map<string, LiveWebBackup['summaryAssets'][number]>()
+  const assetBytes = new Map<string, number>()
+  for (const [index, row] of entries(input.summaryAssets, 'liveWeb.summaryAssets').entries()) {
+    const detail = `liveWeb.summaryAssets[${index}]`
+    const assetId = hash(row.id, `${detail}.id`)
+    if (assets.has(assetId)) invalid(`${detail}.id 重复`)
+    const summaryId = webId(row.summaryId, `${detail}.summaryId`)
+    const owner = owners.get(summaryId)
+    if (!owner || owner.status !== 'completed') invalid(`${detail}.summaryId`)
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(String(row.mime))) invalid(`${detail}.mime`)
+    const decoded = bytes(row.data, `${detail}.data`, WEB_SUMMARY_ASSET_BYTES)
+    const ownerBytes = validateWebSummaryImage(String(row.mime), decoded, assetBytes.get(summaryId) ?? 0)
+    const expected = createHash('sha256').update(summaryId).update('\0').update(String(row.mime))
+      .update('\0').update(decoded).digest('hex')
+    if (expected !== assetId) invalid(`${detail}.id`)
+    assetBytes.set(summaryId, ownerBytes)
+    assets.set(assetId, {
+      id: assetId,
+      summaryId,
+      mime: row.mime as LiveWebBackup['summaryAssets'][number]['mime'],
+      data: decoded.toString('base64'),
+    })
+  }
+  const used = new Set<string>()
+  for (const summary of summaries) {
+    for (const assetId of webSummaryAssetReferences(summary.content)) {
+      if (assets.get(assetId)?.summaryId !== summary.id) invalid('网页摘要引用了未知素材')
+      used.add(assetId)
+    }
+  }
+  if (used.size !== assets.size) invalid('网页摘要包含未引用素材')
+  return { pages, sessions, messages, summaries, summaryAssets: [...assets.values()] }
+}
+
+function migrateLegacyLiveWeb(backup: DocumentBackupV2): LiveWebBackup {
+  const snapshots = new Map(backup.webQa.snapshots.map(snapshot => [snapshot.id, snapshot]))
+  const latest = new Map<string, (typeof backup.webQa.snapshots)[number]>()
+  for (const snapshot of backup.webQa.snapshots) {
+    const previous = latest.get(snapshot.pageId)
+    if (!previous || snapshot.lastSeenAt > previous.lastSeenAt
+      || snapshot.lastSeenAt === previous.lastSeenAt && snapshot.capturedAt > previous.capturedAt) {
+      latest.set(snapshot.pageId, snapshot)
+    }
+  }
+  const pages: LiveWebBackup['pages'] = backup.webQa.pages.map(page => {
+    const current = latest.get(page.id)
+    return {
+      id: page.id,
+      entryUrl: normalizeWebEntryUrl(page.canonicalUrl),
+      lastFinalUrl: normalizeWebEntryUrl(current?.finalUrl ?? page.canonicalUrl),
+      title: current?.title || page.title || '未命名网页',
+      createdAt: page.createdAt,
+      lastOpenedAt: page.lastOpenedAt,
+    }
+  })
+  const sessions: LiveWebBackup['sessions'] = backup.webQa.sessions.map(session => {
+    const snapshot = snapshots.get(session.snapshotId)
+    if (!snapshot) invalid('旧网页会话来源不存在')
+    return { id: session.id, pageId: snapshot!.pageId, createdAt: session.createdAt, updatedAt: session.updatedAt }
+  })
+  const snapshotBySession = new Map(backup.webQa.sessions.map(session => [session.id, snapshots.get(session.snapshotId)!]))
+  const messages: LiveWebBackup['messages'] = backup.webQa.messages.map(message => {
+    const snapshot = snapshotBySession.get(message.sessionId)
+    if (!snapshot) invalid('旧网页消息来源不存在')
+    return {
+      ...message,
+      sourceUrl: message.role === 'user' ? normalizeWebEntryUrl(snapshot!.finalUrl) : null,
+      sourceTitle: message.role === 'user' ? (snapshot!.title.trim() || snapshot!.finalUrl) : null,
+      sourceHash: message.role === 'user' ? snapshot!.contentHash.toLowerCase() : null,
+      sourceReadAt: message.role === 'user' ? snapshot!.capturedAt : null,
+    }
+  })
+  messages.sort((a, b) => a.createdAt - b.createdAt)
+  const tails = new Map(messages.map(message => [message.sessionId, message]))
+  for (const [sessionId, tail] of tails) {
+    if (tail.role !== 'user') continue
+    messages.push({
+      id: createHash('sha256').update('legacy-interrupted').update('\0').update(sessionId).digest('hex'),
+      sessionId, role: 'assistant', content: '', status: 'interrupted', error: '迁移前回答未完成，请重试。',
+      modelId: '', createdAt: tail.createdAt, sourceUrl: null, sourceTitle: null, sourceHash: null, sourceReadAt: null,
+    })
+  }
+  const legacyAssets = new Map(backup.documentSummary.assets
+    .filter(asset => asset.kind === 'web')
+    .map(asset => [asset.id, asset]))
+  const summaries: LiveWebBackup['summaries'] = []
+  const summaryAssets: LiveWebBackup['summaryAssets'] = []
+  for (const record of backup.documentSummary.records) {
+    if (record.kind !== 'web' || record.slot !== 'report') continue
+    const snapshot = snapshots.get(record.sourceId)
+    if (!snapshot) invalid('旧网页摘要来源不存在')
+    let payload: Record<string, unknown>
+    try { payload = object(JSON.parse(record.payload), '旧网页摘要内容') } catch { continue }
+    if (typeof payload.content !== 'string' || !payload.content.trim()) continue
+    const summaryId = createHash('sha256').update('legacy-web-summary').update('\0')
+      .update(record.sourceId).digest('hex')
+    let content = payload.content
+    for (const oldId of webSummaryAssetReferences(content)) {
+      const legacy = legacyAssets.get(oldId)
+      if (!legacy || legacy.sourceId !== record.sourceId) invalid('旧网页摘要缺少素材')
+      const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(legacy.data)
+      if (!match) invalid('旧网页摘要素材格式')
+      const decoded = Buffer.from(match[2], 'base64')
+      const nextId = createHash('sha256').update(summaryId).update('\0').update(match[1])
+        .update('\0').update(decoded).digest('hex')
+      content = content.replaceAll(`asset:${oldId}`, `asset:${nextId}`)
+      summaryAssets.push({ id: nextId, summaryId, mime: match[1] as 'image/png' | 'image/jpeg' | 'image/webp', data: decoded.toString('base64') })
+    }
+    const createdAt = Number.isSafeInteger(payload.createdAt) && Number(payload.createdAt) >= 0
+      ? Number(payload.createdAt) : record.updatedAt
+    summaries.push({
+      id: summaryId,
+      pageId: snapshot.pageId,
+      content,
+      status: 'completed',
+      error: '',
+      modelId: typeof payload.model === 'string' && payload.model.trim() ? payload.model : 'legacy-summary',
+      truncated: !!payload.truncated,
+      sourceUrl: normalizeWebEntryUrl(snapshot.finalUrl),
+      sourceTitle: snapshot.title.trim() || snapshot.finalUrl,
+      sourceHash: snapshot.contentHash.toLowerCase(),
+      sourceReadAt: snapshot.capturedAt,
+      createdAt,
+      updatedAt: Math.max(createdAt, record.updatedAt),
+    })
+  }
+  return normalizeLiveWebBackup({ pages, sessions, messages, summaries, summaryAssets })
+}
+
+export function normalizeBackupToVersion3(input: unknown, budgetBytes = MAX_BACKUP_BYTES): DocumentBackupV3 {
+  const envelope = object(input, '顶层对象')
+  if (envelope.version !== 1 && envelope.version !== 2 && envelope.version !== 3) {
+    throw new Error('不支持的备份文件格式（version 必须为 1、2 或 3）')
+  }
+  if (envelope.version === 3) {
+    const { liveWeb: liveInput, version: _version, ...documentFields } = envelope
+    const normalized = normalizeBackupToDocuments({
+      ...documentFields, liveWeb: liveInput,
+      version: 2,
+      webQa: { pages: [], snapshots: [], sessions: [], messages: [] },
+    }, budgetBytes)
+    const { version: _oldVersion, webQa: _webQa, ...base } = normalized
+    return { ...base, version: 3, liveWeb: normalizeLiveWebBackup(liveInput) }
+  }
+  const normalized = normalizeBackupToDocuments(input)
+  const liveWeb = migrateLegacyLiveWeb(normalized)
+  const documentSummary = {
+    records: normalized.documentSummary.records.filter(record => record.kind === 'document'),
+    assets: normalized.documentSummary.assets.filter(asset => asset.kind === 'document'),
+  }
+  const { version: _oldVersion, webQa: _webQa, documentSummary: _oldSummary, ...base } = normalized
+  return { ...base, version: 3, documentSummary, liveWeb }
+}
+
 export function validateBackupInput(value: unknown): void {
-  normalizeBackupToDocuments(value)
+  normalizeBackupToVersion3(value)
 }

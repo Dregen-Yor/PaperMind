@@ -13,8 +13,8 @@
 - `papermind-document://` source and resource delivery;
 - DOCX package preflight before any row or managed file exists;
 - official Docling HTTPS networking and cache identity;
-- isolated web preview, snapshot capture, and cached replay;
-- HTML/PDF material parsing for the unified summary pipeline.
+- isolated live web preview and transient rendered-source capture;
+- PDF material parsing plus live-web summary preparation.
 
 Selected types and pure validators come from `src/types/` and `src/utils/`.
 Those imports are a current shared-code boundary, not renderer execution.
@@ -39,10 +39,10 @@ browser.
 
 `electron/preload.ts` exposes:
 
-- `window.db`: `document`, `documentSummary`, `webQa`, `docling`,
+- `window.db`: `document`, `documentSummary`, `webQa`, `webSummary`, `docling`,
   `abstractCheckpoint`, `paperAbstract`, `kb`, `chat`, `highlight`,
   `settings`, `data`, `index`, and `tree`;
-- `window.preview`: live/cached preview control and state subscription.
+- `window.preview`: live preview control, transient source reads, summary preparation, and state subscription.
 
 All invoke channels are registered in `electron/ipc.ts`. Preview channels are
 registered there too, then delegated to controllers from `webPreview.ts`.
@@ -65,8 +65,9 @@ Indexing, trees, highlights, Docling parsing, paper summaries, checkpoints,
 documents. `requirePdfDocument(id, feature)` in `db/index.ts` is the single
 gate; each handler calls it (directly or through the database API) before
 reading source bytes or writing a row. Writes also reject unknown IDs; reads
-of a deleted document keep their ordinary empty result. The unified summary
-applies the gate to its `paper` source kind and leaves `web` sources alone.
+of a deleted document keep their ordinary empty result. The document-summary
+namespace accepts only `paper`; live-web summaries use `webSummary` and the
+preview preparation path.
 
 ## Main-Process Modules
 
@@ -83,10 +84,10 @@ applies the gate to its `paper` source kind and leaves `web` sources alone.
 | `docxPreflight.ts` | ZIP central-directory and XML safety inspection for DOCX |
 | `docling.ts` | PDF parse/cache orchestration and official-config identity |
 | `doclingClient.ts` | Official Docling HTTPS requests and summary conversion |
-| `summaryParsing.ts` | Unified paper/web material parsing and cache identity |
-| `htmlSummary.ts` | Parse saved HTML/MHTML into `ParsedDocument` |
-| `webPreview.ts` | Isolated live/cached preview controller |
-| `webSummaryCapture.ts` | Snapshot-time DOM/MHTML/visual-PDF capture |
+| `summaryParsing.ts` | PDF material parsing and cache identity |
+| `htmlSummary.ts` | Parse a transient rendered `LiveWebSource` into `ParsedDocument` |
+| `webPreview.ts` | Isolated live-only preview controller |
+| `webSummaryCapture.ts` | Transient live-session image acquisition and summary preparation |
 | `db/` | SQLite, repositories, document migration, backup, and file recovery |
 
 `config/docling-service.json` is authoritative for the endpoint, 60-second
@@ -96,10 +97,13 @@ The current example domain is intentionally unavailable until deployment.
 
 ## Summary Boundary
 
-`documentSummary:parse` reads a managed PDF or saved web snapshot. PDF
-conversion calls `convertPdfForSummary`; HTML conversion calls
-`parseHtmlSummary`. The result and images are stored in
-`document_summary_records` / `document_summary_assets`.
+`documentSummary:parse` reads only a managed PDF and calls
+`convertPdfForSummary`. Its result and images are stored in
+`document_summary_records` / `document_summary_assets`. A web summary freezes
+the currently rendered DOM as an in-memory `LiveWebSource`, acquires candidate
+images through that page's Chromium session, sends the material to the model,
+then stores only the historical summary and image bytes referenced by its
+completed Markdown.
 
 `document_parses` / `document_assets` and `abstract_checkpoints` are legacy
 surfaces. Do not describe them as the active parsed-summary storage path.
