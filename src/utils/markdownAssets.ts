@@ -4,7 +4,12 @@ import type StateBlock from 'markdown-it/lib/rules_block/state_block.mjs'
 import type Token from 'markdown-it/lib/token.mjs'
 
 interface MappedText { text: string; positions: number[] }
-interface Edit { start: number; end: number; replacement: string }
+interface SummaryImage {
+  start: number
+  end: number
+  destination: string | null
+  description: string
+}
 
 function getRule<T>(ruler: Ruler<T>, name: string): T {
   const before = ruler.getRules('')
@@ -98,8 +103,8 @@ function imageDescription(tokens: Token[]): string {
       : token.nesting === 0 ? token.content : '').join('')
 }
 
-/** Validate rendered image references without rewriting literal Markdown. */
-export function replaceSummaryAssets(content: string, allowed: Set<string>): string {
+/** Locate rendered image references without touching literal Markdown. */
+export function findSummaryImages(content: string): SummaryImage[] {
   const source = normalizeSource(content)
   const parser = createMarkdownParser()
   const maps = new WeakMap<Token, number[]>()
@@ -130,7 +135,7 @@ export function replaceSummaryAssets(content: string, allowed: Set<string>): str
     }, { alt })
   }
 
-  const edits: Edit[] = []
+  const images: SummaryImage[] = []
   let activePositions: number[] = []
   let depth = 0
   const parseInline = parser.inline.parse.bind(parser.inline)
@@ -145,10 +150,10 @@ export function replaceSummaryAssets(content: string, allowed: Set<string>): str
       parser.inline.parse(token.content, parser, state.env, token.children ?? [])
     }
   })
-  const replace = (start: number, end: number, replacement: string) => {
+  const collect = (start: number, end: number, destination: string | null, description: string) => {
     const first = activePositions[start], last = activePositions[end - 1]
     if (first === undefined || last === undefined) throw new Error('无法定位摘要图片引用')
-    edits.push({ start: source.positions[first], end: source.positions[last + 1], replacement })
+    images.push({ start: source.positions[first], end: source.positions[last + 1], destination, description })
   }
   const imageRule = getRule(parser.inline.ruler, 'image')
   parser.inline.ruler.at('image', (state, silent) => {
@@ -162,16 +167,7 @@ export function replaceSummaryAssets(content: string, allowed: Set<string>): str
     // Nested images in image alt text are only text, not independent resources.
     if (matched && !silent && depth === 1) {
       const token = state.tokens.at(-1)!
-      const match = /^asset:([a-f0-9]{64})$/.exec(token.attrGet('src') || '')
-      if (!match || !allowed.has(match[1])) {
-        const alt = imageDescription(token.children ?? []).replace(/\s+/g, ' ').trim()
-        // Entities remain literal text on the next parse. Backslash-escaping
-        // brackets would instead introduce the supported LaTeX \[...\] syntax.
-        const literal = (alt || '未知图片').replace(/[&\\`*_[\]<>!|$~]/g,
-          char => `&#${char.charCodeAt(0)};`,
-        )
-        replace(start, state.pos, `[图片不可用：${literal}]`)
-      }
+      collect(start, state.pos, token.attrGet('src') || '', imageDescription(token.children ?? []))
     }
     return matched
   })
@@ -182,14 +178,26 @@ export function replaceSummaryAssets(content: string, allowed: Set<string>): str
     const start = state.pos
     state.pos += match[0].length
     if (!silent) {
-      replace(start, state.pos, '[图片不可用：不受支持的图片引用]')
+      collect(start, state.pos, null, '不受支持的图片引用')
       state.push('text', '', 0).content = match[0]
     }
     return true
   })
   parser.parse(source.text, {})
-  for (const edit of edits.sort((a, b) => b.start - a.start)) {
-    content = content.slice(0, edit.start) + edit.replacement + content.slice(edit.end)
+  return images.sort((a, b) => a.start - b.start)
+}
+
+export function replaceSummaryAssets(content: string, allowed: Set<string>): string {
+  for (const image of findSummaryImages(content).reverse()) {
+    const match = /^asset:([a-f0-9]{64})$/.exec(image.destination ?? '')
+    if (match && allowed.has(match[1])) continue
+    const alt = image.description.replace(/\s+/g, ' ').trim()
+    // Entities remain literal text on the next parse. Backslash-escaping
+    // brackets would instead introduce the supported LaTeX \[...\] syntax.
+    const literal = (alt || '未知图片').replace(/[&\\`*_\[\]<>!|$~]/g,
+      char => `&#${char.charCodeAt(0)};`,
+    )
+    content = content.slice(0, image.start) + `[图片不可用：${literal}]` + content.slice(image.end)
   }
   return content
 }

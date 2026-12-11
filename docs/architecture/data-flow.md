@@ -126,15 +126,15 @@ E-k5 `contextGroups` 当前使用分组起始页表示可能跨页的文本，�
 ```text
 PaperAbstractPanel
   → visualSummary store
-  → documentSummary:parse(paper)
-  → main reads managed PDF
-  → project-maintained official config
-  → HTTPS official Docling conversion
+  → document:readPdfSource
+  → PDF.js 提取每页文本并渲染整页 JPEG
   → document_summary_records + document_summary_assets
   → requestParsedSummary
-  → validate asset:ID references
+  → 在本地裁剪 crop:// 引用并校验 asset:ID
   → persist task/report cache
 ```
+
+摘要材料按 PDF 内容哈希和 `multimodal-pdf-v1` 复用，缓存仅记录图片资产 ID，生成时再加载原图。渲染限制为 120 页及总计 48 MiB 图片。坐标无法用于裁剪但页码有效时，使用对应整页原图。
 
 ### Web source
 

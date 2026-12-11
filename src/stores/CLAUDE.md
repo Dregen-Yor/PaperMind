@@ -8,7 +8,7 @@ The current application has seven stores:
 |---|---|
 | `document.ts` | Knowledge bases and local documents of every type; metadata updates; `pdfDocuments` subset; `requirePdfDocument` |
 | `highlight.ts` | PDF highlights and notes cached per document |
-| `chat.ts` | Profiles, providers, conversations, run lifecycle, E-k5, `/abstract` |
+| `chat.ts` | Profiles, providers, conversations, run lifecycle, E-k5, paper summary state |
 | `chatDrafts.ts` | Conversation-keyed drafts and selected external context |
 | `libraryImport.ts` | Batch-owned import queue and progress |
 | `libraryWorkspace.ts` | Library selection, search, sort, move/delete UI state |
@@ -44,7 +44,7 @@ removed only through the document it is cached under.
   failed, cancelled, and interrupted states;
 - E-k5 indexing and retrieval;
 - query rewriting and final RAG generation;
-- the `/abstract` command and compatibility paper-summary API;
+- the standalone paper-summary generation orchestration (`generatePaperAbstract` / `stopPaperAbstract`);
 - API-key-only Docling credentials; service and parser options are not store state;
 - legacy PageIndex/passage/semantic-tree maintenance functions.
 

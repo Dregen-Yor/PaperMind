@@ -5,13 +5,17 @@ import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({ GlobalWorkerOptions: { workerSrc: '' } }))
 vi.mock('../utils/transformersEmbedder', () => ({ createTransformersEmbedder: vi.fn().mockRejectedValue(new Error('offline test')) }))
-vi.mock('../utils/visualSummaryPdf', () => ({ renderSummaryPdf: vi.fn().mockResolvedValue([{ page: 0, width: 100, height: 100, data: 'data:image/png;base64,YQ==' }]) }))
+vi.mock('../utils/visualSummaryPdf', async original => ({
+  ...await original<typeof import('../utils/visualSummaryPdf')>(),
+  renderSummaryPdf: vi.fn().mockResolvedValue([
+    { page: 0, width: 640, height: 1280, text: 'Original evidence', data: 'data:image/jpeg;base64,/9j/' },
+  ]),
+}))
 vi.mock('../utils/visualSummary', async original => ({ ...await original<object>(), hashVisualSource: vi.fn().mockResolvedValue('visual-test-hash') }))
 
 
 import PaperAbstractPanel from '../components/PaperAbstractPanel.vue'
 import { useChatStore } from '../stores/chat'
-import { normalizeDoclingDocument } from '../utils/doclingDocument'
 import type { PaperAbstractReport } from '../utils/paperAbstract'
 
 const db = () => (globalThis as any).mockDb
@@ -28,14 +32,10 @@ beforeEach(() => {
   tasks.length = 0
   reports = new Map()
   db().document.readPdfSource.mockResolvedValue('YQ==')
-  db().documentSummary.get.mockReset().mockImplementation(async (_kind: string, _id: string, slot: string) => slot === 'materials' ? {
-    sourceHash: 'visual-test-hash', payload: JSON.stringify({ version: 1, sourceHash: 'visual-test-hash', protocol: 'visual-materials-v2-padded-crops', items: [], coveredPages: [0], usage: [] }),
-  } : null)
+  db().documentSummary.get.mockReset().mockResolvedValue(null)
   db().documentSummary.save.mockReset().mockResolvedValue({})
-  db().documentSummary.parse.mockReset().mockImplementation(async (kind: 'paper' | 'web', id: string) => ({
-    kind, sourceId: id, title: id, sourceHash: 'visual-test-hash', parserKey: 'docling-summary-v1',
-    document: normalizeDoclingDocument({ texts: [{ text: 'Original evidence', prov: [{ page_no: 2 }] }] }),
-  }))
+  db().documentSummary.parse.mockClear()
+  db().docling.convert.mockClear()
   db().settings.get.mockResolvedValue(null)
   db().chat.listConversations.mockResolvedValue([])
   db().index.list.mockResolvedValue([])
@@ -48,10 +48,7 @@ beforeEach(() => {
   })
   db().abstractCheckpoint.get.mockReset().mockResolvedValue(null)
   db().abstractCheckpoint.save.mockReset().mockResolvedValue(undefined)
-  db().docling.convert.mockReset().mockResolvedValue({
-    document: normalizeDoclingDocument({ texts: [{ text: 'Original evidence.', prov: [{ page_no: 1 }] }] }),
-    sourceHash: 'a'.repeat(64), configHash: 'b'.repeat(64), cached: true,
-  })
+
   vi.stubGlobal('fetch', vi.fn((_url, init) => new Promise(resolve => {
     requests.push({ resolve, signal: init.signal })
   })))
@@ -104,13 +101,14 @@ describe('paper summary survives feature navigation', () => {
     const { task } = await start()
     await navigate('/other')
     await navigate('/paper/paper')
-    expect(wrapper!.find('.abstract-progress').exists()).toBe(true)
+    expect(wrapper!.get('.abstract-progress').text()).toContain('正在由多模态模型生成摘要')
     expect(wrapper!.get('button').attributes('disabled')).toBeDefined()
     const joined = store.generatePaperAbstract('paper', true)
     requests[0].resolve(response('Background report'))
     await Promise.all([task, joined])
     await flushPromises()
     expect(wrapper!.get('.rendered-report').text()).toContain('Background report')
+    expect(wrapper!.get('.abstract-document-header p').text()).toMatch(/^已保存于本机 · summary-model · \d+\.\ds$/)
     expect(requests[0].signal.aborted).toBe(false)
     expect(global.fetch).toHaveBeenCalledTimes(1)
     expect(db().paperAbstract.save).toHaveBeenCalledTimes(1)
@@ -241,25 +239,6 @@ describe('paper summary survives feature navigation', () => {
     expect(wrapper!.get('.rendered-report').text()).toContain('Ending')
     expect(wrapper!.find('.abstract-continuation').exists()).toBe(false)
     expect(reports.get('paper')!.truncated).toBe(false)
-  })
-
-  it('shows a report regenerated from chat instead of retaining an older summary-tab result', async () => {
-    const { store, start, navigate } = await openPanel()
-    const { task } = await start()
-    requests[0].resolve(response('Original panel report'))
-    await task
-    const conversation = await store.newConversation('Summary chat', ['paper'])
-    await store.sendMessage(conversation.id, '/abstract')
-    const retry = store.retryMessage(conversation.id, conversation.messages.at(-1)!.id)
-    tasks.push(retry)
-    await vi.waitFor(() => expect(requests).toHaveLength(2))
-    requests[1].resolve(response('Regenerated from chat'))
-    await retry
-    await flushPromises()
-    expect(wrapper!.get('.rendered-report').text()).toContain('Regenerated from chat')
-    await navigate('/other')
-    await navigate('/paper/paper')
-    expect(wrapper!.get('.rendered-report').text()).toContain('Regenerated from chat')
   })
 
   it('preserves the old report and exposes a background save failure after return', async () => {
