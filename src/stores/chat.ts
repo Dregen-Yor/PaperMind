@@ -73,24 +73,6 @@ interface ActiveChatRun {
   writeError?: unknown
 }
 
-interface AbstractResume {
-  kind: 'docling-abstract'
-  documentIds: string[]
-  index: number
-  previous: string
-}
-function readAbstractResume(context?: string): AbstractResume | undefined {
-  try {
-    const state = JSON.parse(context || '')
-    // Resume states saved before the document domain named this list `paperIds`.
-    if (state && state.documentIds === undefined && Array.isArray(state.paperIds)) state.documentIds = state.paperIds
-    if (state?.kind === 'docling-abstract' && Array.isArray(state.documentIds) && state.documentIds.length
-      && state.documentIds.every((id: unknown) => typeof id === 'string' && id.length > 0)
-      && Number.isInteger(state.index) && state.index >= 0 && state.index < state.documentIds.length
-      && typeof state.previous === 'string') return state
-  } catch { /* Older messages do not have continuation metadata. */ }
-}
-
 /** 单次 LLM 请求上限：超时即失败，避免无声挂死（#2）。 */
 const LLM_REQUEST_TIMEOUT_MS = 120_000
 
@@ -1167,67 +1149,15 @@ export const useChatStore = defineStore('chat', () => {
     } catch { return null }
   }
 
-  // ---------- /abstract ----------
+  // ---------- Standalone Paper Summary ----------
 
-  async function generateAbstract(conv: Conversation, resume?: AbstractResume, run?: ActiveChatRun, prefix = '', priorSources: SourceRef[] = [], force = false, ownerSignal?: AbortSignal): Promise<{ content: string; sources: SourceRef[]; truncated: boolean; context: string }> {
-    const documentIds = [...(resume?.documentIds ?? conv.documentIds)]
-    await Promise.all(documentIds.map(requirePdfDocument))
-    if (!documentIds.length) throw new Error('请先在当前对话中选择至少一篇论文')
-    const profile = { ...chatProfile.value }
-    if (!profile.model.trim()) throw new Error('请先配置当前对话模型')
-    const sections: string[] = []
-    const sources: SourceRef[] = []
-    let truncated = false
-    let context = ''
-    const signal = run?.controller.signal ?? ownerSignal
-    const check = () => { if (signal) throwIfCancelled(signal) }
-    const wait = <T>(work: Promise<T>) => signal ? awaitOrCancel(work, signal) : work
-    const progress = (label: string) => {
-      if (!signal?.aborted) abstractProgress.value[conv.id] = label
-    }
-    try {
-      for (let index = resume?.index ?? 0; index < documentIds.length; index++) {
-        const documentId = documentIds[index]
-        const previous = resume?.index === index ? resume.previous : ''
-        check()
-        const paper = await wait(window.db.document.get(documentId))
-        check()
-        const title = paper?.title || documentId
-        progress('准备正文、图表与公式')
-        // The application-owned job survives route changes and independent chat cancellation.
-        const visual = await wait(useVisualSummaryStore().generatePaper(documentId, profile, force, previous))
-        check()
-        const result = { ...visual, content: previous ? visual.delta ?? (visual.content.startsWith(previous)
-          ? visual.content.slice(previous.length).trimStart() : visual.content) : visual.content }
-        sections.push(documentIds.length > 1 && !previous ? `## ${title}\n\n${result.content}` : result.content)
-        sources.push({ label: title, documentId })
-        truncated ||= result.truncated
-        if (result.truncated) {
-          context = JSON.stringify({ kind: 'docling-abstract', documentIds, index, previous: (previous + '\n\n' + result.content).slice(-9000) } satisfies AbstractResume)
-        }
-        if (run) {
-          const partial = sections.join('\n\n---\n\n')
-          await queueRunPatch(run, {
-            content: prefix ? prefix + '\n\n' + partial : partial,
-            sources: [...priorSources, ...sources],
-            context: context || (index + 1 < documentIds.length
-              ? JSON.stringify({ kind: 'docling-abstract', documentIds, index: index + 1, previous: '' } satisfies AbstractResume) : ''),
-          })
-          check()
-        }
-        if (result.truncated) break
-      }
-      return { content: sections.join('\n\n---\n\n'), sources, truncated, context }
-    } finally { delete abstractProgress.value[conv.id] }
-  }
-
-  /** Both summary entry points share parsed document materials and generation. */
   async function generatePaperAbstract(documentId: string, force = false): Promise<PaperAbstractReport> {
     const ongoing = paperAbstractJobs.get(documentId)
     if (ongoing) return ongoing
     const controller = new AbortController()
     paperAbstractControllers.set(documentId, controller)
     const signal = controller.signal
+    const progressKey = `paper-abstract:${documentId}`
     paperAbstractStates.value[documentId] = {
       generating: true,
       report: paperAbstractStates.value[documentId]?.report ?? null,
@@ -1241,17 +1171,23 @@ export const useChatStore = defineStore('chat', () => {
         throwIfCancelled(signal)
         state.report = saved ?? state.report
         if (saved && !saved.truncated && !force) return saved
-        const conv: Conversation = { id: `paper-abstract:${documentId}`, title: '', documentIds: [documentId], messages: [], createdAt: 0 }
-        const resume: AbstractResume | undefined = saved?.truncated && !force
-          ? { kind: 'docling-abstract', documentIds: [documentId], index: 0, previous: saved.content }
-          : undefined
-        const result = await generateAbstract(conv, resume, undefined, '', [], force, signal)
+        const profile = { ...chatProfile.value }
+        if (!profile.model.trim()) throw new Error('请先配置当前对话模型')
+        const previous = saved?.truncated && !force ? saved.content : ''
+        const paper = await awaitOrCancel(window.db.document.get(documentId), signal)
         throwIfCancelled(signal)
-        const sources = [...new Map([...(resume ? saved?.sources ?? [] : []), ...result.sources]
+        const title = paper?.title || documentId
+        if (!signal.aborted) abstractProgress.value[progressKey] = '准备正文、图表与公式'
+        const visual = await awaitOrCancel(useVisualSummaryStore().generatePaper(documentId, profile, force, previous), signal)
+        throwIfCancelled(signal)
+        const sources = [...new Map([...(previous ? saved?.sources ?? [] : []), { label: title, documentId }]
           .map(source => [`${source.documentId}:${source.startPage}:${source.label}`, source])).values()]
-        const report = await awaitOrCancel(window.db.paperAbstract.save({ documentId,
-          content: resume ? `${saved!.content}\n\n${result.content}` : result.content,
-          sources, truncated: result.truncated }), signal)
+        const report = await awaitOrCancel(window.db.paperAbstract.save({
+          documentId,
+          content: visual.content,
+          sources,
+          truncated: visual.truncated,
+        }), signal)
         throwIfCancelled(signal)
         state.report = report
         return report
@@ -1259,6 +1195,7 @@ export const useChatStore = defineStore('chat', () => {
         state.error = cause instanceof Error ? cause.message : '摘要生成失败，请重试'
         throw cause
       } finally {
+        delete abstractProgress.value[progressKey]
         state.generating = false
       }
     })()
@@ -1274,49 +1211,6 @@ export const useChatStore = defineStore('chat', () => {
     useVisualSummaryStore().cancel('paper', documentId)
     const state = paperAbstractStates.value[documentId]
     if (state) state.error = '任务已取消'
-  }
-
-  async function runAbstractReply(conv: Conversation, existing?: Message, resume?: AbstractResume, force = false): Promise<string> {
-    const user = existing ? [...conv.messages.slice(0, conv.messages.findIndex(message => message.id === existing.id))].reverse().find(message => message.role === 'user') : undefined
-    const documentIds = [...(resume?.documentIds ?? readAbstractResume(existing?.context)?.documentIds ?? readAbstractResume(user?.context)?.documentIds ?? conv.documentIds)]
-    const snapshot = { ...conv, documentIds }
-    const run = await beginChatRun(conv, existing)
-    const signal = run.controller.signal
-    const previous = resume ? existing?.content ?? '' : ''
-    if (resume?.previous && documentIds.length === 1 && previous.endsWith(resume.previous)) {
-      resume = { ...resume, previous }
-    }
-    return settleChatRun(run, async () => {
-      // Capture the source selection before the first asynchronous operation so failed retries
-      // cannot silently switch to the conversation's newer selection.
-      await queueRunPatch(run, { context: JSON.stringify(resume ?? { kind: 'docling-abstract', documentIds, index: 0, previous: '' }) })
-      throwIfCancelled(signal)
-      const cached = documentIds.length === 1 && !force && !resume
-        ? await awaitOrCancel(readPaperAbstractCache(documentIds[0]), signal) : null
-      throwIfCancelled(signal)
-      const result = cached
-        ? { content: cached.content, sources: cached.sources, truncated: cached.truncated, context: cached.truncated
-          ? JSON.stringify({ kind: 'docling-abstract', documentIds, index: 0, previous: cached.content.slice(-9000) } satisfies AbstractResume) : '' }
-        : await generateAbstract(snapshot, resume, run, previous, resume ? existing?.sources : [], force)
-      throwIfCancelled(signal)
-      const sources = resume ? [...new Map([...(existing?.sources ?? []), ...result.sources]
-        .map(ref => [`${ref.documentId}:${ref.startPage}:${ref.label}`, ref])).values()] : result.sources
-      const answer = previous ? previous + '\n\n' + result.content : result.content
-      if (documentIds.length === 1 && !cached) {
-        // Chat-owned jobs deliberately do not enter paperAbstractJobs: cancelling a chat
-        // cannot abort or claim ownership of a summary-tab consumer's independent job.
-        const report = await awaitOrCancel(window.db.paperAbstract.save({ documentId: documentIds[0], content: answer, sources, truncated: result.truncated }), signal)
-        throwIfCancelled(signal)
-        const state = paperAbstractStates.value[documentIds[0]]
-        if (state) {
-          state.report = report
-          if (!state.generating) state.error = ''
-        } else {
-          paperAbstractStates.value[documentIds[0]] = { generating: false, report, error: '' }
-        }
-      }
-      return { answer, sources, truncated: result.truncated, context: result.context }
-    })
   }
 
   // ---------- Send Message (RAG 3-call pipeline) ----------
@@ -1465,20 +1359,12 @@ export const useChatStore = defineStore('chat', () => {
     if (!conv) throw new Error('Conversation not found')
     if (activeChatRuns.has(convId) || startingChatRuns.has(convId)) throw new Error('这段对话正在生成回答，请先停止当前任务')
 
-    const normalized = userMessage.trim().toLowerCase()
-    const abstractDocumentIds = [...conv.documentIds]
-    const savedContext = normalized === '/abstract' && abstractDocumentIds.length
-      ? JSON.stringify({ kind: 'docling-abstract', documentIds: abstractDocumentIds, index: 0, previous: '' } satisfies AbstractResume) : context
+    const documentIds = [...conv.documentIds]
     startingChatRuns.add(convId)
     try {
-      await Promise.all(abstractDocumentIds.map(requirePdfDocument))
-      const saved = await addMessage(convId, 'user', userMessage, undefined, savedContext ? { context: savedContext } : undefined)
+      await Promise.all(documentIds.map(requirePdfDocument))
+      const saved = await addMessage(convId, 'user', userMessage, undefined, context ? { context } : undefined)
       if (saved) onUserMessageSaved?.()
-      if (normalized === '/abstract') return await runAbstractReply({ ...conv, documentIds: abstractDocumentIds })
-      if (normalized.startsWith('/')) {
-        await addMessage(convId, 'assistant', `未识别的命令：${userMessage.trim()}。当前可用命令：/abstract（总结当前所选论文）。`)
-        return userMessage
-      }
       return await runChatReply(conv, userMessage, context)
     } finally { startingChatRuns.delete(convId) }
   }
@@ -1491,11 +1377,7 @@ export const useChatStore = defineStore('chat', () => {
     const userMessage = [...conv.messages.slice(0, index)].reverse().find(m => m.role === 'user')
     if (!target || !userMessage) return
 
-    if (userMessage.content.trim().toLowerCase() !== '/abstract') {
-      await runChatReply(conv, userMessage.content, userMessage.context || undefined, index - 1, target)
-      return
-    }
-    await runAbstractReply(conv, target, undefined, true)
+    await runChatReply(conv, userMessage.content, userMessage.context || undefined, index - 1, target)
   }
 
   /** 「继续」：对截断的回答就地续写（#3）。检索按原问题重跑，生成时把已输出部分作为上文。 */
@@ -1506,12 +1388,6 @@ export const useChatStore = defineStore('chat', () => {
     const target = conv.messages[index]
     const userMessage = [...conv.messages.slice(0, index)].reverse().find(m => m.role === 'user')
     if (!userMessage) return
-    if (userMessage.content.trim().toLowerCase() === '/abstract') {
-      const documentIds = [...new Set((target.sources ?? []).map(source => source.documentId).filter((id): id is string => !!id))]
-      const resume = readAbstractResume(target.context) ?? { kind: 'docling-abstract', documentIds: documentIds.length ? documentIds : conv.documentIds, index: 0, previous: target.content }
-      await runAbstractReply(conv, target, resume)
-      return
-    }
 
     // 划选提问的原文已随用户消息持久化：与重试同构，直接重放该上下文并跳过
     // 论文收集/改写/评分——否则续写会换一个问题继续写，与首答语义分叉（#2）

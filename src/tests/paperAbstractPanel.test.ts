@@ -13,6 +13,7 @@ const stubs = {
 
 beforeEach(() => {
   db().paperAbstract.get.mockReset().mockResolvedValue(null)
+  db().documentSummary.get.mockReset().mockResolvedValue(null)
 })
 
 describe('paper abstract panel', () => {
@@ -25,6 +26,37 @@ describe('paper abstract panel', () => {
     expect(wrapper.find('.rendered-report').text()).toContain('Saved report')
     expect(wrapper.text()).not.toContain('生成摘要')
     expect(generate).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('shows the saved model and elapsed time when reopening a report', async () => {
+    const content = '# Saved report'
+    db().paperAbstract.get.mockResolvedValue({ documentId: 'paper', content, sources: [], truncated: false, updatedAt: 1 })
+    db().documentSummary.get.mockImplementation(async (_kind: string, _id: string, slot: string) => slot === 'report'
+      ? { sourceHash: 'hash', payload: JSON.stringify({ content, model: 'deepseek-v4', elapsedMs: 18_400 }) }
+      : null)
+    const wrapper = shallowMount(PaperAbstractPanel, { props: { documentId: 'paper' }, global: { plugins: [createPinia()], stubs } })
+    await flushPromises()
+    expect(wrapper.get('.abstract-document-header p').text()).toBe('已保存于本机 · deepseek-v4 · 18.4s')
+    wrapper.unmount()
+  })
+
+  it('allows regeneration when a truncated report belongs to the previous parser', async () => {
+    const content = '# Old partial report'
+    db().paperAbstract.get.mockResolvedValue({ documentId: 'paper', content, sources: [], truncated: true, updatedAt: 1 })
+    db().documentSummary.get.mockImplementation(async (_kind: string, _id: string, slot: string) => slot === 'report'
+      ? { sourceHash: 'hash', payload: JSON.stringify({ content, parserKey: 'docling-summary-v1', truncated: true }) }
+      : null)
+    const pinia = createPinia()
+    const regenerate = vi.spyOn(useChatStore(pinia), 'generatePaperAbstract').mockResolvedValue({
+      documentId: 'paper', content: '# New report', sources: [], truncated: false, updatedAt: 2,
+    })
+    const wrapper = shallowMount(PaperAbstractPanel, { props: { documentId: 'paper' }, global: { plugins: [pinia], stubs } })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('继续生成')
+    expect(wrapper.get('button').text()).toBe('重新生成')
+    await wrapper.get('button').trigger('click')
+    expect(regenerate).toHaveBeenCalledWith('paper', true)
     wrapper.unmount()
   })
 
@@ -44,7 +76,7 @@ describe('paper abstract panel', () => {
     wrapper.unmount()
   })
 
-  it('lets a saved report be regenerated with the current Docling pipeline', async () => {
+  it('lets a saved report be regenerated with the current PDF summary pipeline', async () => {
     db().paperAbstract.get.mockResolvedValue({ documentId: 'paper', content: '# Old', sources: [], truncated: false, updatedAt: 1 })
     const pinia = createPinia()
     const generate = vi.spyOn(useChatStore(pinia), 'generatePaperAbstract').mockResolvedValue({

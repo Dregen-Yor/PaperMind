@@ -52,7 +52,7 @@ DOCX 与 Markdown 适配器声明目录、搜索、选区和阅读样式四项�
 |---|---|
 | `document.ts` | 全格式本地文档与知识库、元数据变更；`pdfDocuments` 是供问答/摘要入口使用的 PDF 子集；`requirePdfDocument` 在 renderer 侧复查原生类型 |
 | `highlight.ts` | 按文档缓存的 PDF 高亮与笔记，读写前复查文档类型 |
-| `chat.ts` | profile/provider（含连通性探测与模型列表拉取）、会话 run、E-k5、生成和 `/abstract` |
+| `chat.ts` | profile/provider（含连通性探测与模型列表拉取）、会话 run、E-k5、生成和独立论文摘要状态 |
 | `chatDrafts.ts` | 按会话保存草稿和外部上下文 |
 | `libraryImport.ts` | 批量导入队列和进度 |
 | `libraryWorkspace.ts` | Library 页面选择、搜索、排序和移动/删除状态 |
@@ -74,7 +74,7 @@ DOCX 与 Markdown 适配器声明目录、搜索、选区和阅读样式四项�
   检索和持久化模块，以及 `ragPipeline.ts`、`transformersEmbedder.ts`；
 - provider 与 stream：`llm.ts`、`providerStreams.ts`、
   `answerMessages.ts`、`buildGeneration.ts`；
-- 摘要：`parsedSummary.ts` 和摘要资源/Markdown 辅助模块；
+- 摘要：`multimodalPdfSummary.ts` 准备 PDF 文本与整页原图并裁剪图表，`parsedSummary.ts` 发送模型请求；
 - PDF/内容：PDF 文本、页码、引用、Markdown 和 LaTeX 处理；
 - 统一阅读：`documentReader.ts`（状态 reducer 与位置键）、`documentValidation.ts`、`documentMarkdown.ts`、`markdownDocumentResources.ts`、`docxRenderPolicy.ts`（DOCX 渲染选项、DOM/CSS 净化、目录与文本索引）、`documentTextIndex.ts` 和 `documentUrl.ts`；
 - 安全与契约：服务 URL、IPC 参数和可序列化数据校验；

@@ -2,12 +2,17 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({ GlobalWorkerOptions: { workerSrc: '' } }))
 vi.mock('../utils/transformersEmbedder', () => ({ createTransformersEmbedder: vi.fn().mockRejectedValue(new Error('offline test')) }))
-vi.mock('../utils/visualSummaryPdf', () => ({ renderSummaryPdf: vi.fn().mockResolvedValue([{ page: 0, width: 100, height: 100, data: 'data:image/png;base64,YQ==' }]) }))
+vi.mock('../utils/visualSummaryPdf', async original => ({
+  ...await original<typeof import('../utils/visualSummaryPdf')>(),
+  renderSummaryPdf: vi.fn().mockResolvedValue([
+    { page: 0, width: 640, height: 1280, text: 'Original evidence', data: 'data:image/jpeg;base64,/9j/' },
+  ]),
+}))
 vi.mock('../utils/visualSummary', async original => ({ ...await original<object>(), hashVisualSource: vi.fn().mockResolvedValue('visual-test-hash') }))
 
 import { useVisualSummaryStore } from '../stores/visualSummary'
 import { useChatStore } from '../stores/chat'
-import { normalizeDoclingDocument } from '../utils/doclingDocument'
+import { renderSummaryPdf } from '../utils/visualSummaryPdf'
 import type { PaperAbstractReport } from '../utils/paperAbstract'
 
 const db = () => (globalThis as any).mockDb
@@ -16,14 +21,10 @@ const response = (content: string, reason = 'stop') => ({ ok: true, json: async 
 beforeEach(() => {
   setActivePinia(createPinia())
   db().document.readPdfSource.mockResolvedValue('YQ==')
-  db().documentSummary.get.mockReset().mockImplementation(async (_kind: string, _id: string, slot: string) => slot === 'materials' ? {
-    sourceHash: 'visual-test-hash', payload: JSON.stringify({ version: 1, sourceHash: 'visual-test-hash', protocol: 'visual-materials-v2-padded-crops', items: [], coveredPages: [0], usage: [] }),
-  } : null)
+  db().documentSummary.get.mockReset().mockResolvedValue(null)
   db().documentSummary.save.mockReset().mockResolvedValue({})
-  db().documentSummary.parse.mockReset().mockImplementation(async (kind: 'paper' | 'web', id: string) => ({
-    kind, sourceId: id, title: id, sourceHash: 'visual-test-hash', parserKey: 'docling-summary-v1',
-    document: normalizeDoclingDocument({ texts: [{ text: 'Original evidence', prov: [{ page_no: 2 }] }] }),
-  }))
+  db().documentSummary.parse.mockClear()
+  db().docling.convert.mockClear()
   db().settings.get.mockResolvedValue(null)
   db().chat.listConversations.mockResolvedValue([])
   db().index.list.mockResolvedValue([])
@@ -31,10 +32,7 @@ beforeEach(() => {
   db().paperAbstract.get.mockReset().mockResolvedValue(null)
   db().paperAbstract.save.mockReset().mockImplementation(async (report: Omit<PaperAbstractReport, 'updatedAt'>) => ({ ...report, updatedAt: 1 }))
   db().chat.addMessage.mockClear()
-  db().docling.convert.mockReset().mockResolvedValue({
-    document: normalizeDoclingDocument({ texts: [{ text: 'Original evidence', prov: [{ page_no: 1 }] }] }),
-    sourceHash: 'a'.repeat(64), configHash: 'b'.repeat(64), cached: true,
-  })
+
 })
 
 describe('paper summary tab generation', () => {
@@ -45,6 +43,7 @@ describe('paper summary tab generation', () => {
     await store.init()
     expect(await store.generatePaperAbstract('paper')).toEqual(saved)
     expect(db().docling.convert).not.toHaveBeenCalled()
+    expect(db().documentSummary.parse).not.toHaveBeenCalled()
     expect(db().paperAbstract.save).not.toHaveBeenCalled()
   })
 
@@ -58,6 +57,7 @@ describe('paper summary tab generation', () => {
     expect(result.content).toContain('New report')
     expect(result.content).not.toContain('Old report')
     expect(db().docling.convert).not.toHaveBeenCalled()
+    expect(db().documentSummary.parse).not.toHaveBeenCalled()
   })
 
   it('reads parsed materials on demand and saves a report without creating a chat message', async () => {
@@ -67,7 +67,13 @@ describe('paper summary tab generation', () => {
     global.fetch = vi.fn().mockResolvedValue(response('## 解读\nEvidence {{cite:text-1}}'))
     const result = await store.generatePaperAbstract('paper')
     expect(result.content).toContain('Evidence')
+    expect(renderSummaryPdf).toHaveBeenCalledWith('YQ==', expect.any(Function), expect.objectContaining({ includeText: true }))
+    const [, request] = vi.mocked(fetch).mock.calls[0]
+    const body = JSON.parse(request!.body as string)
+    expect(body.messages[1].content).toContainEqual({ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,/9j/' } })
+    expect(body.messages[1].content[0].text).toContain('Original evidence')
     expect(db().docling.convert).not.toHaveBeenCalled()
+    expect(db().documentSummary.parse).not.toHaveBeenCalled()
     expect(db().paperAbstract.save).toHaveBeenCalledWith(expect.objectContaining({ documentId: 'paper', truncated: false }))
     expect(db().chat.addMessage).not.toHaveBeenCalled()
     expect(store.abstractProgress['paper-abstract:paper']).toBeUndefined()

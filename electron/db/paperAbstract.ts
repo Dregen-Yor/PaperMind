@@ -6,31 +6,12 @@ import type { PaperAbstractReport } from '../../src/utils/paperAbstract'
 export const PAPER_ABSTRACT_PIPELINE_VERSION = 2
 
 export function createPaperAbstractRepository(db: Database.Database) {
-  const historicalAnswers = db.prepare(`
-    SELECT m.content, m.sources, m.truncated, m.timestamp
-    FROM messages m
-    WHERE m.role = 'assistant' AND trim(m.content) <> '' AND coalesce(m.error, '') = ''
-      AND (SELECT lower(trim(previous.content)) FROM messages previous
-           WHERE previous.conversation_id = m.conversation_id AND previous.rowid < m.rowid
-           ORDER BY previous.rowid DESC LIMIT 1) = '/abstract'
-    ORDER BY m.timestamp DESC, m.rowid DESC
-  `)
-
   return {
     get(documentId: string): PaperAbstractReport | null {
       const row = db.prepare('SELECT * FROM document_abstracts WHERE document_id = ?').get(documentId) as {
         document_id: string; content: string; sources_json: string; truncated: number; updated_at: number; pipeline_version: number
       } | undefined
-      if (!row) {
-        if (!db.prepare('SELECT 1 FROM documents WHERE id = ?').get(documentId)) return null
-        for (const answer of historicalAnswers.all() as Array<{ content: string; sources: string; truncated: number; timestamp: number }>) {
-          let sources: ReturnType<typeof normalizeSourceList>
-          try { sources = normalizeSourceList(JSON.parse(answer.sources)) } catch { continue }
-          if (!sources.length || !sources.every(source => source.documentId === documentId)) continue
-          return { documentId, content: answer.content, sources, truncated: !!answer.truncated, updatedAt: answer.timestamp }
-        }
-        return null
-      }
+      if (!row) return null
       if (row.pipeline_version !== PAPER_ABSTRACT_PIPELINE_VERSION) return null
       let sources: unknown
       try { sources = JSON.parse(row.sources_json) } catch { sources = [] }
