@@ -46,7 +46,7 @@ Docling 不接受用户凭据或其他运行时配置。`docling:testConnection`
 | 解析文档 | `ParsedDocument.version = 1`、12 MiB 单图上限 | `src/utils/doclingDocument.ts` |
 | 独立论文摘要 | PDF 内容哈希 + `multimodal-pdf-v1` | `src/utils/multimodalPdfSummary.ts` |
 | Docling 摘要解析接口 | `parsed-materials-v1` 与来源、解析版本 | `electron/summaryParsing.ts` |
-| E-k5 | `ek5-product-v1`、默认 120000 字符上下文 | `src/utils/ek5/`、`src/stores/chat.ts` |
+| SAG2 | `sag2-v1`、默认 2 跳、每跳 12 个候选段、每篇最多 8 个证据段、默认 120000 字符上下文 | `src/utils/sag2/`、`src/stores/chat.ts` |
 | benchmark | `--docling-official` 使用生产官方配置；`--docling-json` 可提供绑定原 PDF hash 的离线材料 | `bench/src/productCli.ts` |
 | UI | 保存/恢复提示、预览尺寸和交互延时 | 对应 view/component；这些是产品行为常量，不是用户部署配置 |
 

@@ -9,7 +9,7 @@ PaperMind 是基于 Electron、Vue 3、Pinia、TypeScript 和 SQLite 的桌面�
 - 知识库与本地文档（PDF、DOCX、Markdown）的导入管理；
 - 统一阅读壳中的目录、搜索、选区、阅读位置恢复和显示设置；
 - PDF 批注与阅读笔记；
-- 基于 E-k5 索引的多论文 RAG 问答；
+- 基于 SAG2 索引的多论文 RAG 问答；
 - 论文和网页材料的结构化摘要；
 - 隔离式实时网页预览、完整问答记录和历史摘要；
 - 本地数据备份与恢复。
@@ -53,13 +53,13 @@ PDF、DOCX 和 Markdown 共用一个文档记录、一个受管源文件位置�
 
 显示解析完全在本地完成，不向 Docling 或任何其他远程服务发送请求，也不依赖 Word、LibreOffice、Python 或编译器。DOCX 不保证与 Microsoft Word 像素一致；旧版二进制 `.doc` 不受支持，导入时提示转换为 `.docx`。
 
-问答、E-k5 索引、摘要、高亮和笔记目前仅对 PDF 开放。这一限制由主进程在每个相关 IPC 入口按文档类型强制执行，隐藏界面控件不算数。
+问答、SAG2 索引、摘要、高亮和笔记目前仅对 PDF 开放。这一限制由主进程在每个相关 IPC 入口按文档类型强制执行，隐藏界面控件不算数。
 
 网页内容不进入这套注册表：`WebPreviewView` 保持独立的实时网页路径，直接加载 HTTPS 网站；问答与摘要只在任务执行时读取当前渲染 DOM，网页正文不持久化。
 
 ### 论文问答
 
-生产问答固定使用 E-k5：解析标题层级和原文分组，对标题路径做 embedding，并与原文 BM25 结果通过 RRF 融合，最终把排名靠前的原文分组交给模型生成答案。索引缺失或损坏时会明确失败，不会静默切换到 PageIndex、段落检索或语义树。
+生产问答使用 SAG2。应用在本地按 PDF 页切分证据段并建立 BM25 索引，对话模型扩展双语检索词、筛选候选并判断是否需要桥接检索。最终证据按阅读顺序传给回答模型，每段携带准确的页码。
 
 ### 结构化摘要
 
@@ -96,7 +96,7 @@ visualSummary store
 | `src/utils/` | RAG、模型、PDF、Markdown 和共享纯函数 |
 | `src/types/` | IPC、数据库和跨进程共享类型 |
 | `electron/` | 主进程、preload、IPC、协议、网络与数据库 |
-| `bench/` | E-k5 产品评估和显式 baseline/实验 runner |
+| `bench/` | E-k5 与 Docling 评估和显式 baseline/实验 runner |
 | `docs/` | 架构、指南和截图 |
 | `scripts/` | 运行时检查和构建辅助脚本 |
 | `.agents/`, `.claude/` | 已跟踪的代理/编辑器项目配置 |
@@ -124,7 +124,6 @@ visualSummary store
 - `src/stores/chat.ts` 同时承担 provider、会话运行、检索、生成和兼容路径，职责过重。
 - `electron/db/index.ts` 聚合多个 repository 和迁移/恢复入口，仍是较大的协调模块。
 - provider、run、retrieval、summary service 是可行的拆分方向，但当前并不存在这些独立 service 层。
-- E-k5 的 `contextGroups` 以分组起始页代表跨页内容，引用页映射仍可能不够精确。
 - SQLite 同步调用和完整备份运行在主进程，数据量增大后需要用测量结果评估阻塞风险。
 
 ## 8. 文档维护规则

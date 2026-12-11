@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
+import { buildSag2Index } from '../utils/sag2'
 import { GROUNDING_INSTRUCTION } from '../utils/answerMessages'
+import { evidenceHref } from '../utils/sourceRef'
 import type { IndexNode } from '../utils/pageIndex'
 import type { ChatTurn } from '../utils/queryRewrite'
 import type { Passage } from '../utils/passages'
@@ -45,6 +47,58 @@ const singleLeafTree: IndexNode = leaf('only', 0, 1)
 const pages = ['p1', 'p2', 'p3', 'p4']
 const EXPECTED_MATH_FORMAT_INSTRUCTION =
   '数学公式请使用 LaTeX：行内公式使用 $...$，独立公式使用 $$...$$。不要使用 \\(...\\) 或 \\[...\\] 包裹公式。'
+
+describe('SAG2 pipeline', () => {
+  const doc = { pages: ['Background facts', 'Laser cavity evidence'], layoutLines: [], outline: [] }
+  const sag2 = buildSag2Index('paper', doc)
+  const paper = { tree: singleLeafTree, pages: doc.pages, sag2 }
+
+  it('uses the injected decision and counts only actual LLM requests', async () => {
+    const llm = vi.fn().mockResolvedValue('["laser","cavity","激光"]')
+    const decision = vi.fn(async () => ({ selectedIds: [sag2.passages[1].id], sufficient: true, bridgeTerms: [] }))
+    const result = await retrieveRagContext([paper], '激光', [], llm, { retrievalMode: 'sag2' }, { sag2Decision: decision })
+    expect(decision).toHaveBeenCalledOnce()
+    expect(result.context).toBe('Laser cavity evidence')
+    expect(result.retrievals[0].sag2).toMatchObject({ hops: 1, selectedCount: 1 })
+    expect(result.llmCalls).toBe(1)
+  })
+
+  it('counts both expansion and default decisions and keeps an evidence miss empty', async () => {
+    const llm = vi.fn().mockResolvedValueOnce('["laser","cavity","激光"]')
+      .mockResolvedValueOnce('{"selectedIds":[],"sufficient":false,"bridgeTerms":[]}')
+    const result = await retrieveRagContext(
+      [{ ...paper, paperLabel: 'Paper' }], '激光', [], llm, { retrievalMode: 'sag2' },
+    )
+    expect(result.context).toBe('')
+    expect(result.llmCalls).toBe(2)
+  })
+
+  it('prompts with numbered evidence and returns only validated sentence links', async () => {
+    const llm = vi.fn().mockResolvedValue('["laser","cavity","激光"]')
+    const decision = vi.fn(async () => ({ selectedIds: [sag2.passages[1].id], sufficient: true, bridgeTerms: [] }))
+    const generate = vi.fn(async () => 'Answer [S1, S9]. [invented](paper-source:other:999)')
+    const result = await runRagPipeline(
+      [{ ...paper, documentId: 'paper', paperLabel: 'Laser study' }],
+      '激光', [], llm, generate, 'system', { retrievalMode: 'sag2' }, { sag2Decision: decision },
+    )
+    expect(result.context).toBe('[Paper: Laser study]\n[S1] Laser cavity evidence')
+    expect(generate).toHaveBeenCalledWith(expect.arrayContaining([
+      expect.objectContaining({ role: 'system', content: expect.stringContaining('只能引用参考内容中实际出现的编号') }),
+    ]))
+    expect(result.answer.trim()).toBe(`Answer [p2](${evidenceHref('paper', 1, undefined, doc.pages[1])}).`)
+    await expect(retrieveRagContext(
+      [{ ...paper, documentId: 'paper' }], '激光', [], llm,
+      { retrievalMode: 'sag2', maxContextChars: doc.pages[1].length }, { sag2Decision: decision },
+    )).rejects.toThrow('超出上下文预算')
+  })
+
+  it('explicitly rejects a missing SAG2 index', async () => {
+    const llm = vi.fn()
+    await expect(retrieveRagContext([{ tree: singleLeafTree, pages }], 'query', [], llm, { retrievalMode: 'sag2' }))
+      .rejects.toThrow(/SAG2.*索引/)
+    expect(llm).not.toHaveBeenCalled()
+  })
+})
 
 describe('buildAnswerMessages', () => {
   it('pins the exact math-format instruction bytes', () => {

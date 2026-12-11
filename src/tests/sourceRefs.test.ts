@@ -4,12 +4,6 @@ import { setActivePinia, createPinia } from 'pinia'
 
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({ default: {}, GlobalWorkerOptions: { workerSrc: '' } }))
 
-// 旧路径（v1 平面索引）会在后台触发 indexPaper 重建，而它一进来就 `void ensureEmbedder()`：
-// 真实实现会动态 import transformers 并在 jsdom 里尝试加载权重。单测里模型一律缺席。
-vi.mock('../utils/transformersEmbedder', () => ({
-  createTransformersEmbedder: vi.fn(async () => (await import('./fixtures/ek5')).ek5Embedder),
-}))
-
 import { useChatStore } from '../stores/chat'
 
 const mockDb = () => (globalThis as any).mockDb
@@ -46,7 +40,9 @@ describe('来源芯片与跳转一致性（#1）', () => {
 
   it('芯片文本页区间与 startPage 一致，且带 documentId', async () => {
     global.fetch = vi.fn()
-      .mockResolvedValueOnce(sse('答案')) // 生成
+      .mockResolvedValueOnce(llm('["lasers","method","激光"]'))
+      .mockResolvedValueOnce(llm('{"selectedIds":["p1-0"],"sufficient":true,"bridgeTerms":[]}'))
+      .mockResolvedValueOnce(sse('答案'))
     const store = useChatStore()
     await store.init()
     const conv = await store.newConversation('t', ['p1'])

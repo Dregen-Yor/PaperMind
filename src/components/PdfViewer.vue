@@ -216,7 +216,7 @@ function paintEvidence(pageDiv: HTMLElement, source: SourceRef): HTMLElement | n
         return centerX >= regionRect.left - 8 && centerX <= regionRect.left + regionRect.width + 8
           && centerY >= regionRect.top - 8 && centerY <= regionRect.top + regionRect.height + 8
       })))
-    if (matches.length === 1) drawRects(layer, matches[0], 'pdf-evidence-outline')
+    if (matches.length === 1 || (!regionRect && matches.length)) drawRects(layer, matches[0], 'pdf-evidence-outline')
   }
   if (!layer.childElementCount && regionRect) drawRects(layer, [regionRect], 'pdf-evidence-outline')
   return layer.firstElementChild as HTMLElement | null

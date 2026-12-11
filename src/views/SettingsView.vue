@@ -67,21 +67,17 @@
 
       <section class="settings-card" data-test="ek5-settings">
         <h3>论文检索</h3>
-        <p class="card-desc">使用章节混合检索，选取最相关的 5 个章节片段，保留完整原文。旧论文首次提问时自动更新索引。</p>
-        <div class="setting-row">
-          <label>本地模型</label>
-          <span>{{ { idle: '等待加载', loading: '正在加载，首次使用需要下载', ready: '已就绪', failed: '加载失败，请联网后重试提问' }[chatStore.vectorModelState] }}</span>
-        </div>
+        <p class="card-desc">使用双语关键词和多跳检索查找论文证据。旧论文首次提问时自动更新索引。</p>
         <div class="setting-row">
           <label>参考内容上限</label>
           <el-input-number :model-value="chatStore.retrievalContextChars" :min="4000" :max="1000000" :step="10000"
             @change="onContextLimitChange" />
           <span class="card-desc">修改后自动保存</span>
-          <span class="card-desc">字符；多篇论文共用。超限时提示缩小范围，不截断章节。请根据回答模型的上下文容量调整，并为历史和回答留出空间。</span>
+          <span class="card-desc">用于回答的参考内容按字符计，多篇论文共用上限。超限时提示缩小范围。请根据回答模型的上下文容量调整，并为历史和回答留出空间。</span>
         </div>
         <div class="setting-row">
-          <el-button data-test="rebuild-ek5" :loading="rebuildingTrees" @click="onRebuildEk5">重建论文索引</el-button>
-          <span class="card-desc">本地处理 PDF 和章节向量，不调用聊天模型。</span>
+          <el-button data-test="rebuild-ek5" :loading="rebuildingIndexes" @click="onRebuildIndexes">重建论文索引</el-button>
+          <span class="card-desc">在本地提取和切分 PDF 文本。</span>
         </div>
       </section>
 
@@ -317,7 +313,7 @@ const chatProfileIdLocal = ref(chatProfileId.value)
 const savingChatProfile = ref(false)
 watch(chatProfileId, id => { if (!savingChatProfile.value) chatProfileIdLocal.value = id })
 const testingDocling = ref(false)
-const rebuildingTrees = ref(false)
+const rebuildingIndexes = ref(false)
 
 // 本地镜像必须跟着 store 走：视图挂载时 store 往往还没 init（init 在 App 的 onMounted 里），
 // 一次性快照会把「已存开启」显示成关闭（默认关闭后的新方向），诱使用户再拨一次
@@ -504,14 +500,14 @@ async function onContextLimitChange(value: number | undefined) {
   catch (e) { ElMessage.error(e instanceof Error ? e.message : '保存失败') }
 }
 
-async function onRebuildEk5() {
-  rebuildingTrees.value = true
+async function onRebuildIndexes() {
+  rebuildingIndexes.value = true
   try {
-    const { rebuilt, errors } = await chatStore.rebuildEk5Indexes()
+    const { rebuilt, errors } = await chatStore.rebuildAllIndexes()
     if (errors.length) ElMessage.warning(`已重建 ${rebuilt} 篇，${errors.length} 篇失败：${errors[0]}`)
     else ElMessage.success(`已重建 ${rebuilt} 篇论文索引`)
   } catch (e) { ElMessage.error(e instanceof Error ? e.message : '重建失败，请重试') }
-  finally { rebuildingTrees.value = false }
+  finally { rebuildingIndexes.value = false }
 }
 
 function onProviderChange() {

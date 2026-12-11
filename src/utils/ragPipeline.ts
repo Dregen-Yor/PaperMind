@@ -1,4 +1,7 @@
 import { retrieveEk5, type Ek5Index } from './ek5/index'
+import type { Sag2Index } from './sag2'
+import { buildSentenceCitationPool, materializeSentenceCitations, type SentenceCitation } from './sag2/citations'
+import { retrieveSag2, type Sag2DecisionFn, type Sag2Diagnostics } from './sag2/retrieve'
 import { collectLeafNodes, scoreAndSelect, type IndexNode, type RetrievalResult, type ScoreOptions } from './pageIndex'
 import { rewriteQuery, type ChatTurn } from './queryRewrite'
 import {
@@ -61,6 +64,7 @@ export interface SemanticPaperIndex {
  * `treeUsed` / `treeDegraded` / `selectedNodeCount`（§11.4）与段落检索模式。
  */
 export type PipelineRetrieval = RetrievalResult & {
+  sag2?: Sag2Diagnostics
   semantic?: SemanticRouteDiagnostics
   /** 走段落混合检索时的诊断（retrievalMode / 选中段落） */
   hybrid?: HybridPassageDiagnostics
@@ -68,7 +72,9 @@ export type PipelineRetrieval = RetrievalResult & {
 
 /** 已建好索引的单篇论文。 */
 export interface IndexedPaper {
+  documentId?: string
   ek5?: Ek5Index
+  sag2?: Sag2Index
   paperLabel?: string
   tree: IndexNode
   pages: string[]
@@ -86,7 +92,7 @@ export interface IndexedPaper {
 
 export interface RagOptions extends ScoreOptions {
   /** Product path: reject legacy retrieval instead of silently switching methods. */
-  retrievalMode?: 'ek5'
+  retrievalMode?: 'ek5' | 'sag2'
   /** 是否启用查询改写，默认 true（仍需历史轮数达标才实际触发） */
   enableRewrite?: boolean
   /**
@@ -116,6 +122,7 @@ export interface PipelineTiming {
  * 只对带 `passageIndex` 的论文生效；全部缺席时段落路径按词法模式工作、不碰模型。
  */
 export interface RagPipelineDeps {
+  sag2Decision?: Sag2DecisionFn
   now?: () => number
   materialize?: (groups: ContextGroup[]) => MaterializedContext
   /**
@@ -152,6 +159,7 @@ export interface RagRetrievalStage {
   rewritten: boolean
   /** 合并后的参考内容；无可用索引时为空串 */
   context: string
+  sentenceCitations?: ReadonlyMap<string, SentenceCitation>
   /** 最终上下文的来源页首次出现顺序；仅在注入 `materialize` 时产出（§3.1） */
   contextPageOrder?: number[]
   /** 最终上下文的实际 token 数；仅在注入 `materialize` 时产出 */
@@ -220,13 +228,14 @@ export interface RagResult {
 /**
  * 检索阶段（纯函数）：查询改写 → 逐篇评分多选 → 合并上下文。
  *
- * 正式应用指定 retrievalMode=ek5，仅接受 E-k5 索引；整组超预算报错而非截断。
+ * 正式应用指定 retrievalMode=sag2，E-k5 评测可显式指定 ek5。两种模式都要求对应索引，并在上下文超预算时报告错误。
  * 以下兼容分支保留给历史评测：`paper.passageIndex` → 段落混合检索（本地打分，
  * 检索阶段零 LLM 调用）；否则 `paper.semantic` → 语义树路由；都没有 → 平面 scoreAndSelect。
  * 后两路与接入段落路径之前逐字一致。
  *
  * 不注入 `deps.materialize` 时完全沿用产品的字符预算路径（`maxContextChars` 截断）；
  * 注入时改用 materializer 在受控 token 预算内物化上下文，并同步产出页序与 token 数。
+ * 有文档 ID 的 SAG2 证据走句子编号和字符预算路径。
  * 传入 `opts.externalContext`（用户划选原文）时优先级最高：跳过改写与检索，
  * 直接以该文本作为上下文，`deps.materialize` 随之失效、页序/token 数不产出。
  * 所有时长经 Math.max(0, value) 钳制，以兼容测试注入时钟与系统时间回拨。
@@ -271,7 +280,16 @@ export async function retrieveRagContext(
   if (!skipRetrieval) {
     const passageEmbedder = deps.passage?.embedder ? requestScopedEmbedder(deps.passage.embedder) : undefined
     for (const paper of papers) {
-      // 产品 E-k5 优先且禁止回退；旧分支仅供兼容评测。
+      if (retrievalMode === 'sag2') {
+        if (!paper.sag2) throw new Error('SAG2 论文索引未就绪，请重试。')
+        const result = await retrieveSag2(paper.sag2, retrievalQuery, prompt => {
+          llmCalls++
+          return llm(prompt)
+        }, { decision: deps.sag2Decision })
+        retrievals.push(result)
+        continue
+      }
+      // E-k5 优先，旧分支仅供兼容评测。
       // 后两路的判据与选项逐字不变，不带 `passageIndex` 的论文行为与接入前逐字一致。
       //
       // 有语义树时整棵小树在一次判断里用掉，调用数与平面路径相同（§10.1）。
@@ -314,7 +332,10 @@ export async function retrieveRagContext(
   let contextPageOrder: number[] | undefined
   let contextTokenCount: number | undefined
   let contextTruncated: boolean
-  if (!skipRetrieval && deps.materialize) {
+  const citationPool = retrievalMode === 'sag2'
+    && retrievals.some((retrieval, index) => papers[index]?.documentId && retrieval.selected.length)
+    ? buildSentenceCitationPool(papers, retrievals) : undefined
+  if (!skipRetrieval && !citationPool && deps.materialize) {
     // benchmark 受控预算：上下文文本与页序从同一次物化产出，禁止事后反推（§3.1 / §4.1）
     const materialized = deps.materialize(retrievals.flatMap(r => r.contextGroups))
     context = materialized.text
@@ -324,9 +345,13 @@ export async function retrieveRagContext(
   } else {
     const unboundedContext = skipRetrieval
       ? (externalContext as string)
-      : retrievals.map((r, i) => papers[i]?.paperLabel
-        ? `[Paper: ${papers[i].paperLabel!.replace(/[\r\n]/g, ' ')}]\n${r.context}` : r.context).join(CONTEXT_GROUP_SEPARATOR)
-    if (retrievalMode === 'ek5' && maxContextChars !== undefined && unboundedContext.length > maxContextChars) {
+      : citationPool?.context ?? retrievals.flatMap((r, i) => {
+          if (retrievalMode === 'sag2' && !r.context) return []
+          const label = papers[i]?.paperLabel
+          return label ? [`[Paper: ${label.replace(/[\r\n]/g, ' ')}]\n${r.context}`] : [r.context]
+        }).join(CONTEXT_GROUP_SEPARATOR)
+    if ((retrievalMode === 'ek5' || retrievalMode === 'sag2')
+      && maxContextChars !== undefined && unboundedContext.length > maxContextChars) {
       throw new Error('所选论文的参考内容超出上下文预算，请减少论文数量、划选原文提问，或在设置中提高参考内容上限。')
     }
     contextTruncated = maxContextChars !== undefined && unboundedContext.length > maxContextChars
@@ -340,6 +365,7 @@ export async function retrieveRagContext(
     retrievalQuery,
     rewritten,
     context,
+    ...(citationPool ? { sentenceCitations: citationPool.citations } : {}),
     ...(contextPageOrder !== undefined ? { contextPageOrder } : {}),
     ...(contextTokenCount !== undefined ? { contextTokenCount } : {}),
     contextTruncated,
@@ -370,13 +396,16 @@ export async function generateRagAnswer(
   deps: Pick<RagPipelineDeps, 'now'> = {},
 ): Promise<RagGenerationStage> {
   const now = deps.now ?? Date.now
-  const messages = buildAnswerMessages(retrieval.context, query, history, systemPrompt)
+  const messages = buildAnswerMessages(retrieval.context, query, history, systemPrompt, {
+    sentenceCitations: !!retrieval.sentenceCitations?.size,
+  })
   const generationStartedAt = now()
-  const answer = await generate(messages)
+  const rawAnswer = await generate(messages)
   const answerGenerationLatencyMs = Math.max(0, now() - generationStartedAt)
 
   return {
-    answer,
+    answer: retrieval.sentenceCitations
+      ? materializeSentenceCitations(rawAnswer, retrieval.sentenceCitations) : rawAnswer,
     answerGenerationLatencyMs,
     // 总计时直接量测起止，不要以子阶段相加替代：本地消息组装的差异留给总账
     queryEndToEndLatencyMs: Math.max(0, now() - retrieval.pipelineStartedAt),

@@ -14,6 +14,9 @@ import PdfViewer from '../components/PdfViewer.vue'
 import { useDocumentStore } from '../stores/document'
 import { useChatStore, type Conversation } from '../stores/chat'
 import type { LocalDocument } from '../types/document'
+import { evidenceHref } from '../utils/sourceRef'
+import ChatView from '../views/ChatView.vue'
+import ChatSources from '../components/ChatSources.vue'
 
 const pdf = {
   loadDocument: vi.fn(async () => {}), dispose: vi.fn(async () => {}), scrollToPage: vi.fn(async () => {}), scrollToEvidence: vi.fn(async () => {}),
@@ -53,6 +56,46 @@ async function open(path = '/library/a', configure?: (chats: ReturnType<typeof u
   return { chats, store, router, pinia }
 }
 describe('unified PDF reader route', () => {
+  it('forwards a clicked ChatView sentence link to the reader query', async () => {
+    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
+    const quote = 'The laser performance improved by 12.5%.'
+    const conversation: Conversation = {
+      id: 'existing', title: 'Laser discussion', documentIds: ['a'], createdAt: 0,
+      messages: [{ id: 'm1', role: 'assistant', content: `Improved [p3](${evidenceHref('a', 2, undefined, quote)})`, timestamp: 1 }],
+    }
+    const pinia = createPinia()
+    const chats = useChatStore(pinia)
+    chats.loaded = true
+    chats.conversations = [conversation]
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/chat', component: ChatView },
+      { path: '/library/:documentId', component: DocumentReaderView },
+    ] })
+    await router.push('/chat')
+    wrapper = mount(ChatView, { global: {
+      plugins: [pinia, router],
+      stubs: { ChatSources: true, ParamPanel: true, ElDialog: true, ElDrawer: true, ElInput: true, ElButton: true, ElIcon: true, ChatProfileSelect: true },
+    } })
+    wrapper.findComponent(ChatSources).vm.$emit('select-conversation', conversation)
+    await flushPromises()
+    await wrapper.get('a.paper-source').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value).toMatchObject({ path: '/library/a', query: { page: '3', quote } })
+  })
+
+  it('handles a same-PDF sentence reference without a route change', async () => {
+    const { router } = await open()
+    await vi.waitFor(() => expect(wrapper!.findComponent(ChatPanel).exists()).toBe(true))
+    wrapper!.findComponent(ChatPanel).vm.$emit('open-source', {
+      label: 'p3', documentId: 'a', startPage: 2, quote: 'The laser performance improved.',
+    })
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/library/a')
+    expect(pdf.scrollToEvidence).toHaveBeenLastCalledWith(expect.objectContaining({
+      documentId: 'a', startPage: 2, quote: 'The laser performance improved.',
+    }))
+  })
+
   it('loads canonical documents using protocol descriptors and updates unread status', async () => {
     const row = { ...documents[0], status: 'unread' as const }
     vi.mocked(window.db.document.list).mockResolvedValue([row])
