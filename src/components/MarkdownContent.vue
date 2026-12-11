@@ -94,7 +94,8 @@ function onKeydown(event: KeyboardEvent) {
 <style scoped>
 :deep(img[data-asset-id]) { display: block; max-width: 100%; height: auto; margin: 1rem auto; border-radius: 5px; cursor: zoom-in; }
 :deep(img[data-asset-id]:focus-visible), :deep(.paper-source:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
-:deep(.paper-source) { color: var(--accent); cursor: pointer; font-size: .82em; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
+:deep(.paper-source) { display: inline-flex; align-items: center; padding: 0 5px; margin-inline: 2px; border: 1px solid var(--border-light); border-radius: 999px; background: var(--bg-elevated); color: var(--accent); cursor: pointer; font-size: .78em; font-weight: 600; line-height: 1.5; white-space: nowrap; text-decoration: none; font-variant-numeric: tabular-nums; transition: background 0.15s, border-color 0.15s; }
+:deep(.paper-source:hover) { border-color: var(--accent); background: var(--bg-base); }
 .paper-report :deep(p), .paper-report :deep(h1), .paper-report :deep(h2), .paper-report :deep(h3) { max-inline-size: 76ch; text-wrap: pretty; line-break: strict; }
 .paper-report :deep(p .paper-source) { margin-inline: .12em; vertical-align: .08em; }
 :deep(.paper-evidence) { margin: 1.35rem 0 1.55rem; padding-left: 13px; border-left: 2px solid var(--border-light); max-width: min(100%, 780px); }

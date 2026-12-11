@@ -52,7 +52,7 @@ DOCX 与 Markdown 适配器声明目录、搜索、选区和阅读样式四项�
 |---|---|
 | `document.ts` | 全格式本地文档与知识库、元数据变更；`pdfDocuments` 是供问答/摘要入口使用的 PDF 子集；`requirePdfDocument` 在 renderer 侧复查原生类型 |
 | `highlight.ts` | 按文档缓存的 PDF 高亮与笔记，读写前复查文档类型 |
-| `chat.ts` | profile/provider（含连通性探测与模型列表拉取）、会话 run、E-k5、生成和 `/abstract` |
+| `chat.ts` | profile/provider（含连通性探测与模型列表拉取）、会话 run、SAG2、生成和 `/abstract` |
 | `chatDrafts.ts` | 按会话保存草稿和外部上下文 |
 | `libraryImport.ts` | 批量导入队列和进度 |
 | `libraryWorkspace.ts` | Library 页面选择、搜索、排序和移动/删除状态 |
@@ -70,8 +70,7 @@ DOCX 与 Markdown 适配器声明目录、搜索、选区和阅读样式四项�
 
 `src/utils/` 有约 60 个顶层工具模块，可按产品角色划分：
 
-- E-k5 主路径：`ek5/` 下的候选标题、目录树、heading group、索引、
-  检索和持久化模块，以及 `ragPipeline.ts`、`transformersEmbedder.ts`；
+- 论文问答：`sag2/` 提供按页切段、索引缓存与持久化、BM25 多跳检索和证据决策。`ragPipeline.ts` 编排检索与生成。`ek5/` 和 `transformersEmbedder.ts` 继续供 E-k5 评估使用；
 - provider 与 stream：`llm.ts`、`providerStreams.ts`、
   `answerMessages.ts`、`buildGeneration.ts`；
 - 摘要：`parsedSummary.ts` 和摘要资源/Markdown 辅助模块；
@@ -117,7 +116,7 @@ SQLite 当前应用 schema 包含 22 张表，覆盖：
 
 - knowledge base、document、highlight；
 - conversation、message 和 settings 中的 profile 配置；
-- index、tree 与 E-k5 状态；
+- index、tree 与 SAG2 状态；
 - live-web 页面元数据、网页问答、历史摘要及其引用图片；
 - document abstract 与统一 document summary；
 - document resource 与 schema version；
@@ -161,7 +160,7 @@ SQLite 当前应用 schema 包含 22 张表，覆盖：
 
 ## Benchmark
 
-`bench/` 是独立 Node/tsx 评估项目。产品 runner 复用 E-k5 和 Docling 生产代码；其他 runner 明确标识为 baseline、对比或历史实验。不要把本地 dataset、模型缓存、运行结果或机器相关耗时/文件大小写成仓库固定架构。
+`bench/` 是独立 Node/tsx 评估项目。产品 runner 使用 E-k5 检索和应用共用的 Docling 代码；其他 runner 明确标识为 baseline、对比或历史实验。不要把本地 dataset、模型缓存、运行结果或机器相关耗时/文件大小写成仓库固定架构。
 
 ## Configuration and Generated Content
 

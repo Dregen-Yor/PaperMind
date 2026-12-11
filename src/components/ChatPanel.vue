@@ -147,9 +147,7 @@ const preparationLabel = computed(() => {
   if (abstract) return abstract
   const preparing = props.conversation?.documentIds.some(id => chatStore.indexingPapers.has(id))
   if (!preparing) return '正在生成回答'
-  return chatStore.vectorModelState === 'loading'
-    ? '正在加载本地检索模型，首次使用需要下载…'
-    : '正在准备论文索引…'
+  return '正在准备论文索引…'
 })
 const hasStreamingBubble = computed(() => props.conversation?.messages.some(m => m.streaming) ?? false)
 const isRunActive = computed(() => props.conversation?.messages.some(m => m.runStatus === 'preparing' || m.runStatus === 'streaming') ?? false)

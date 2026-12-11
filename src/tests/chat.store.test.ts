@@ -2,6 +2,7 @@ vi.mock('../utils/pdfDocument', () => ({ extractPdfDocument: vi.fn(async () => (
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { isProxy } from 'vue'
+import { evidenceHref } from '../utils/sourceRef'
 
 // pageIndex.ts (imported by chat.ts) pulls in pdfjs-dist which needs DOMMatrix — mock it in Node
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({
@@ -13,12 +14,7 @@ vi.mock('../utils/visualSummaryPdf', () => ({
 }))
 
 import { useChatStore, CAPPED_MAX_TOKENS_DEFAULT } from '../stores/chat'
-// indexPaper 一进来就 `void ensureEmbedder()`：真实实现会动态 import transformers 并真的
-// 发起权重下载（取缓存时还会碰 jsdom 未实现的 indexedDB）。单测里向量模型一律缺席——
-// 阶段① 与卡片路径都不依赖它。
-vi.mock('../utils/transformersEmbedder', () => ({
-  createTransformersEmbedder: vi.fn(async () => (await import('./fixtures/ek5')).ek5Embedder),
-}))
+vi.mock('../utils/transformersEmbedder', () => ({ createTransformersEmbedder: vi.fn() }))
 
 // 段落管线整篇替换了平面索引：extractPages 给出确定的页面文本（含标题行与小节），
 // 让切段、卡片与落盘都用真实实现跑
@@ -28,7 +24,6 @@ vi.mock('../utils/pageIndex', async importOriginal => ({
 }))
 
 import { createTransformersEmbedder } from '../utils/transformersEmbedder'
-import { encodeVectors, type Embedder } from '../utils/embedder'
 
 /** 生成阶段走流式（#6）：回答请求按 OpenAI 兼容 SSE 返回。 */
 const sse = (chunks: string[], finishReason = 'stop') => {
@@ -54,6 +49,7 @@ describe('useChatStore', () => {
     expect(store.profiles).toHaveLength(1)
     expect(store.chatProfile.provider).toBe('openai')
     expect(store.loaded).toBe(true)
+    expect(createTransformersEmbedder).not.toHaveBeenCalled()
   })
 
   it('init restores saved profiles list', async () => {
@@ -158,73 +154,69 @@ describe('useChatStore', () => {
     expect(conv.messages[1].role).toBe('assistant')
   })
 
-  it('sendMessage skips query rewriting on first message (1 LLM call: answer only)', async () => {
-    // 首条消息，无对话历史，应跳过查询改写：单节点 root 无子节点，scoreAndSelect 不调用 LLM，仅回答 = 1次
-    let callCount = 0
-    global.fetch = vi.fn().mockImplementation(() => {
-      callCount++
-      return Promise.resolve(sse(['Answer']))
-    }) as any
-
-    ;(globalThis as any).mockDb.index.get.mockResolvedValue({
-      indexJson: JSON.stringify({
-        title: 'Paper', nodeId: 'root', startPage: 0, endPage: 0,
-        summary: 'test paper', nodes: [],
-      }),
-      pagesJson: JSON.stringify(['page one text']),
+  it('uses SAG2 for paper questions and rewrites only after the first turn', async () => {
+    const requests = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string)
+      if (body.stream) return sse(['Answer'])
+      const prompt: string = body.messages.at(-1).content
+      const content = prompt.startsWith('Based on the following conversation')
+        ? 'How did the lasers perform?'
+        : prompt.startsWith('Expand the question')
+          ? '["lasers","method","激光"]'
+          : '{"selectedIds":["p1-0"],"sufficient":true,"bridgeTerms":[]}'
+      return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) }
     })
-
+    global.fetch = requests as unknown as typeof fetch
     const store = useChatStore()
     await store.init()
     await store.updateProfile(store.chatProfile.id, { apiKey: 'sk-test' })
     const conv = await store.newConversation('test', ['paper-1'])
 
-    await store.sendMessage(conv.id, 'What is this paper about?')
+    expect(await store.sendMessage(conv.id, '论文用了什么方法？')).toBe('Answer')
+    expect(requests).toHaveBeenCalledTimes(3)
+    expect(conv.messages.at(-1)?.sources).toEqual([
+      expect.objectContaining({ documentId: 'paper-1', startPage: 1, endPage: 1 }),
+    ])
 
-    // 单节点（root 无子节点）scoreAndSelect 不调用 LLM，加上回答 = 1次
-    expect(callCount).toBe(1)
+    requests.mockClear()
+    expect(await store.sendMessage(conv.id, '结果如何？')).toBe('Answer')
+    expect(requests).toHaveBeenCalledTimes(4)
+    expect(createTransformersEmbedder).not.toHaveBeenCalled()
   })
 
-  it('sendMessage calls query rewriting when conversation has prior history (2 LLM calls total)', async () => {
-    // 多节点 index，有历史时应触发改写：改写(1) + 评分(1) + 回答(1) = 3次
-    let callCount = 0
-    const scoreJson = { choices: [{ message: { content: '[{"id":0,"score":9},{"id":1,"score":2}]' } }] }
-    global.fetch = vi.fn().mockImplementation((_url: string, init: any) => {
-      callCount++
-      // 只有生成请求带 stream；改写与评分仍是 JSON 响应
-      if (JSON.parse(init.body).stream) return Promise.resolve(sse(['Answer']))
-      return Promise.resolve({ ok: true, json: () => Promise.resolve(scoreJson) })
-    }) as any
-
-    ;(globalThis as any).mockDb.index.get.mockResolvedValue({
-      indexJson: JSON.stringify({
-        title: 'Paper', nodeId: 'root', startPage: 0, endPage: 3,
-        summary: 'multi-section paper',
-        nodes: [
-          { title: 'Intro',    nodeId: '0', startPage: 0, endPage: 1, summary: 'intro', nodes: [] },
-          { title: 'Methods',  nodeId: '1', startPage: 2, endPage: 3, summary: 'methods', nodes: [] },
-        ],
-      }),
-      pagesJson: JSON.stringify(['p0', 'p1', 'p2', 'p3']),
+  it('persists checked sentence citations and merges new sources on continuation', async () => {
+    const firstLink = `[p2](${evidenceHref('paper-1', 1, undefined, 'Lasers succeed.')})`
+    const nextLink = `[p1](${evidenceHref('paper-1', 0, undefined, 'Our method uses lasers.')})`
+    let continuing = false
+    const requests = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string)
+      if (body.stream) return continuing
+        ? sse(['\n\nMethod [S4]', '[S900]. [fake](paper-source:other:1)'])
+        : sse(['Result [S', '2].'], 'length')
+      const prompt: string = body.messages.at(-1).content
+      const content = prompt.startsWith('Based on the following conversation')
+        ? 'How did the lasers perform?'
+        : prompt.startsWith('Expand the question')
+          ? '["lasers","method","激光"]'
+          : JSON.stringify({ selectedIds: continuing ? ['p0-0', 'p1-0'] : ['p1-0'], sufficient: true, bridgeTerms: [] })
+      return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) }
     })
-
+    global.fetch = requests as unknown as typeof fetch
     const store = useChatStore()
     await store.init()
     await store.updateProfile(store.chatProfile.id, { apiKey: 'sk-test' })
     const conv = await store.newConversation('test', ['paper-1'])
 
-    // 第一条消息（建立历史，不触发改写）
-    callCount = 0
-    await store.sendMessage(conv.id, 'What is this paper about?')
-    const firstRoundCalls = callCount   // scoreAndSelect(1) + answer(1) = 2
-
-    // 第二条消息（有历史，触发改写）
-    callCount = 0
-    await store.sendMessage(conv.id, 'What about the results?')
-
-    // rewrite(1) + scoreAndSelect(1) + answer(1) = 3
-    expect(callCount).toBe(2)
-    expect(firstRoundCalls).toBe(1)
+    expect(await store.sendMessage(conv.id, 'What did the lasers achieve?')).toBe(`Result ${firstLink}.`)
+    const target = conv.messages.at(-1)!
+    expect(target.truncated).toBe(true)
+    continuing = true
+    await store.continueMessage(conv.id, target.id)
+    expect(target.content.trimEnd()).toBe(`Result ${firstLink}.\n\nMethod ${nextLink}.`)
+    expect(target.sources?.map(ref => [ref.documentId, ref.startPage])).toEqual([['paper-1', 1], ['paper-1', 0]])
+    expect(window.db.chat.updateMessage).toHaveBeenLastCalledWith(target.id, expect.objectContaining({
+      content: target.content, sources: target.sources, truncated: false, runStatus: 'completed',
+    }))
   })
 
   it('/abstract summarizes parsed materials with one current-model request', async () => {

@@ -101,23 +101,26 @@ renderer calls document:selectAndImport(knowledgeBaseId)
 ```text
 user question + selected papers
   → collectIndexedPapers
-  → load/validate E-k5 index
+  → load/validate SAG2 index
   → optionally rewrite multi-turn query
-  → embed heading paths
-  → rank heading groups by vector similarity
-  → rank path/text by BM25
-  → fuse ranks with RRF
-  → take top original-text context groups
+  → expand Chinese and English search terms with the chat model
+  → rank unseen passages by BM25 and ask the model to select evidence
+  → optionally repeat retrieval using bridge terms
+  → sort selected evidence by page and offset
+  → number evidence sentences for the answer prompt
   → provider request
   → stream assistant message
+  → resolve sentence IDs to PDF page and exact quote links
   → persist run/message terminal state
 ```
 
-`generateReply` 调用 `runRagPipeline` 时显式使用 `retrievalMode: 'ek5'`。索引缺失、版本不匹配或内容无效会产生错误；不会静默改用 PageIndex、passage 或 semantic tree。
+`generateReply` 和 `continueMessage` 显式使用 `retrievalMode: 'sag2'`。索引版本过期或校验失败时，索引服务从受管 PDF 重建并通过现有 `index` IPC 写入。索引构建失败或检索模型返回无效 JSON 时，当前问答进入失败状态。
 
 查询重写只在多轮上下文足够时发生。回答可使用 OpenAI、Anthropic 或 Ollama profile。每个会话同一时间最多有一个 active run；占位消息、分段持久化、取消、失败和 interrupted 状态都归原会话所有，不随路由切换重新绑定。
 
-E-k5 `contextGroups` 当前使用分组起始页表示可能跨页的文本，因此 source 页码对跨页分组可能不够精确。
+SAG2 的证据段始终位于单页内。索引记录用提取文本的哈希和页内切片验证原文，`contextGroups` 和来源引用使用同一 0-based 页码。
+
+每次回答单独为所选证据句编号，编号计入上下文预算。点击回答中的页码链接会在对应 PDF 中定位原句，跨文档跳转通过路由 query 传递原句。续写保留前文的链接，并将新检索到的来源与已有来源合并。
 
 ## 4. Structured Summary
 

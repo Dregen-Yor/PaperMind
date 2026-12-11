@@ -1,15 +1,14 @@
 import { requirePdfDocument, useDocumentStore } from './document'
 import { validateServiceUrl, readBoundedJson } from '../utils/serviceSecurity'
 import { readProviderStream } from '../utils/providerStreams'
-import { createEk5Store } from '../utils/ek5/store'
+import { createSag2Store } from '../utils/sag2/store'
 import { defineStore } from 'pinia'
 import { useChatDraftStore } from './chatDrafts'
 import { ref, computed } from 'vue'
 import { extractPages, type IndexNode } from '../utils/pageIndex'
-import { runRagPipeline, retrieveRagContext, buildAnswerMessages, type IndexedPaper, type SemanticPaperIndex, type RagPipelineDeps } from '../utils/ragPipeline'
+import { generateRagAnswer, retrieveRagContext, buildAnswerMessages, type IndexedPaper, type RagRetrievalStage, type SemanticPaperIndex } from '../utils/ragPipeline'
+import { materializeSentenceCitations, type SentenceCitation } from '../utils/sag2/citations'
 import { buildEvidenceBlocks, hasExactPagePartition, DEFAULT_EVIDENCE_OPTIONS } from '../utils/evidenceBlock'
-import type { Embedder } from '../utils/embedder'
-import { createTransformersEmbedder } from '../utils/transformersEmbedder'
 import {
   buildSemanticTree,
   validateSemanticTree,
@@ -66,7 +65,6 @@ interface ActiveChatRun {
   assistant: Message
   controller: AbortController
   requestedStop: boolean
-  replacing: boolean
   flushTimer?: ReturnType<typeof setTimeout>
   lastSavedContent: string
   writes: Promise<void>
@@ -200,10 +198,9 @@ export interface TreeBuildOutcome {
   reason?: string
 }
 
-/** 索引构建选项。导入路径与提问路径共用 `indexPaper`，差别只在等不等得到后台阶段。 */
-/** Kept for callers compiled against the old store API; E-k5 always waits for a complete index. */
+/** 兼容旧版调用方。SAG2 在索引完整构建后返回。 */
 export interface IndexPaperOptions {
-  /** @deprecated E-k5 has no partial lexical stage. */
+  /** @deprecated SAG2 has no partial indexing stage. */
   syncStage1Only?: boolean
 }
 
@@ -415,7 +412,7 @@ export const useChatStore = defineStore('chat', () => {
     for (const id of ids) {
       try {
         const record = await window.db.index.get(id)
-        if (record && JSON.parse(record.indexJson).version === 'ek5-product-v1') currentIds.push(id)
+        if (record && JSON.parse(record.indexJson).version === 'sag2-v1') currentIds.push(id)
       } catch { /* Legacy or damaged indexes are rebuilt on first use. */ }
     }
     indexedPapers.value = new Set(currentIds)
@@ -433,8 +430,6 @@ export const useChatStore = defineStore('chat', () => {
     const contextChars = await window.db.settings.get('ek5_context_chars')
     if (typeof contextChars === 'number' && Number.isInteger(contextChars) && contextChars >= 4000 && contextChars <= 1_000_000) retrievalContextChars.value = contextChars
     loaded.value = true
-    // 向量模型在启动时就点火下载（不阻塞启动）：等第一次导入才下载等于让首个用户白等一轮
-    void ensureEmbedder()
   }
 
   // ---------- Profile CRUD ----------
@@ -457,7 +452,7 @@ export const useChatStore = defineStore('chat', () => {
     if (idx === -1) return
     profiles.value[idx] = { ...profiles.value[idx], ...patch }
     await persistProfiles()
-    // 仅刷新旧语义树维护状态；E-k5 索引与聊天 LLM 配置无关。
+    // 仅刷新旧语义树维护状态；SAG2 索引与聊天 LLM 配置无关。
     if (id === indexProfileId.value && TREE_CONFIG_PATCH_KEYS.some(key => key in patch)) {
       await refreshTreeReadyPapers()
     }
@@ -480,7 +475,7 @@ export const useChatStore = defineStore('chat', () => {
   async function setIndexProfileId(id: string) {
     indexProfileId.value = id
     await window.db.settings.set('llm_profile_index', id)
-    // 保留旧配置兼容接口，不重建 E-k5 索引。
+    // 保留旧配置兼容接口，不重建 SAG2 索引。
     await refreshTreeReadyPapers()
   }
 
@@ -688,49 +683,11 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  // ---------- E-k5 model and indexes ----------
+  // ---------- SAG2 indexes ----------
 
-  /** E-k5 必须具备向量模型；模型失败时保留问题并提示重试。 */
+  /** @deprecated Kept for callers of the previous store API. SAG2 leaves it idle. */
   const vectorModelState = ref<'idle' | 'loading' | 'ready' | 'failed'>('idle')
-  let embedderInstance: Embedder | undefined
-  let embedderPromise: Promise<Embedder | undefined> | undefined
-
-  /** 启动预加载；论文提问与索引构建会等待同一个模型实例。 */
-  async function currentEmbedder(): Promise<Embedder | undefined> {
-    if (embedderInstance) return embedderInstance
-    embedderPromise ??= loadEmbedder()
-    return embedderPromise
-  }
-
-  async function loadEmbedder(): Promise<Embedder | undefined> {
-    vectorModelState.value = 'loading'
-    try {
-      embedderInstance = await createTransformersEmbedder({ wasmPaths: new URL('./ort/', window.location.href).href })
-      vectorModelState.value = 'ready'
-      // E-k5 indexes are built lazily with the loaded model.
-      return embedderInstance
-    } catch {
-      // 不提供词法降级；下次提问或手动重建时可以重试下载。
-      vectorModelState.value = 'failed'
-      embedderPromise = undefined
-      return undefined
-    }
-  }
-
-  /** 启动时预加载模型，不阻塞应用界面。 */
-  function ensureEmbedder(): Promise<Embedder | undefined> {
-    return currentEmbedder()
-  }
-
-  /** 复用 RAG 的模型注入接口；collectIndexedPapers 已等待模型就绪。 */
-  function passageDeps(): RagPipelineDeps {
-    return embedderInstance
-      ? { passage: { embedder: embedderInstance } }
-      : {}
-  }
-
-  /** E-k5 服务合并同篇并发构建，并在完整索引就绪后原子替换旧记录。 */
-  const ek5Store = createEk5Store(currentEmbedder)
+  const sag2Store = createSag2Store()
   const retrievalContextChars = ref(120_000)
   async function setRetrievalContextChars(value: number) {
     if (!Number.isInteger(value) || value < 4000 || value > 1_000_000) throw new Error('参考内容上限应为 4,000–1,000,000 字符')
@@ -741,20 +698,26 @@ export const useChatStore = defineStore('chat', () => {
     await requirePdfDocument(documentId)
     indexingPapers.value.add(documentId)
     try {
-      await ek5Store.load(documentId)
+      await sag2Store.load(documentId)
       indexedPapers.value.add(documentId)
     } finally { indexingPapers.value.delete(documentId) }
   }
-  async function rebuildEk5Indexes() {
+  async function rebuildAllIndexes() {
     let rebuilt = 0
     const errors: string[] = []
     const documents = useDocumentStore()
     await documents.init()
     for (const paper of documents.pdfDocuments) {
       indexingPapers.value.add(paper.id)
-      try { await ek5Store.load(paper.id, true); indexedPapers.value.add(paper.id); rebuilt++ }
-      catch (e) { errors.push(`${paper.title}: ${errorMessageOf(e)}`) }
-      finally { indexingPapers.value.delete(paper.id) }
+      try {
+        await sag2Store.load(paper.id, true)
+        indexedPapers.value.add(paper.id)
+        rebuilt++
+      } catch (e) {
+        errors.push(`${paper.title}: ${errorMessageOf(e)}`)
+      } finally {
+        indexingPapers.value.delete(paper.id)
+      }
     }
     return { rebuilt, errors }
   }
@@ -1065,7 +1028,7 @@ export const useChatStore = defineStore('chat', () => {
     if (!assistant) throw new Error('无法创建回答')
     const run: ActiveChatRun = {
       id, conversationId: conv.id, assistant, controller: new AbortController(), requestedStop: false,
-      replacing: !!existing, lastSavedContent: assistant.content, writes: Promise.resolve(),
+      lastSavedContent: assistant.content, writes: Promise.resolve(),
     }
     activeChatRuns.set(conv.id, run)
     if (existing) {
@@ -1336,11 +1299,16 @@ export const useChatStore = defineStore('chat', () => {
       indexingPapers.value.add(documentId)
       try {
         const { index, pages } = signal
-          ? await awaitOrCancel(ek5Store.load(documentId), signal)
-          : await ek5Store.load(documentId)
+          ? await awaitOrCancel(sag2Store.load(documentId), signal)
+          : await sag2Store.load(documentId)
         indexedPapers.value.add(documentId)
-        papers.push({ ek5: index, pages, paperLabel: records.find(p => p.id === documentId)?.title ?? documentId,
-          tree: { nodeId: 'root', title: '', summary: '', startPage: 0, endPage: pages.length - 1, nodes: [] } })
+        papers.push({
+          documentId,
+          sag2: index,
+          pages,
+          paperLabel: records.find(p => p.id === documentId)?.title ?? documentId,
+          tree: { nodeId: 'root', title: '', summary: '', startPage: 0, endPage: pages.length - 1, nodes: [] },
+        })
       } catch (e) {
         throw new Error(`${records.find(p => p.id === documentId)?.title ?? documentId}：${errorMessageOf(e)}`)
       } finally { indexingPapers.value.delete(documentId) }
@@ -1353,6 +1321,38 @@ export const useChatStore = defineStore('chat', () => {
     return error instanceof Error ? error.message : '未知错误'
   }
 
+  function retrievalSourceRefs(retrievals: RagRetrievalStage['retrievals'], papers: IndexedPaper[]): SourceRef[] {
+    return retrievals.flatMap((retrieval, i) => retrieval.sources.map((label, j) => {
+      const node = retrieval.selected[j]
+      const documentId = papers[i]?.documentId
+      return node && documentId
+        ? { label, documentId, startPage: node.startPage, endPage: node.endPage }
+        : { label }
+    }))
+  }
+
+  async function streamReply(
+    run: ActiveChatRun,
+    messages: Parameters<typeof requestCompletion>[0],
+    citations?: ReadonlyMap<string, SentenceCitation>,
+    previous = '',
+  ) {
+    const signal = run.controller.signal
+    throwIfCancelled(signal)
+    run.assistant.streaming = true
+    await queueRunPatch(run, { runStatus: 'streaming' })
+    let raw = ''
+    return requestCompletion(messages, undefined, {
+      signal,
+      onToken: token => {
+        if (signal.aborted) return
+        raw += token
+        run.assistant.content = citations ? materializeSentenceCitations(raw, citations, previous) : previous + raw
+        scheduleRunContentSave(run)
+      },
+    })
+  }
+
   async function generateReply(
     conv: Conversation,
     userMessage: string,
@@ -1362,62 +1362,24 @@ export const useChatStore = defineStore('chat', () => {
   ): Promise<{ answer: string; sources: SourceRef[]; truncated: boolean }> {
     const signal = run.controller.signal
     await awaitOrCancel(Promise.all(conv.documentIds.map(requirePdfDocument)), signal)
-    let papers: IndexedPaper[] = []
-    // 保留 documentIds：来源 refs 需要「第 i 篇检索结果」对应的论文 id（ids 与 papers 一一对齐）
-    let indexedIds: string[] = []
-    if (!context && conv.documentIds.length > 0) {
-      const collected = await collectIndexedPapers(conv, signal)
-      papers = collected.papers
-      indexedIds = collected.documentIds
-    }
+    const papers = !context && conv.documentIds.length > 0 ? (await collectIndexedPapers(conv, signal)).papers : []
     // 历史不含当前提问：默认排除最后一条（刚追加的用户消息）；重试时由调用方给 historyEnd
     const history = conv.messages.slice(0, historyEnd ?? -2).map(m => ({ role: m.role, content: m.content }))
-    // 生成回调负责把 finish_reason 带回来：截断的回答要能提示「已达长度上限」并续写（#3）
-    let lastTruncated = false
-    const generate = async (msgs: { role: string; content: string }[]) => {
-      throwIfCancelled(signal)
-      run.assistant.streaming = true
-      await queueRunPatch(run, { runStatus: 'streaming' })
-      const outcome = await requestCompletion(msgs, undefined, {
-        signal,
-        onToken: token => {
-          if (signal.aborted) return
-          if (run.replacing) {
-            run.assistant.content = ''
-            run.replacing = false
-          }
-          run.assistant.content += token
-          scheduleRunContentSave(run)
-        },
-      })
-      lastTruncated = outcome.truncated
-      return outcome.content
-    }
-    const result = await awaitOrCancel(runRagPipeline(
+    const retrieval = await awaitOrCancel(retrieveRagContext(
       papers,
       userMessage,
       history,
       (prompt: string) => callLLM([{ role: 'user', content: prompt }], undefined, signal),
-      generate,
-      chatProfile.value.systemPrompt,
-      { externalContext: context, retrievalMode: 'ek5', maxContextChars: retrievalContextChars.value },
-      // collectIndexedPapers 已等待 E-k5 所需的模型与索引。
-      passageDeps(),
+      { externalContext: context, retrievalMode: 'sag2', maxContextChars: retrievalContextChars.value },
     ), signal)
+    let truncated = false
+    const { answer } = await awaitOrCancel(generateRagAnswer(retrieval, userMessage, history, async messages => {
+      const outcome = await streamReply(run, messages, retrieval.sentenceCitations)
+      truncated = outcome.truncated
+      return outcome.content
+    }, chatProfile.value.systemPrompt), signal)
     throwIfCancelled(signal)
-    // 来源只在这里构造一次，首次提问与重试两条写回分支共用。
-    // `retrievals[i].selected[j]` 与 `retrievals[i].sources[j]` 一一对齐
-    // （两条检索路径都是 `sources = selected.map(formatSource)`），缺件时退化为纯标签。
-    const sourceRefs: SourceRef[] = result.sources.length
-      ? result.retrievals.flatMap((r, i) => r.sources.map((label, j) => {
-          const node = r.selected[j]
-          const documentId = indexedIds[i]
-          return node && documentId
-            ? { label, documentId, startPage: node.startPage, endPage: node.endPage }
-            : { label }
-        }))
-      : []
-    return { answer: result.answer, sources: sourceRefs, truncated: lastTruncated }
+    return { answer, sources: retrievalSourceRefs(retrieval.retrievals, papers), truncated }
   }
 
   async function settleChatRun(
@@ -1516,7 +1478,6 @@ export const useChatStore = defineStore('chat', () => {
     // 划选提问的原文已随用户消息持久化：与重试同构，直接重放该上下文并跳过
     // 论文收集/改写/评分——否则续写会换一个问题继续写，与首答语义分叉（#2）
     const run = await beginChatRun(conv, target)
-    run.replacing = false
     await settleChatRun(run, async () => {
       const signal = run.controller.signal
       const previous = target.content
@@ -1530,8 +1491,7 @@ export const useChatStore = defineStore('chat', () => {
         userMessage.content,
         priorTurns,
         (prompt: string) => callLLM([{ role: 'user', content: prompt }], undefined, signal),
-        { externalContext: userMessage.context || undefined, retrievalMode: 'ek5', maxContextChars: retrievalContextChars.value },
-        passageDeps(),
+        { externalContext: userMessage.context || undefined, retrievalMode: 'sag2', maxContextChars: retrievalContextChars.value },
       ), signal)
       throwIfCancelled(signal)
       const messages = buildAnswerMessages(
@@ -1539,23 +1499,27 @@ export const useChatStore = defineStore('chat', () => {
         '请接着上一条回答继续输出，从中断处直接续写，不要重复已经输出过的内容。',
         priorTurns,
         chatProfile.value.systemPrompt,
+        { sentenceCitations: !!retrieval.sentenceCitations?.size },
       )
-      target.streaming = true
-      await queueRunPatch(run, { runStatus: 'streaming' })
-      const outcome = await requestCompletion(messages, undefined, {
-        signal,
-        onToken: token => {
-          if (signal.aborted) return
-          target.content += token
-          scheduleRunContentSave(run)
-        },
-      })
-      return { answer: previous + outcome.content, truncated: outcome.truncated }
+      const { sentenceCitations } = retrieval
+      const outcome = await streamReply(run, messages, sentenceCitations, previous)
+      const sources = [...(target.sources ?? []), ...retrievalSourceRefs(retrieval.retrievals, papers)]
+      const uniqueSources = new Map(sources.map(source => [
+        JSON.stringify([source.documentId, source.startPage, source.endPage, source.label, source.quote, source.region]),
+        source,
+      ]))
+      return {
+        answer: sentenceCitations
+          ? materializeSentenceCitations(outcome.content, sentenceCitations, previous) : previous + outcome.content,
+        sources: [...uniqueSources.values()],
+        truncated: outcome.truncated,
+      }
     })
   }
 
   return {
-    retrievalContextChars, setRetrievalContextChars, rebuildEk5Indexes, vectorModelState,
+    retrievalContextChars, setRetrievalContextChars, rebuildAllIndexes, vectorModelState,
+    rebuildEk5Indexes: rebuildAllIndexes,
     conversations, profiles, chatProfileId, indexProfileId,
     chatProfile, indexProfile,
     loaded, indexingPapers, indexedPapers, abstractToken, abstractProgress, paperAbstractStates,

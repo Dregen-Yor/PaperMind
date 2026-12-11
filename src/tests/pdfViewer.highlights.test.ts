@@ -7,6 +7,7 @@ import type { DocumentRendererExpose } from '../composables/useDocumentReader'
 import NotesPanel from '../components/NotesPanel.vue'
 import { useHighlightStore } from '../stores/highlight'
 import type { Highlight } from '../types/document'
+import { evidenceHref, sourceFromRouteQuery, sourceRouteQuery, parseEvidenceHref } from '../utils/sourceRef'
 
 vi.mock('element-plus', () => ({ ElMessageBox: { confirm: vi.fn().mockResolvedValue('confirm') } }))
 
@@ -246,6 +247,17 @@ describe('PDF highlight cancellation', () => {
     expect(frame.style.left).toBe('20px')
     expect(frame.style.width).toBe('180px')
     expect(wrapper!.findAll('.pdf-evidence-outline')).toHaveLength(1)
+  })
+
+  it('scrolls to and highlights a quote-only link after route encoding', async () => {
+    await openViewer()
+    const citation = { label: 'p1', ...parseEvidenceHref(evidenceHref('p1', 0, undefined, 'Second line of text.')) }
+    const source = sourceFromRouteQuery('p1', sourceRouteQuery(citation))
+    await (wrapper!.vm as any).scrollToEvidence(source)
+    const frame = wrapper!.get('.pdf-evidence-outline').element as HTMLElement
+    expect(frame.style.top).toBe('125.5px')
+    expect(frame.style.width).toBe('190px')
+    expect(frame.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' })
   })
 
   it('frames the table region when an exact value cannot be found in the text layer', async () => {

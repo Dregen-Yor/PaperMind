@@ -13,18 +13,26 @@ export const GROUNDING_INSTRUCTION = `Answer the user's question using the refer
 
 /** 生成回答时携带的最近历史轮数（不含当前提问）。 */
 const GENERATE_HISTORY_WINDOW = 19
+const SENTENCE_CITATION_INSTRUCTION = `【必须遵守：句子级引用格式】
+参考内容中的每一句原文都以 [S1]、[S2] 等编号开头。
+- 你在回答中每写完一小段解释、关键结论、数据或公式说明后，必须紧跟对应的原文句子编号，例如：MLA 通过低秩联合压缩减少推理时的 KV 缓存占用 [S1][S3]。
+- 引用多句时写成 [S1][S2] 或 [S1, S2]（使用英文方括号）。
+- 只能引用参考内容中实际出现的编号；禁止编造编号，也不要自行输出 paper-source: 链接。
+- 仅在明确说明“参考内容未提及/无法确定”的句子后不加编号。`
 
 export function buildAnswerMessages(
   context: string,
   query: string,
   history: ChatTurn[],
   systemPrompt: string,
+  options: { sentenceCitations?: boolean } = {},
 ): ChatMessage[] {
   return [
     {
       role: 'system',
       content: `${systemPrompt}\n\n${MATH_FORMAT_INSTRUCTION}`
-        + (context ? `\n\n参考内容：\n${context}\n\n${GROUNDING_INSTRUCTION}` : ''),
+        + (context ? `\n\n参考内容：\n${context}\n\n${GROUNDING_INSTRUCTION}` : '')
+        + (options.sentenceCitations ? `\n\n${SENTENCE_CITATION_INSTRUCTION}` : ''),
     },
     ...history.slice(-GENERATE_HISTORY_WINDOW),
     { role: 'user', content: query },
