@@ -184,8 +184,8 @@ describe('useChatStore — 后台建树（§8.2）', () => {
 
     expect((await store.buildPaperTree('p1')).ok).toBe(true)
     expect(mockDb().tree.set).toHaveBeenCalledTimes(1)
-    const [paperId, record] = mockDb().tree.set.mock.calls[0]
-    expect(paperId).toBe('p1')
+    const [documentId, record] = mockDb().tree.set.mock.calls[0]
+    expect(documentId).toBe('p1')
     expect(record).toMatchObject({ schemaVersion: 2 })
     expect(record.buildModel).toEqual(expect.any(String))
     expect(record.buildLatencyMs).toEqual(expect.any(Number))
@@ -263,9 +263,9 @@ describe('useChatStore — 后台建树（§8.2）', () => {
     mockDb().tree.get.mockResolvedValue(null)
     mockDb().index.get.mockResolvedValue(storedIndex(PAGES_JSON))
     await store.buildPaperTree('p1')
-    const [paperId, record] = mockDb().tree.set.mock.calls.at(-1)!
+    const [documentId, record] = mockDb().tree.set.mock.calls.at(-1)!
     mockDb().tree.set.mockClear()
-    return { paperId, createdAt: 0, ...record, ...overrides }
+    return { documentId, createdAt: 0, ...record, ...overrides }
   }
 
   it('内容未变化时复用已有树，不重新调用模型（§10.3）', async () => {
@@ -483,10 +483,10 @@ describe('useChatStore — 后台建树（§8.2）', () => {
 
   it('rebuildAllTrees 对每篇已索引论文强制重建', async () => {
     mockDb().index.list.mockResolvedValue(['p1', 'p2'])
-    mockDb().index.get.mockImplementation((paperId: string) =>
+    mockDb().index.get.mockImplementation((documentId: string) =>
       Promise.resolve(storedIndex(PAGES_JSON)))
-    mockDb().tree.get.mockImplementation((paperId: string) =>
-      Promise.resolve({ paperId, treeJson: VALID_TREE, blocksJson: '[]', schemaVersion: SEMANTIC_TREE_SCHEMA_VERSION,
+    mockDb().tree.get.mockImplementation((documentId: string) =>
+      Promise.resolve({ documentId, treeJson: VALID_TREE, blocksJson: '[]', schemaVersion: SEMANTIC_TREE_SCHEMA_VERSION,
         promptVersion: 'v1', buildModel: 'm', sourceHash: hashTreeSource(PAGES_JSON),
         buildConfigHash: '', inputTokens: 0, outputTokens: 0, buildLatencyMs: 0, createdAt: 0 }))
     const store = useChatStore()
@@ -497,13 +497,13 @@ describe('useChatStore — 后台建树（§8.2）', () => {
       attempted: 2, rebuilt: 2, failed: 0, skipped: 0,
     })
     expect(summary.firstReason).toBeUndefined()
-    expect(mockDb().tree.set.mock.calls.map(([paperId]: [string]) => paperId).sort()).toEqual(['p1', 'p2'])
+    expect(mockDb().tree.set.mock.calls.map(([documentId]: [string]) => documentId).sort()).toEqual(['p1', 'p2'])
   })
 
   it('论文内容变化时重建（指纹不匹配）', async () => {
     mockDb().index.get.mockResolvedValue(storedIndex(JSON.stringify(['new body'])))
     mockDb().tree.get.mockResolvedValue({
-      paperId: 'p1', treeJson: VALID_TREE, blocksJson: '[]', schemaVersion: SEMANTIC_TREE_SCHEMA_VERSION,
+      documentId: 'p1', treeJson: VALID_TREE, blocksJson: '[]', schemaVersion: SEMANTIC_TREE_SCHEMA_VERSION,
       promptVersion: 'v1', buildModel: 'm', sourceHash: 'stale-hash',
       inputTokens: 0, outputTokens: 0, buildLatencyMs: 0, createdAt: 0,
     })

@@ -24,7 +24,7 @@ Real runs require BENCH_LLM_MODEL, BENCH_LLM_REVISION, BENCH_LLM_BASE_URL,
 BENCH_LLM_API_KEY (OpenAI), BENCH_EMBEDDER_REVISION (immutable 40-hex commit),
 BENCH_EMBEDDER_CACHE_DIR (preprovisioned); no automatic model downloads.
 Optional BENCH_LLM_PROVIDER=openai|ollama, BENCH_PRODUCT_TEMPERATURE=0.7,
-BENCH_PRODUCT_MAX_TOKENS=0, BENCH_PRODUCT_SYSTEM_PROMPT, BENCH_DOCLING_API_KEY.
+BENCH_PRODUCT_MAX_TOKENS=0, BENCH_PRODUCT_SYSTEM_PROMPT.
 `
 function parse(argv: string[]) {
   const values = new Map<string, string[]>()
@@ -113,7 +113,7 @@ async function main() {
     referenceSummary: args.get('--reference-summary') ? readFileSync(args.get('--reference-summary')!, 'utf8') : undefined,
     convertDocling: useOfficialDocling ? async () => {
       const { convertPdf } = await import('../../electron/doclingClient')
-      return convertPdf(pdfBytes, basename(pdfPath!), { apiKey: process.env.BENCH_DOCLING_API_KEY ?? '' }, fetch)
+      return convertPdf(pdfBytes, basename(pdfPath!), fetch)
     } : undefined,
   })
   const output = JSON.stringify({ ...result, runtime: { embedderInitMs, embedderRevision, backend: smoke ? 'synthetic' : task === 'summary' ? 'not-used-summary-only' : 'node-onnx-local-files', applicationBackend: 'browser-wasm' } }, null, 2) + '\n'

@@ -1,3 +1,4 @@
+import { requirePdfDocument } from './document'
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import type { LLMProfile } from './chat'
@@ -8,11 +9,16 @@ import { replaceSummaryAssets, type VisualReport, type VisualSummaryResult } fro
 export interface VisualSummaryState { preparing: boolean; generating: boolean; progress: string; error: string; content: string; report: VisualReport | null; truncated: boolean }
 interface ParsedReport extends VisualReport { fingerprint: string; parserKey: string }
 
+function requireDocumentSummaryKind(kind: ParsedSummaryInput['kind']): asserts kind is 'paper' {
+  if (kind !== 'paper') throw new Error('网页摘要使用独立的网页摘要历史，不再写入文档摘要缓存')
+}
+
 // Keep the existing application-owned lifecycle so jobs survive route changes.
 export const useVisualSummaryStore = defineStore('visualSummary', () => {
   const states = ref<Record<string, VisualSummaryState>>({})
   const generations = new Map<string, Promise<VisualSummaryResult>>()
   const preparations = new Map<string, Promise<ParsedSummaryInput>>()
+  const admissions = new Map<string, Promise<void>>()
   const generationQueues = new Map<string, Promise<VisualSummaryResult>>()
   const controllers = new Map<string, AbortController>()
   const revisions = new Map<string, number>()
@@ -41,6 +47,8 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
     sourceVersions.set(key, version)
   }
   async function load(kind: 'paper' | 'web', sourceId: string, sourceHash?: string) {
+    requireDocumentSummaryKind(kind)
+    await requirePdfDocument(sourceId)
     const key = keyOf(kind, sourceId), state = stateFor(key), revision = revisions.get(key) ?? 0
     if (sourceHash && state.report && state.report.sourceHash !== sourceHash) { state.report = null; state.content = ''; state.truncated = false }
     if (state.generating || state.preparing) return state
@@ -64,12 +72,18 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
     return state
   }
   async function prepare(input: ParsedSummaryInput, _profile?: LLMProfile): Promise<ParsedSummaryInput> {
+    requireDocumentSummaryKind(input.kind)
     if (!isParsedDocument(input.document) || !input.document.items.length) throw new Error('原文未解析出可用于摘要的材料')
     bindVersion(input)
+    await requirePdfDocument(input.sourceId)
     return input
   }
   async function parseSource(kind: 'paper' | 'web', sourceId: string) {
-    const key = keyOf(kind, sourceId), existing = preparations.get(key)
+    requireDocumentSummaryKind(kind)
+    const key = keyOf(kind, sourceId), initialRevision = revisions.get(key) ?? 0
+    await requirePdfDocument(sourceId)
+    check(key, initialRevision)
+    const existing = preparations.get(key)
     if (existing) return existing
     const revision = revisions.get(key) ?? 0, state = stateFor(key)
     state.preparing = true; state.error = ''; state.progress = kind === 'paper' ? '正在解析论文正文、图表与公式…' : '正在解析已保存网页的正文与素材…'
@@ -91,13 +105,26 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
     return task
   }
   async function generate(input: ParsedSummaryInput, requestedProfile: LLMProfile, force = false, previous = ''): Promise<VisualSummaryResult> {
+    requireDocumentSummaryKind(input.kind)
     const prepared = prepare(input)
     const profile = { ...requestedProfile }, key = keyOf(input.kind, input.sourceId), state = stateFor(key)
     const revision = revisions.get(key) ?? 0
-    await prepared
-    check(key, revision)
-    const fingerprint = await parsedSummaryFingerprint(input, profile)
-    check(key, revision)
+    // Reserve arrival order before asynchronous type checks and fingerprinting.
+    const priorAdmission = admissions.get(key)
+    let release!: () => void
+    const admission = new Promise<void>(resolve => { release = resolve })
+    admissions.set(key, admission)
+    let fingerprint: string
+    try {
+      await prepared
+      if (priorAdmission) await priorAdmission
+      check(key, revision)
+      fingerprint = await parsedSummaryFingerprint(input, profile)
+      check(key, revision)
+    } finally {
+      release()
+      if (admissions.get(key) === admission) admissions.delete(key)
+    }
     const versionKey = `${key}:${revision}:${fingerprint}:${force}:${previous}`
     const ongoing = generations.get(versionKey)
     if (ongoing) return ongoing
@@ -161,14 +188,14 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
       if (generationQueues.get(key) === task) generationQueues.delete(key)
     }
   }
-  async function preparePaper(paperId: string, _profile?: LLMProfile) {
-    return parseSource('paper', paperId)
+  async function preparePaper(documentId: string, _profile?: LLMProfile) {
+    return parseSource('paper', documentId)
   }
-  async function generatePaper(paperId: string, profile: LLMProfile, force = false, previous = '') {
-    const key = keyOf('paper', paperId), revision = revisions.get(key) ?? 0, state = stateFor(key)
+  async function generatePaper(documentId: string, profile: LLMProfile, force = false, previous = '') {
+    const key = keyOf('paper', documentId), revision = revisions.get(key) ?? 0, state = stateFor(key)
     state.generating = true
     try {
-      const input = await parseSource('paper', paperId)
+      const input = await parseSource('paper', documentId)
       check(key, revision)
       return await generate(input, profile, force, previous)
     } catch (cause) {

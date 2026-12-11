@@ -1,3 +1,4 @@
+import { requirePdfDocument, useDocumentStore } from './document'
 import { validateServiceUrl, readBoundedJson } from '../utils/serviceSecurity'
 import { readProviderStream } from '../utils/providerStreams'
 import { createEk5Store } from '../utils/ek5/store'
@@ -25,8 +26,6 @@ import type { SourceRef } from '../utils/sourceRef'
 import type { ChatRunStatus } from '../types/chatRun'
 import type { Message, Conversation } from '../types/chat'
 import type { PaperAbstractReport, PaperAbstractState } from '../utils/paperAbstract'
-import type { DoclingCredentials } from '../types/doclingConfig'
-import { DOCLING_SETTINGS_KEY, normalizeDoclingCredentials } from '../utils/doclingConfig'
 import { useVisualSummaryStore } from './visualSummary'
 import { hashVisualSource } from '../utils/visualSummary'
 import {
@@ -47,6 +46,18 @@ export interface LLMProfile {
   systemPrompt: string
 }
 
+/** 「连通性测试 / 获取模型列表」共用的探测结果（配置弹窗直接渲染 message）。 */
+export interface LlmProbeResult {
+  /** 服务器可达且认证通过 */
+  ok: boolean
+  /** 服务器有 HTTP 响应（404 这类「可达但无模型列表接口」也算可达） */
+  reachable: boolean
+  /** 提供模型列表时的模型 id/name 列表，否则为空 */
+  models: string[]
+  /** 面向用户的中文结果 */
+  message: string
+}
+
 export type { Message, Conversation } from '../types/chat'
 
 interface ActiveChatRun {
@@ -64,16 +75,18 @@ interface ActiveChatRun {
 
 interface AbstractResume {
   kind: 'docling-abstract'
-  paperIds: string[]
+  documentIds: string[]
   index: number
   previous: string
 }
 function readAbstractResume(context?: string): AbstractResume | undefined {
   try {
     const state = JSON.parse(context || '')
-    if (state?.kind === 'docling-abstract' && Array.isArray(state.paperIds) && state.paperIds.length
-      && state.paperIds.every((id: unknown) => typeof id === 'string' && id.length > 0)
-      && Number.isInteger(state.index) && state.index >= 0 && state.index < state.paperIds.length
+    // Resume states saved before the document domain named this list `paperIds`.
+    if (state && state.documentIds === undefined && Array.isArray(state.paperIds)) state.documentIds = state.paperIds
+    if (state?.kind === 'docling-abstract' && Array.isArray(state.documentIds) && state.documentIds.length
+      && state.documentIds.every((id: unknown) => typeof id === 'string' && id.length > 0)
+      && Number.isInteger(state.index) && state.index >= 0 && state.index < state.documentIds.length
       && typeof state.previous === 'string') return state
   } catch { /* Older messages do not have continuation metadata. */ }
 }
@@ -305,8 +318,6 @@ export const useChatStore = defineStore('chat', () => {
   const indexingPapers = ref<Set<string>>(new Set())
   const indexedPapers = ref<Set<string>>(new Set())
   const abstractToken = ref('')
-  const doclingCredentials = ref<DoclingCredentials>({ apiKey: '' })
-  const doclingConfigError = ref('')
   const abstractProgress = ref<Record<string, string>>({})
   const paperAbstractStates = ref<Record<string, PaperAbstractState>>({})
   const paperAbstractJobs = new Map<string, Promise<PaperAbstractReport>>()
@@ -409,10 +420,6 @@ export const useChatStore = defineStore('chat', () => {
     }
     indexedPapers.value = new Set(currentIds)
     abstractToken.value = (await window.db.settings.get('huggingface_token')) ?? ''
-    try {
-      doclingCredentials.value = normalizeDoclingCredentials(await window.db.settings.get(DOCLING_SETTINGS_KEY))
-    }
-    catch (error) { doclingConfigError.value = error instanceof Error ? error.message : 'Docling 配置无效' }
     // 语义树默认关闭（方案 §6.3）：只有显式存过「开」才开启，未存过一律保持关闭。
     // 值经 IPC 边界 JSON 往返（settings.get 是 JSON.parse(row.value)），设置页写入的是
     // 布尔、历史或外部来源可能是字符串，两种编码都认——只认其中一种会把用户的开启吞掉
@@ -475,13 +482,6 @@ export const useChatStore = defineStore('chat', () => {
     await window.db.settings.set('llm_profile_index', id)
     // 保留旧配置兼容接口，不重建 E-k5 索引。
     await refreshTreeReadyPapers()
-  }
-
-  async function setDoclingCredentials(value: DoclingCredentials) {
-    const credentials = normalizeDoclingCredentials(value)
-    await window.db.settings.set(DOCLING_SETTINGS_KEY, credentials)
-    doclingCredentials.value = credentials
-    doclingConfigError.value = ''
   }
 
   async function setAbstractToken(token: string) {
@@ -648,6 +648,46 @@ export const useChatStore = defineStore('chat', () => {
     return (await requestCompletion(messages, profileOrId, { signal })).content
   }
 
+  /**
+   * 探测 provider 连通性并尽量拉取模型列表（配置弹窗的「测试连接」「获取模型列表」共用）。
+   * 不走对话请求、不消耗 token；超时/安全校验复用 requestWithTimeout。
+   */
+  async function probeLlmProvider(
+    input: { provider: LLMProfile['provider']; baseUrl: string; apiKey: string },
+  ): Promise<LlmProbeResult> {
+    const base = input.baseUrl.trim().replace(/\/+$/, '')
+    const url = input.provider === 'ollama' ? `${base}/api/tags`
+      : input.provider === 'anthropic' ? `${base}/v1/models`
+      : `${base}/models`
+    const headers: Record<string, string> = input.provider === 'anthropic'
+      ? { 'x-api-key': input.apiKey.trim(), 'anthropic-version': '2023-06-01' }
+      : input.provider === 'openai'
+        ? { Authorization: `Bearer ${input.apiKey.trim()}` }
+        : {}
+    try {
+      const res = await requestWithTimeout(url, { method: 'GET', headers }, LLM_REQUEST_TIMEOUT_MS)
+      if (res.ok) {
+        const data = await readBoundedJson(res)
+        const raw = input.provider === 'ollama' ? data.models : data.data
+        const ids = (Array.isArray(raw) ? raw : [])
+          .map((entry: { id?: unknown; name?: unknown }) => input.provider === 'ollama' ? entry.name : entry.id)
+          .filter((id): id is string => typeof id === 'string' && id.trim() !== '')
+        const models = [...new Set(ids)].sort((a, b) => a.localeCompare(b))
+        return { ok: true, reachable: true, models, message: `连接成功，可用模型 ${models.length} 个` }
+      }
+      if (res.status === 401 || res.status === 403) {
+        return { ok: false, reachable: true, models: [], message: `API Key 无效或无权限 (${res.status})` }
+      }
+      if (res.status === 404) {
+        return { ok: false, reachable: true, models: [], message: '服务可达，但未提供模型列表接口，可手动输入模型名' }
+      }
+      return { ok: false, reachable: true, models: [], message: `LLM 请求失败 (${res.status})：${await readErrorBody(res)}` }
+    }
+    catch (error) {
+      return { ok: false, reachable: false, models: [], message: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
   // ---------- E-k5 model and indexes ----------
 
   /** E-k5 必须具备向量模型；模型失败时保留问题并提示重试。 */
@@ -697,17 +737,20 @@ export const useChatStore = defineStore('chat', () => {
     await window.db.settings.set('ek5_context_chars', value)
     retrievalContextChars.value = value
   }
-  async function indexPaper(paperId: string, _opts: IndexPaperOptions = {}): Promise<void> {
-    indexingPapers.value.add(paperId)
+  async function indexPaper(documentId: string, _opts: IndexPaperOptions = {}): Promise<void> {
+    await requirePdfDocument(documentId)
+    indexingPapers.value.add(documentId)
     try {
-      await ek5Store.load(paperId)
-      indexedPapers.value.add(paperId)
-    } finally { indexingPapers.value.delete(paperId) }
+      await ek5Store.load(documentId)
+      indexedPapers.value.add(documentId)
+    } finally { indexingPapers.value.delete(documentId) }
   }
   async function rebuildEk5Indexes() {
     let rebuilt = 0
     const errors: string[] = []
-    for (const paper of await window.db.paper.list()) {
+    const documents = useDocumentStore()
+    await documents.init()
+    for (const paper of documents.pdfDocuments) {
       indexingPapers.value.add(paper.id)
       try { await ek5Store.load(paper.id, true); indexedPapers.value.add(paper.id); rebuilt++ }
       catch (e) { errors.push(`${paper.title}: ${errorMessageOf(e)}`) }
@@ -772,9 +815,9 @@ export const useChatStore = defineStore('chat', () => {
    * 建树期间用户可能已经切换索引配置，那这棵树就属于旧配置，
    * 不能计入当前配置的就绪集合（否则设置页又显示一份用不上的数量）。
    */
-  function markTreeReady(paperId: string, configHash: string): void {
+  function markTreeReady(documentId: string, configHash: string): void {
     if (configHash !== currentTreeConfigHash()) return
-    treeReadyPapers.value = new Set([...treeReadyPapers.value, paperId])
+    treeReadyPapers.value = new Set([...treeReadyPapers.value, documentId])
   }
 
   /**
@@ -815,16 +858,17 @@ export const useChatStore = defineStore('chat', () => {
    * 直接复用已存树（§10.3）；`force` 无条件重建。
    */
   async function buildPaperTree(
-    paperId: string,
+    documentId: string,
     providedPages?: string[],
     opts: { force?: boolean } = {},
   ): Promise<TreeBuildOutcome> {
+    try { await requirePdfDocument(documentId) } catch { return { ok: false, reason: '此功能仅支持 PDF 文档' } }
     if (!treeEnabled.value) return { ok: false, reason: '语义树总开关已关闭' }
-    if (treeIndexingPapers.value.has(paperId)) return { ok: false, reason: '该论文正在建树中' }
-    treeIndexingPapers.value.add(paperId)
+    if (treeIndexingPapers.value.has(documentId)) return { ok: false, reason: '该论文正在建树中' }
+    treeIndexingPapers.value.add(documentId)
     // 递增代次：内容变更后旧任务的结果会被丢弃，避免写入过期树
-    const token = (treeBuildTokens.get(paperId) ?? 0) + 1
-    treeBuildTokens.set(paperId, token)
+    const token = (treeBuildTokens.get(documentId) ?? 0) + 1
+    treeBuildTokens.set(documentId, token)
 
     try {
       // 建树是一条含 await 的长流程，期间用户可能切换索引配置。开始时一次性快照，
@@ -835,7 +879,7 @@ export const useChatStore = defineStore('chat', () => {
 
       let pages = providedPages
       if (!pages) {
-        const stored = await window.db.index.get(paperId)
+        const stored = await window.db.index.get(documentId)
         // 没有平面索引就没有可靠原文，不做无根据的建树
         if (!stored) return { ok: false, reason: '缺少可用原文（请先建立索引）' }
         pages = JSON.parse(stored.pagesJson)
@@ -847,11 +891,11 @@ export const useChatStore = defineStore('chat', () => {
       const sourceHash = hashTreeSource(JSON.stringify(pages))
       // 缓存键必须同时覆盖原文与构建配置：只比内容指纹会让提示词/模型/分块的
       // 变更永远不生效，同一篇论文一直复用提示词时代产出的旧树（§10.3）
-      const existing = opts.force ? null : await window.db.tree.get(paperId)
+      const existing = opts.force ? null : await window.db.tree.get(documentId)
       if (existing && existing.sourceHash === sourceHash && existing.buildConfigHash === configHash) {
         // 键相同不等于内容可用：损坏的记录当作没有树，走重建（§13 不猜测修复）
         if (parseTreeRecord(existing, configHash)) {
-          markTreeReady(paperId, configHash)
+          markTreeReady(documentId, configHash)
           return { ok: false, reason: '已有可复用的语义树' }
         }
       }
@@ -870,11 +914,11 @@ export const useChatStore = defineStore('chat', () => {
       })
 
       // 期间发生了重新建树，本次结果已过期
-      if (treeBuildTokens.get(paperId) !== token) {
+      if (treeBuildTokens.get(documentId) !== token) {
         return { ok: false, reason: '建树任务已被更新的任务取代' }
       }
 
-      await window.db.tree.set(paperId, {
+      await window.db.tree.set(documentId, {
         treeJson: JSON.stringify(tree),
         blocksJson: JSON.stringify(blocks),
         schemaVersion: tree.schemaVersion,
@@ -886,13 +930,13 @@ export const useChatStore = defineStore('chat', () => {
         outputTokens: meta.outputTokens,
         buildLatencyMs: meta.latencyMs,
       })
-      markTreeReady(paperId, configHash)
+      markTreeReady(documentId, configHash)
       return { ok: true }
     } catch (error) {
       // 建树是可选的增强：失败即降级，不向导入/提问路径抛错
       return { ok: false, reason: treeFailureReason(error) }
     } finally {
-      treeIndexingPapers.value.delete(paperId)
+      treeIndexingPapers.value.delete(documentId)
     }
   }
 
@@ -901,10 +945,10 @@ export const useChatStore = defineStore('chat', () => {
    * 任何一步不对（无记录、schema 变更、结构非法）都返回 undefined，
    * 由调用方回落到平面检索（§9）。
    */
-  async function loadSemanticIndex(paperId: string): Promise<SemanticPaperIndex | undefined> {
+  async function loadSemanticIndex(documentId: string): Promise<SemanticPaperIndex | undefined> {
     if (!treeEnabled.value) return undefined
     try {
-      const record = await window.db.tree.get(paperId)
+      const record = await window.db.tree.get(documentId)
       // 构建配置变过的树在这里就被判为不可用，不会带着旧提示词/旧模型的树继续答题
       return record ? parseTreeRecord(record, currentTreeConfigHash()) : undefined
     } catch {
@@ -920,13 +964,13 @@ export const useChatStore = defineStore('chat', () => {
    */
   async function rebuildAllTrees(): Promise<TreeRebuildSummary> {
     const summary: TreeRebuildSummary = { attempted: 0, rebuilt: 0, failed: 0, skipped: 0 }
-    for (const paperId of await window.db.index.list()) {
-      if (!treeEnabled.value || treeIndexingPapers.value.has(paperId)) {
+    for (const documentId of await window.db.index.list()) {
+      if (!treeEnabled.value || treeIndexingPapers.value.has(documentId)) {
         summary.skipped++
         continue
       }
       summary.attempted++
-      const outcome = await buildPaperTree(paperId, undefined, { force: true })
+      const outcome = await buildPaperTree(documentId, undefined, { force: true })
       if (outcome.ok) summary.rebuilt++
       else {
         summary.failed++
@@ -938,9 +982,10 @@ export const useChatStore = defineStore('chat', () => {
 
   // ---------- Conversation CRUD ----------
 
-  async function newConversation(title: string, paperIds: string[]): Promise<Conversation> {
-    const conv: Conversation = { id: crypto.randomUUID(), title, paperIds, messages: [], createdAt: Date.now() }
-    await window.db.chat.createConversation({ id: conv.id, title, paperIds, createdAt: conv.createdAt })
+  async function newConversation(title: string, documentIds: string[]): Promise<Conversation> {
+    await Promise.all(documentIds.map(requirePdfDocument))
+    const conv: Conversation = { id: crypto.randomUUID(), title, documentIds, messages: [], createdAt: Date.now() }
+    await window.db.chat.createConversation({ id: conv.id, title, documentIds, createdAt: conv.createdAt })
     conversations.value.unshift(conv)
     return conv
   }
@@ -1069,11 +1114,12 @@ export const useChatStore = defineStore('chat', () => {
     await removeConversation(id)
   }
 
-  async function syncPaperIds(convId: string, paperIds: string[]) {
+  async function syncDocumentIds(convId: string, documentIds: string[]) {
+    await Promise.all(documentIds.map(requirePdfDocument))
     const conv = conversations.value.find(c => c.id === convId)
     if (!conv) return
-    conv.paperIds = [...paperIds]
-    await window.db.chat.updateConversation(convId, { paperIds })
+    conv.documentIds = [...documentIds]
+    await window.db.chat.updateConversation(convId, { documentIds })
   }
 
   async function autoTitleConversation(convId: string): Promise<void> {
@@ -1105,13 +1151,14 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  async function readPaperAbstractCache(paperId: string): Promise<PaperAbstractReport | null> {
-    const saved = await window.db.paperAbstract.get(paperId)
+  async function readPaperAbstractCache(documentId: string): Promise<PaperAbstractReport | null> {
+    await requirePdfDocument(documentId)
+    const saved = await window.db.paperAbstract.get(documentId)
     if (!saved) return null
-    const native = await window.db.documentSummary.get('paper', paperId, 'report')
+    const native = await window.db.documentSummary.get('paper', documentId, 'report')
     // Historical Docling reports have no native version record and remain readable.
     if (!native) return saved
-    const file = await window.db.paper.readFile(paperId)
+    const file = await window.db.document.readPdfSource(documentId)
     if (!file || await hashVisualSource(file) !== native.sourceHash) return null
     try {
       const report = JSON.parse(native.payload)
@@ -1123,8 +1170,9 @@ export const useChatStore = defineStore('chat', () => {
   // ---------- /abstract ----------
 
   async function generateAbstract(conv: Conversation, resume?: AbstractResume, run?: ActiveChatRun, prefix = '', priorSources: SourceRef[] = [], force = false, ownerSignal?: AbortSignal): Promise<{ content: string; sources: SourceRef[]; truncated: boolean; context: string }> {
-    const paperIds = [...(resume?.paperIds ?? conv.paperIds)]
-    if (!paperIds.length) throw new Error('请先在当前对话中选择至少一篇论文')
+    const documentIds = [...(resume?.documentIds ?? conv.documentIds)]
+    await Promise.all(documentIds.map(requirePdfDocument))
+    if (!documentIds.length) throw new Error('请先在当前对话中选择至少一篇论文')
     const profile = { ...chatProfile.value }
     if (!profile.model.trim()) throw new Error('请先配置当前对话模型')
     const sections: string[] = []
@@ -1138,32 +1186,32 @@ export const useChatStore = defineStore('chat', () => {
       if (!signal?.aborted) abstractProgress.value[conv.id] = label
     }
     try {
-      for (let index = resume?.index ?? 0; index < paperIds.length; index++) {
-        const paperId = paperIds[index]
+      for (let index = resume?.index ?? 0; index < documentIds.length; index++) {
+        const documentId = documentIds[index]
         const previous = resume?.index === index ? resume.previous : ''
         check()
-        const paper = await wait(window.db.paper.get(paperId))
+        const paper = await wait(window.db.document.get(documentId))
         check()
-        const title = paper?.title || paperId
+        const title = paper?.title || documentId
         progress('准备正文、图表与公式')
         // The application-owned job survives route changes and independent chat cancellation.
-        const visual = await wait(useVisualSummaryStore().generatePaper(paperId, profile, force, previous))
+        const visual = await wait(useVisualSummaryStore().generatePaper(documentId, profile, force, previous))
         check()
         const result = { ...visual, content: previous ? visual.delta ?? (visual.content.startsWith(previous)
           ? visual.content.slice(previous.length).trimStart() : visual.content) : visual.content }
-        sections.push(paperIds.length > 1 && !previous ? `## ${title}\n\n${result.content}` : result.content)
-        sources.push({ label: title, paperId })
+        sections.push(documentIds.length > 1 && !previous ? `## ${title}\n\n${result.content}` : result.content)
+        sources.push({ label: title, documentId })
         truncated ||= result.truncated
         if (result.truncated) {
-          context = JSON.stringify({ kind: 'docling-abstract', paperIds, index, previous: (previous + '\n\n' + result.content).slice(-9000) } satisfies AbstractResume)
+          context = JSON.stringify({ kind: 'docling-abstract', documentIds, index, previous: (previous + '\n\n' + result.content).slice(-9000) } satisfies AbstractResume)
         }
         if (run) {
           const partial = sections.join('\n\n---\n\n')
           await queueRunPatch(run, {
             content: prefix ? prefix + '\n\n' + partial : partial,
             sources: [...priorSources, ...sources],
-            context: context || (index + 1 < paperIds.length
-              ? JSON.stringify({ kind: 'docling-abstract', paperIds, index: index + 1, previous: '' } satisfies AbstractResume) : ''),
+            context: context || (index + 1 < documentIds.length
+              ? JSON.stringify({ kind: 'docling-abstract', documentIds, index: index + 1, previous: '' } satisfies AbstractResume) : ''),
           })
           check()
         }
@@ -1174,33 +1222,34 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   /** Both summary entry points share parsed document materials and generation. */
-  async function generatePaperAbstract(paperId: string, force = false): Promise<PaperAbstractReport> {
-    const ongoing = paperAbstractJobs.get(paperId)
+  async function generatePaperAbstract(documentId: string, force = false): Promise<PaperAbstractReport> {
+    const ongoing = paperAbstractJobs.get(documentId)
     if (ongoing) return ongoing
     const controller = new AbortController()
-    paperAbstractControllers.set(paperId, controller)
+    paperAbstractControllers.set(documentId, controller)
     const signal = controller.signal
-    paperAbstractStates.value[paperId] = {
+    paperAbstractStates.value[documentId] = {
       generating: true,
-      report: paperAbstractStates.value[paperId]?.report ?? null,
+      report: paperAbstractStates.value[documentId]?.report ?? null,
       error: '',
     }
-    const state = paperAbstractStates.value[paperId]
+    const state = paperAbstractStates.value[documentId]
     const task = (async () => {
       try {
-        const saved = await awaitOrCancel(readPaperAbstractCache(paperId), signal)
+        await awaitOrCancel(requirePdfDocument(documentId), signal)
+        const saved = await awaitOrCancel(readPaperAbstractCache(documentId), signal)
         throwIfCancelled(signal)
         state.report = saved ?? state.report
         if (saved && !saved.truncated && !force) return saved
-        const conv: Conversation = { id: `paper-abstract:${paperId}`, title: '', paperIds: [paperId], messages: [], createdAt: 0 }
+        const conv: Conversation = { id: `paper-abstract:${documentId}`, title: '', documentIds: [documentId], messages: [], createdAt: 0 }
         const resume: AbstractResume | undefined = saved?.truncated && !force
-          ? { kind: 'docling-abstract', paperIds: [paperId], index: 0, previous: saved.content }
+          ? { kind: 'docling-abstract', documentIds: [documentId], index: 0, previous: saved.content }
           : undefined
         const result = await generateAbstract(conv, resume, undefined, '', [], force, signal)
         throwIfCancelled(signal)
         const sources = [...new Map([...(resume ? saved?.sources ?? [] : []), ...result.sources]
-          .map(source => [`${source.paperId}:${source.startPage}:${source.label}`, source])).values()]
-        const report = await awaitOrCancel(window.db.paperAbstract.save({ paperId,
+          .map(source => [`${source.documentId}:${source.startPage}:${source.label}`, source])).values()]
+        const report = await awaitOrCancel(window.db.paperAbstract.save({ documentId,
           content: resume ? `${saved!.content}\n\n${result.content}` : result.content,
           sources, truncated: result.truncated }), signal)
         throwIfCancelled(signal)
@@ -1213,57 +1262,57 @@ export const useChatStore = defineStore('chat', () => {
         state.generating = false
       }
     })()
-    paperAbstractJobs.set(paperId, task)
+    paperAbstractJobs.set(documentId, task)
     try { return await task } finally {
-      if (paperAbstractJobs.get(paperId) === task) paperAbstractJobs.delete(paperId)
-      if (paperAbstractControllers.get(paperId) === controller) paperAbstractControllers.delete(paperId)
+      if (paperAbstractJobs.get(documentId) === task) paperAbstractJobs.delete(documentId)
+      if (paperAbstractControllers.get(documentId) === controller) paperAbstractControllers.delete(documentId)
     }
   }
 
-  function stopPaperAbstract(paperId: string) {
-    paperAbstractControllers.get(paperId)?.abort()
-    useVisualSummaryStore().cancel('paper', paperId)
-    const state = paperAbstractStates.value[paperId]
+  function stopPaperAbstract(documentId: string) {
+    paperAbstractControllers.get(documentId)?.abort()
+    useVisualSummaryStore().cancel('paper', documentId)
+    const state = paperAbstractStates.value[documentId]
     if (state) state.error = '任务已取消'
   }
 
   async function runAbstractReply(conv: Conversation, existing?: Message, resume?: AbstractResume, force = false): Promise<string> {
     const user = existing ? [...conv.messages.slice(0, conv.messages.findIndex(message => message.id === existing.id))].reverse().find(message => message.role === 'user') : undefined
-    const paperIds = [...(resume?.paperIds ?? readAbstractResume(existing?.context)?.paperIds ?? readAbstractResume(user?.context)?.paperIds ?? conv.paperIds)]
-    const snapshot = { ...conv, paperIds }
+    const documentIds = [...(resume?.documentIds ?? readAbstractResume(existing?.context)?.documentIds ?? readAbstractResume(user?.context)?.documentIds ?? conv.documentIds)]
+    const snapshot = { ...conv, documentIds }
     const run = await beginChatRun(conv, existing)
     const signal = run.controller.signal
     const previous = resume ? existing?.content ?? '' : ''
-    if (resume?.previous && paperIds.length === 1 && previous.endsWith(resume.previous)) {
+    if (resume?.previous && documentIds.length === 1 && previous.endsWith(resume.previous)) {
       resume = { ...resume, previous }
     }
     return settleChatRun(run, async () => {
       // Capture the source selection before the first asynchronous operation so failed retries
       // cannot silently switch to the conversation's newer selection.
-      await queueRunPatch(run, { context: JSON.stringify(resume ?? { kind: 'docling-abstract', paperIds, index: 0, previous: '' }) })
+      await queueRunPatch(run, { context: JSON.stringify(resume ?? { kind: 'docling-abstract', documentIds, index: 0, previous: '' }) })
       throwIfCancelled(signal)
-      const cached = paperIds.length === 1 && !force && !resume
-        ? await awaitOrCancel(readPaperAbstractCache(paperIds[0]), signal) : null
+      const cached = documentIds.length === 1 && !force && !resume
+        ? await awaitOrCancel(readPaperAbstractCache(documentIds[0]), signal) : null
       throwIfCancelled(signal)
       const result = cached
         ? { content: cached.content, sources: cached.sources, truncated: cached.truncated, context: cached.truncated
-          ? JSON.stringify({ kind: 'docling-abstract', paperIds, index: 0, previous: cached.content.slice(-9000) } satisfies AbstractResume) : '' }
+          ? JSON.stringify({ kind: 'docling-abstract', documentIds, index: 0, previous: cached.content.slice(-9000) } satisfies AbstractResume) : '' }
         : await generateAbstract(snapshot, resume, run, previous, resume ? existing?.sources : [], force)
       throwIfCancelled(signal)
       const sources = resume ? [...new Map([...(existing?.sources ?? []), ...result.sources]
-        .map(ref => [`${ref.paperId}:${ref.startPage}:${ref.label}`, ref])).values()] : result.sources
+        .map(ref => [`${ref.documentId}:${ref.startPage}:${ref.label}`, ref])).values()] : result.sources
       const answer = previous ? previous + '\n\n' + result.content : result.content
-      if (paperIds.length === 1 && !cached) {
+      if (documentIds.length === 1 && !cached) {
         // Chat-owned jobs deliberately do not enter paperAbstractJobs: cancelling a chat
         // cannot abort or claim ownership of a summary-tab consumer's independent job.
-        const report = await awaitOrCancel(window.db.paperAbstract.save({ paperId: paperIds[0], content: answer, sources, truncated: result.truncated }), signal)
+        const report = await awaitOrCancel(window.db.paperAbstract.save({ documentId: documentIds[0], content: answer, sources, truncated: result.truncated }), signal)
         throwIfCancelled(signal)
-        const state = paperAbstractStates.value[paperIds[0]]
+        const state = paperAbstractStates.value[documentIds[0]]
         if (state) {
           state.report = report
           if (!state.generating) state.error = ''
         } else {
-          paperAbstractStates.value[paperIds[0]] = { generating: false, report, error: '' }
+          paperAbstractStates.value[documentIds[0]] = { generating: false, report, error: '' }
         }
       }
       return { answer, sources, truncated: result.truncated, context: result.context }
@@ -1272,28 +1321,32 @@ export const useChatStore = defineStore('chat', () => {
 
   // ---------- Send Message (RAG 3-call pipeline) ----------
 
-  async function collectIndexedPapers(conv: Conversation, signal?: AbortSignal): Promise<{ papers: IndexedPaper[]; paperIds: string[] }> {
-    const paperIds = [...conv.paperIds]
+  async function collectIndexedPapers(conv: Conversation, signal?: AbortSignal): Promise<{ papers: IndexedPaper[]; documentIds: string[] }> {
+    const documentIds = [...conv.documentIds]
+    const validation = Promise.all(documentIds.map(requirePdfDocument))
+    if (signal) await awaitOrCancel(validation, signal)
+    else await validation
     const papers: IndexedPaper[] = []
-    const records = signal
-      ? await awaitOrCancel(window.db.paper.list(), signal)
-      : await window.db.paper.list()
-    for (const paperId of paperIds) {
+    const documents = useDocumentStore()
+    if (signal) await awaitOrCancel(documents.init(), signal)
+    else await documents.init()
+    const records = documents.pdfDocuments
+    for (const documentId of documentIds) {
       signal && throwIfCancelled(signal)
-      indexingPapers.value.add(paperId)
+      indexingPapers.value.add(documentId)
       try {
         const { index, pages } = signal
-          ? await awaitOrCancel(ek5Store.load(paperId), signal)
-          : await ek5Store.load(paperId)
-        indexedPapers.value.add(paperId)
-        papers.push({ ek5: index, pages, paperLabel: records.find(p => p.id === paperId)?.title ?? paperId,
+          ? await awaitOrCancel(ek5Store.load(documentId), signal)
+          : await ek5Store.load(documentId)
+        indexedPapers.value.add(documentId)
+        papers.push({ ek5: index, pages, paperLabel: records.find(p => p.id === documentId)?.title ?? documentId,
           tree: { nodeId: 'root', title: '', summary: '', startPage: 0, endPage: pages.length - 1, nodes: [] } })
       } catch (e) {
-        throw new Error(`${records.find(p => p.id === paperId)?.title ?? paperId}：${errorMessageOf(e)}`)
-      } finally { indexingPapers.value.delete(paperId) }
+        throw new Error(`${records.find(p => p.id === documentId)?.title ?? documentId}：${errorMessageOf(e)}`)
+      } finally { indexingPapers.value.delete(documentId) }
     }
     signal && throwIfCancelled(signal)
-    return { papers, paperIds }
+    return { papers, documentIds }
   }
 
   function errorMessageOf(error: unknown): string {
@@ -1308,13 +1361,14 @@ export const useChatStore = defineStore('chat', () => {
     historyEnd?: number,
   ): Promise<{ answer: string; sources: SourceRef[]; truncated: boolean }> {
     const signal = run.controller.signal
+    await awaitOrCancel(Promise.all(conv.documentIds.map(requirePdfDocument)), signal)
     let papers: IndexedPaper[] = []
-    // 保留 paperIds：来源 refs 需要「第 i 篇检索结果」对应的论文 id（ids 与 papers 一一对齐）
+    // 保留 documentIds：来源 refs 需要「第 i 篇检索结果」对应的论文 id（ids 与 papers 一一对齐）
     let indexedIds: string[] = []
-    if (!context && conv.paperIds.length > 0) {
+    if (!context && conv.documentIds.length > 0) {
       const collected = await collectIndexedPapers(conv, signal)
       papers = collected.papers
-      indexedIds = collected.paperIds
+      indexedIds = collected.documentIds
     }
     // 历史不含当前提问：默认排除最后一条（刚追加的用户消息）；重试时由调用方给 historyEnd
     const history = conv.messages.slice(0, historyEnd ?? -2).map(m => ({ role: m.role, content: m.content }))
@@ -1357,9 +1411,9 @@ export const useChatStore = defineStore('chat', () => {
     const sourceRefs: SourceRef[] = result.sources.length
       ? result.retrievals.flatMap((r, i) => r.sources.map((label, j) => {
           const node = r.selected[j]
-          const paperId = indexedIds[i]
-          return node && paperId
-            ? { label, paperId, startPage: node.startPage, endPage: node.endPage }
+          const documentId = indexedIds[i]
+          return node && documentId
+            ? { label, documentId, startPage: node.startPage, endPage: node.endPage }
             : { label }
         }))
       : []
@@ -1412,14 +1466,15 @@ export const useChatStore = defineStore('chat', () => {
     if (activeChatRuns.has(convId) || startingChatRuns.has(convId)) throw new Error('这段对话正在生成回答，请先停止当前任务')
 
     const normalized = userMessage.trim().toLowerCase()
-    const abstractPaperIds = [...conv.paperIds]
-    const savedContext = normalized === '/abstract' && abstractPaperIds.length
-      ? JSON.stringify({ kind: 'docling-abstract', paperIds: abstractPaperIds, index: 0, previous: '' } satisfies AbstractResume) : context
+    const abstractDocumentIds = [...conv.documentIds]
+    const savedContext = normalized === '/abstract' && abstractDocumentIds.length
+      ? JSON.stringify({ kind: 'docling-abstract', documentIds: abstractDocumentIds, index: 0, previous: '' } satisfies AbstractResume) : context
     startingChatRuns.add(convId)
     try {
+      await Promise.all(abstractDocumentIds.map(requirePdfDocument))
       const saved = await addMessage(convId, 'user', userMessage, undefined, savedContext ? { context: savedContext } : undefined)
       if (saved) onUserMessageSaved?.()
-      if (normalized === '/abstract') return await runAbstractReply({ ...conv, paperIds: abstractPaperIds })
+      if (normalized === '/abstract') return await runAbstractReply({ ...conv, documentIds: abstractDocumentIds })
       if (normalized.startsWith('/')) {
         await addMessage(convId, 'assistant', `未识别的命令：${userMessage.trim()}。当前可用命令：/abstract（总结当前所选论文）。`)
         return userMessage
@@ -1452,8 +1507,8 @@ export const useChatStore = defineStore('chat', () => {
     const userMessage = [...conv.messages.slice(0, index)].reverse().find(m => m.role === 'user')
     if (!userMessage) return
     if (userMessage.content.trim().toLowerCase() === '/abstract') {
-      const paperIds = [...new Set((target.sources ?? []).map(source => source.paperId).filter((id): id is string => !!id))]
-      const resume = readAbstractResume(target.context) ?? { kind: 'docling-abstract', paperIds: paperIds.length ? paperIds : conv.paperIds, index: 0, previous: target.content }
+      const documentIds = [...new Set((target.sources ?? []).map(source => source.documentId).filter((id): id is string => !!id))]
+      const resume = readAbstractResume(target.context) ?? { kind: 'docling-abstract', documentIds: documentIds.length ? documentIds : conv.documentIds, index: 0, previous: target.content }
       await runAbstractReply(conv, target, resume)
       return
     }
@@ -1465,7 +1520,7 @@ export const useChatStore = defineStore('chat', () => {
     await settleChatRun(run, async () => {
       const signal = run.controller.signal
       const previous = target.content
-      const papers = userMessage.context ? [] : conv.paperIds.length > 0
+      const papers = userMessage.context ? [] : conv.documentIds.length > 0
         ? (await collectIndexedPapers(conv, signal)).papers : []
       const history = conv.messages.slice(0, index).map(m => ({ role: m.role, content: m.content }))
       // Keep the saved partial answer in the prompt so continuation starts at its end.
@@ -1503,12 +1558,12 @@ export const useChatStore = defineStore('chat', () => {
     retrievalContextChars, setRetrievalContextChars, rebuildEk5Indexes, vectorModelState,
     conversations, profiles, chatProfileId, indexProfileId,
     chatProfile, indexProfile,
-    loaded, indexingPapers, indexedPapers, abstractToken, doclingCredentials, doclingConfigError, abstractProgress, paperAbstractStates, setDoclingCredentials,
+    loaded, indexingPapers, indexedPapers, abstractToken, abstractProgress, paperAbstractStates,
     treeEnabled, treeReadyPapers, treeIndexingPapers,
     init,
-    addProfile, updateProfile, removeProfile,
+    addProfile, updateProfile, removeProfile, probeLlmProvider,
     setChatProfileId, setIndexProfileId, setAbstractToken, setTreeEnabled,
-    newConversation, addMessage, updateMessage, removeConversation, discardEmptyConversation, syncPaperIds, autoTitleConversation,
+    newConversation, addMessage, updateMessage, removeConversation, discardEmptyConversation, syncDocumentIds, autoTitleConversation,
     sendMessage, retryMessage, continueMessage, stopConversationRun, generatePaperAbstract, stopPaperAbstract, requestCompletion,
     collectIndexedPapers, indexPaper, buildPaperTree, rebuildAllTrees, loadSemanticIndex,
     ABSTRACT_MODEL,

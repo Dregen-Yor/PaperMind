@@ -32,9 +32,9 @@ markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
   const href = token.attrGet('href') || ''
   if (href.startsWith('paper-source:')) {
     const source = parseEvidenceHref(href)
-    if (source?.paperId && source.startPage !== undefined) {
+    if (source?.documentId && source.startPage !== undefined) {
       const box = source.region ? [source.region.x, source.region.y, source.region.width, source.region.height].join(',') : ''
-      return `<a class="paper-source" data-paper-id="${markdown.utils.escapeHtml(source.paperId)}" data-page="${source.startPage}"${source.endPage !== source.startPage ? ` data-end-page="${source.endPage}"` : ''}${box ? ` data-region="${box}"` : ''}${source.quote ? ` data-quote="${markdown.utils.escapeHtml(source.quote)}"` : ''} role="button" tabindex="0">`
+      return `<a class="paper-source" data-document-id="${markdown.utils.escapeHtml(source.documentId)}" data-page="${source.startPage}"${source.endPage !== source.startPage ? ` data-end-page="${source.endPage}"` : ''}${box ? ` data-region="${box}"` : ''}${source.quote ? ` data-quote="${markdown.utils.escapeHtml(source.quote)}"` : ''} role="button" tabindex="0">`
     }
     token.attrSet('href', '')
   }
@@ -135,7 +135,7 @@ function formatEvidence(html: string): string {
     if (!target && !intervening.length) continue
     const remaining = Array.from(paragraph.childNodes).filter(node => {
       if (!(node instanceof HTMLAnchorElement)) return Boolean(node.textContent?.trim())
-      const duplicate = known.some(page => page.getAttribute('data-paper-id') === node.getAttribute('data-paper-id')
+      const duplicate = known.some(page => page.getAttribute('data-document-id') === node.getAttribute('data-document-id')
         && page.getAttribute('data-page') === node.getAttribute('data-page'))
       if (!duplicate) known.push(node)
       return !duplicate

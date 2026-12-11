@@ -102,7 +102,7 @@ describe('流式输出（#6）', () => {
 
   it('stops promptly while paper preparation is waiting on storage', async () => {
     let release!: (papers: unknown[]) => void
-    mockDb().paper.list.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+    mockDb().document.list.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
     const store = useChatStore()
     await store.init()
     const conv = await store.newConversation('t', ['paper-1'])

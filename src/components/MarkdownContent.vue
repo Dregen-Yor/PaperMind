@@ -16,7 +16,7 @@ import { IMAGE_DATA_PATTERN, MAX_IMAGE_BYTES } from '../utils/doclingDocument'
 import type { SourceRef } from '../utils/sourceRef'
 import { validEvidenceRegion } from '../utils/sourceRef'
 
-const props = defineProps<{ content: string }>()
+const props = defineProps<{ content: string; summaryId?: string; assetSource?: 'document' | 'web-summary' }>()
 const emit = defineEmits<{ (event: 'open-source', source: SourceRef): void }>()
 const html = computed(() => renderMarkdown(props.content))
 const hasPaperEvidence = computed(() => props.content.includes('paper-source:'))
@@ -27,20 +27,22 @@ const previewAlt = ref('')
 const localAssets = new Map<string, Promise<string | null>>()
 let generation = 0
 
-watch(() => props.content, async () => {
+watch(() => [props.content, props.assetSource, props.summaryId], async () => {
   const current = ++generation
   await nextTick()
   if (!root.value || current !== generation) return
   const images = Array.from(root.value.querySelectorAll<HTMLImageElement>('img[data-asset-id]'))
   await Promise.all(images.map(async image => {
     const id = image.dataset.assetId!
-    let request = localAssets.get(id)
+    const cacheKey = props.assetSource === 'web-summary' ? `web:${props.summaryId}:${id}` : id
+    let request = localAssets.get(cacheKey)
     if (!request) {
       request = (async () => {
+        if (props.assetSource === 'web-summary') return props.summaryId ? window.db.webSummary.readAsset(id, props.summaryId) : null
         const asset = await window.db.documentSummary?.readAsset(id).catch(() => null)
         return asset ?? await window.db.docling.readAsset(id).catch(() => null)
       })()
-      localAssets.set(id, request)
+      localAssets.set(cacheKey, request)
     }
     const data = await request
     if (current !== generation || !root.value?.contains(image)) return
@@ -63,15 +65,15 @@ function showMissing(image: HTMLImageElement) {
 }
 function activate(event: Event) {
   const target = event.target instanceof Element ? event.target : null
-  const source = target?.closest<HTMLElement>('[data-paper-id][data-page]')
+  const source = target?.closest<HTMLElement>('[data-document-id][data-page]')
   if (source && root.value?.contains(source)) {
     event.preventDefault()
     const page = Number(source.dataset.page)
     const end = Number(source.dataset.endPage ?? page)
-    if (source.dataset.paperId && Number.isSafeInteger(page) && page >= 0) {
+    if (source.dataset.documentId && Number.isSafeInteger(page) && page >= 0) {
       const values = source.dataset.region?.split(',').map(Number)
       const region = values?.length === 4 ? { x: values[0], y: values[1], width: values[2], height: values[3] } : undefined
-      emit('open-source', { label: source.textContent || `p${page + 1}`, paperId: source.dataset.paperId, startPage: page, endPage: Number.isSafeInteger(end) && end >= page ? end : page,
+      emit('open-source', { label: source.textContent || `p${page + 1}`, documentId: source.dataset.documentId, startPage: page, endPage: Number.isSafeInteger(end) && end >= page ? end : page,
         ...(validEvidenceRegion(region) ? { region } : {}), ...(source.dataset.quote ? { quote: source.dataset.quote } : {}) })
     }
     return

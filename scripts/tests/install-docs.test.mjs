@@ -16,14 +16,20 @@ function section(document, start, end) {
 
 test('README gives ordinary users only npm ci', () => {
   const quickStart = section(readme, '## 快速开始', '## 配置模型')
-  assert.match(quickStart, /Node\.js `24\.22\.1`/)
-  assert.match(quickStart, /npm `10\.9\.4`/)
-  assert.match(quickStart, /npm ci/)
+  for (const text of [
+    'Node.js `>=24.22.1 <25`',
+    'npm `>=10.9.4 <12`',
+    'Node.js `24.22.1`',
+    'npm `10.9.4`',
+    'npm run verify:toolchain',
+    'npm ci',
+  ]) assert.match(quickStart, new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   assert.doesNotMatch(quickStart, /npm install(?:\s|$)/m)
 })
 
 test('npm install appears only in the maintainer upgrade section', () => {
   const maintainer = section(readme, '### 维护者升级依赖', '## License')
+  assert.match(maintainer, /npm run verify:toolchain:exact/)
   assert.match(maintainer, /npm install --save-exact <package>@<explicit-version>/)
   assert.equal((readme.match(/npm install/g) ?? []).length, 1)
 })
@@ -36,6 +42,8 @@ test('README documents the support matrix and unsigned warnings', () => {
 
 test('agent documentation uses the locked install contract', () => {
   for (const [name, document] of [['AGENTS.md', agents], ['CLAUDE.md', claude]]) {
+    assert.match(document, /Node `>=24\.22\.1 <25`/m, name)
+    assert.match(document, /npm `>=10\.9\.4 <12`/m, name)
     assert.match(document, /Node `24\.22\.1`/m, name)
     assert.match(document, /npm `10\.9\.4`/m, name)
     assert.match(document, /npm ci/m, name)

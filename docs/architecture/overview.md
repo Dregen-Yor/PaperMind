@@ -1,16 +1,17 @@
 # PaperMind Architecture Overview
 
-本文描述当前分支在 PR #14 基础上完成官方 Docling 服务重构后的架构。
+本文描述当前分支的架构：PR #14、官方 Docling 服务重构，以及统一本地文档阅读（PDF、DOCX、Markdown 共用一个文档域和一个阅读壳）。
 
 ## 1. 系统定位
 
 PaperMind 是基于 Electron、Vue 3、Pinia、TypeScript 和 SQLite 的桌面论文阅读与问答应用。核心能力包括：
 
-- 知识库与 PDF 导入管理；
-- PDF 阅读、批注和阅读位置恢复；
+- 知识库与本地文档（PDF、DOCX、Markdown）的导入管理；
+- 统一阅读壳中的目录、搜索、选区、阅读位置恢复和显示设置；
+- PDF 批注与阅读笔记；
 - 基于 E-k5 索引的多论文 RAG 问答；
 - 论文和网页材料的结构化摘要；
-- 隔离式网页预览、快照保存和网页问答；
+- 隔离式实时网页预览、完整问答记录和历史摘要；
 - 本地数据备份与恢复。
 
 ## 2. 运行时边界
@@ -25,17 +26,36 @@ Electron preload│
                 ▼
 Electron main process
   ├─ typed IPC and caller-frame checks
-  ├─ SQLite repositories and managed PDF files
-  ├─ local PDF protocol and web preview controllers
+  ├─ SQLite repositories and managed document files
+  ├─ papermind-document protocol and web preview controllers
   └─ official Docling HTTPS client
                 │
-                ├─ SQLite + userData/papers
-                └─ Docling and captured web resources
+                ├─ SQLite + userData/documents
+                └─ Docling + transient live-web task memory
 ```
 
 `src/` 不是纯 renderer 目录。`src/types/` 以及部分无浏览器副作用的 `src/utils/` 同时被 Electron 主进程和 benchmark 引用。共享模块不得在导入时访问 DOM、Pinia 或 Electron renderer API。
 
 ## 3. 当前产品主路径
+
+### 本地文档阅读
+
+```text
+LibraryView
+  → DocumentReaderView (/library/:documentId)
+       → DocumentReaderShell
+            → RendererHost
+                 → PdfDocumentRenderer | DocxDocumentRenderer | MarkdownDocumentRenderer
+            → 由能力决定是否挂载的扩展插槽（PDF 的问答 / 摘要 / 笔记）
+```
+
+PDF、DOCX 和 Markdown 共用一个文档记录、一个受管源文件位置、一个路由和 `DocumentReaderShell`。壳只读取适配器声明的能力来决定显示哪些控件，不按扩展名分支；三个适配器各自保留最合适的渲染方式：PDF 沿用 PDF.js 分页渲染，DOCX 由 `docx-preview` 在本地尽力还原 Word 版式，Markdown 复用现有的安全 Markdown/KaTeX 渲染。
+
+显示解析完全在本地完成，不向 Docling 或任何其他远程服务发送请求，也不依赖 Word、LibreOffice、Python 或编译器。DOCX 不保证与 Microsoft Word 像素一致；旧版二进制 `.doc` 不受支持，导入时提示转换为 `.docx`。
+
+问答、E-k5 索引、摘要、高亮和笔记目前仅对 PDF 开放。这一限制由主进程在每个相关 IPC 入口按文档类型强制执行，隐藏界面控件不算数。
+
+网页内容不进入这套注册表：`WebPreviewView` 保持独立的实时网页路径，直接加载 HTTPS 网站；问答与摘要只在任务执行时读取当前渲染 DOM，网页正文不持久化。
 
 ### 论文问答
 
@@ -43,7 +63,7 @@ Electron main process
 
 ### 结构化摘要
 
-当前统一摘要链路为：
+当前 PDF 摘要链路为：
 
 ```text
 visualSummary store
@@ -53,14 +73,14 @@ visualSummary store
   → report cache
 ```
 
-该路径当前只支持 OpenAI-compatible 配置。`abstractCheckpoint`、旧 `document_parses` / `document_assets` 和旧 reducer 不属于这条主路径；`webSummaryCapture` 负责网页材料采集，而不是模型摘要生成。
+该路径当前只支持 OpenAI-compatible 配置。网页摘要由 `useWebSummary`、`window.preview.prepareSummary` 和 `webSummary` 仓库独立编排；`LiveWebSource` 与候选图片只存在于任务内存，完成后仅保存摘要和被 Markdown 引用的图片。
 
 ### 本地数据
 
-- 论文文件由主进程管理在 `userData/papers/`，renderer 不接收任意文件路径。
+- 文档源文件由主进程管理在 `userData/documents/<id>/source.pdf`（或 `source.docx`、`source.md`），Markdown 的本地图片位于同目录的 `resources/`；renderer 只拿到 `papermind-document://` 协议 URL，不接收任何文件路径。
 - 元数据、会话、索引、批注和摘要记录保存在 SQLite。
-- 阅读位置保存在 renderer `localStorage`，不在 SQLite。
-- `paperFileTransactions.ts` 为部分文件/数据库组合操作提供暂存、回滚和启动恢复，但不构成跨资源 ACID 事务。
+- 阅读位置保存在 renderer `localStorage`，以文档 ID 和源文件哈希为键，不在 SQLite，也不进入备份。
+- `documentFiles.ts` 为部分文件/数据库组合操作提供暂存、回滚和启动恢复，但不构成跨资源 ACID 事务。
 - 默认备份会移除明文 API key，且不导出 `abstract_checkpoints`。
 
 ## 4. 仓库结构
@@ -68,9 +88,9 @@ visualSummary store
 | 路径 | 角色 |
 |---|---|
 | `src/views/` | 六个路由页面 |
-| `src/components/` | 阅读器、聊天、摘要和通用组件 |
-| `src/stores/` | 六个 Pinia store 与产品编排 |
-| `src/composables/` | 网页问答和持久化等组合逻辑 |
+| `src/components/` | 聊天、摘要和通用组件；`document/` 下是阅读壳与三个格式适配器 |
+| `src/stores/` | 七个 Pinia store 与产品编排 |
+| `src/composables/` | 阅读器生命周期、网页问答和持久化等组合逻辑 |
 | `src/utils/` | RAG、模型、PDF、Markdown 和共享纯函数 |
 | `src/types/` | IPC、数据库和跨进程共享类型 |
 | `electron/` | 主进程、preload、IPC、协议、网络与数据库 |
@@ -86,14 +106,16 @@ visualSummary store
 - BrowserWindow 使用 sandbox、context isolation，关闭 Node integration，并限制导航和新窗口。
 - `ipcSecurity.ts` 只确认调用来自已注册主窗口的可信主 frame；参数运行时校验分布在 IPC handler、repository、备份校验器和服务 URL 校验器中。
 - provider 密钥在本地设置中保存，并因 renderer 直接请求 provider 而对 renderer 可见。
-- Docling 请求由主进程发往项目维护的唯一 HTTPS 地址；普通用户只能提供 API Key，请求禁止重定向。
-- 网页内容运行在隔离 preview 窗口中，通过受控快照和缓存接口进入应用数据层。
+- Docling 请求由主进程发往项目维护的唯一 HTTPS 地址；地址和认证均不接受用户配置，请求禁止重定向。
+- 网页内容运行在隔离 preview 窗口中。当前 DOM 只通过有边界的 `LiveWebSource` 进入单次任务内存；SQLite 不保存 DOM、MHTML、视觉 PDF、Cookie、HTTP 缓存或站点存储。
+- 本地文档按不可信输入处理：DOCX 在导入时由主进程做 ZIP/XML 预检（路径穿越、外部关系、altChunk、DTD/实体、膨胀预算），渲染结果先落在游离节点上净化，再放入阅读器自有的 shadow root；Markdown 禁用原始 HTML，只引用登记在本文档名下的图片。文档里的链接没有原生 `href`，只有无凭据的 HTTPS 地址会经主进程交给系统浏览器。
+- 页面 CSP 的 `connect-src` / `img-src` 只额外放行 `papermind-document:`，这是唯一的本地特权协议。
 
 ## 6. Official Docling Boundary
 
 `config/docling-service.json` 是地址、60 秒时限和 OCR/公式/表格解析能力的唯一项目配置。当前 `https://docling.example.com` 是部署前占位地址，预期在正式服务上线前连接失败；失败会显式返回，不会启动 SSH、本地服务、端口探测或降级解析。
 
-普通用户只维护 `docling_config.apiKey`。PDF 和提取出的 OCR、公式、表格材料由主进程发往官方服务；网页 HTML/MHTML 材料仍在本地解析。完整字段和所有权见 [configuration.md](./configuration.md)。
+普通用户不维护 Docling 配置或凭据。PDF 和提取出的 OCR、公式、表格材料由主进程发往官方服务；当前网页的渲染 DOM 在主进程内瞬时解析后发送给所选模型服务，不经过 Docling。完整字段和所有权见 [configuration.md](./configuration.md)。
 
 ## 7. 已知架构债务
 
@@ -111,6 +133,7 @@ visualSummary store
 - 生产 RAG/摘要路径；
 - IPC namespace、channel 或 payload；
 - SQLite table、备份范围或文件所有权；
+- 支持的文档格式、导入预算或能力门禁；
 - 页面、store、核心模块的职责划分。
 
 模块索引见 [modules.md](./modules.md)，关键数据流见 [data-flow.md](./data-flow.md)，配置所有权见 [configuration.md](./configuration.md)。

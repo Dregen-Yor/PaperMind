@@ -1,7 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-vi.mock('../utils/parsedSummary', async original => ({ ...await original<object>(), requestParsedSummary: vi.fn() }))
-import { requestParsedSummary } from '../utils/parsedSummary'
+vi.mock('../utils/parsedSummary', async original => {
+  const actual = await original<typeof import('../utils/parsedSummary')>()
+  return { ...actual, parsedSummaryFingerprint: vi.fn(actual.parsedSummaryFingerprint), requestParsedSummary: vi.fn() }
+})
+import { parsedSummaryFingerprint, requestParsedSummary } from '../utils/parsedSummary'
 import { useVisualSummaryStore } from '../stores/visualSummary'
 const input = { kind: 'paper' as const, sourceId: 'p', title: 'paper', sourceHash: 'hash', parserKey: 'parser',
   document: { version: 1 as const, warnings: [], items: [{ id: 'text-1', kind: 'text' as const, text: 'Full source', caption: '', pages: [0], regions: [], images: [] }] } }
@@ -27,6 +31,17 @@ describe('parsed material summaries', () => {
     expect(window.db.documentSummary.parse).toHaveBeenCalledWith('paper', 'p')
     expect(requestParsedSummary).not.toHaveBeenCalled()
     expect(store.states['paper:p'].preparing).toBe(false)
+  })
+  it('refuses the retired web path without touching document summary persistence', async () => {
+    const store = useVisualSummaryStore()
+    const webInput = { ...input, kind: 'web' as const, sourceId: 'page-1' }
+
+    await expect(store.generate(webInput, profile)).rejects.toThrow('独立的网页摘要')
+
+    expect(window.db.documentSummary.get).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.save).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
+    expect(requestParsedSummary).not.toHaveBeenCalled()
   })
   it('regenerates after model changes but does not need to reparse', async () => {
     const store = useVisualSummaryStore()
@@ -116,4 +131,18 @@ describe('parsed material summaries', () => {
     const reports = vi.mocked(window.db.documentSummary.save).mock.calls.filter(([row]) => row.slot === 'report')
     expect(reports.map(([row]) => row.sourceHash)).toEqual(['new'])
   })
+})
+
+it('keeps request admission ordered when the first fingerprint is slower', async () => {
+  let finish!: (value: string) => void
+  vi.mocked(parsedSummaryFingerprint).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    .mockResolvedValueOnce('second-fingerprint')
+  const store = useVisualSummaryStore()
+  const first = store.generate(input, { ...profile, model: 'first' })
+  const second = store.generate(input, { ...profile, model: 'second' })
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  await flushPromises()
+  finish('first-fingerprint')
+  await Promise.all([first, second])
+  expect(vi.mocked(requestParsedSummary).mock.calls.map(([, selected]) => selected.model)).toEqual(['first', 'second'])
 })

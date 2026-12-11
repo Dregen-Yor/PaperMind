@@ -122,7 +122,7 @@ export function buildEvidenceChunks(document: ParsedDocument, maxChars = INPUT_C
   return chunks
 }
 
-export function materializeAbstract(raw: string, document: ParsedDocument, paperId: string) {
+export function materializeAbstract(raw: string, document: ParsedDocument, documentId: string) {
   const eligibleItems = abstractEvidenceItems(document)
   const byId = new Map(eligibleItems.map(item => [item.id, item]))
   const sentenceById = new Map<string, { item: DocumentItem; text: string; label: string; start: number; end: number }>()
@@ -163,17 +163,17 @@ export function materializeAbstract(raw: string, document: ParsedDocument, paper
       : item.kind === 'formula' ? `式${item.id.split('-')[1]}`
       : item.kind === 'heading' ? `节${item.id.split('-')[1]}` : '')
     if (!label) return ''
-    const unitKey = `${paperId}:${item.id}:${sentence?.label ?? ''}:${page}:${endPage}`
+    const unitKey = `${documentId}:${item.id}:${sentence?.label ?? ''}:${page}:${endPage}`
     if (seenInParagraph.has(unitKey)) return ''
     seenInParagraph.add(unitKey)
-    sources.set(`${paperId}:${page}:${endPage}`, { label, paperId, startPage: page, endPage })
+    sources.set(`${documentId}:${page}:${endPage}`, { label, documentId, startPage: page, endPage })
     regions = range ? [] : regions.filter(region => region.page === page)
     const region: EvidenceRegion | undefined = regions.length ? {
       x: Math.min(...regions.map(r => r.x)), y: Math.min(...regions.map(r => r.y)),
       width: Math.max(...regions.map(r => r.x + r.width)) - Math.min(...regions.map(r => r.x)),
       height: Math.max(...regions.map(r => r.y + r.height)) - Math.min(...regions.map(r => r.y)),
     } : undefined
-    const href = evidenceHref(paperId, page, region, quote, endPage)
+    const href = evidenceHref(documentId, page, region, quote, endPage)
     approved.add(href)
     return `[${label}${range ? `（p${page + 1}–${endPage + 1}）` : ''}](${href})`
   }
@@ -243,7 +243,7 @@ export function materializeAbstract(raw: string, document: ParsedDocument, paper
   return { content: content.trim(), sources: [...sources.values()] }
 }
 
-export async function generateDoclingAbstract(document: ParsedDocument, paperId: string, title: string, llm: AbstractLLM, onStage: (label: string) => void = () => {}, previous = '', checkpoint?: AbstractCheckpointStore) {
+export async function generateDoclingAbstract(document: ParsedDocument, documentId: string, title: string, llm: AbstractLLM, onStage: (label: string) => void = () => {}, previous = '', checkpoint?: AbstractCheckpointStore) {
   const budget = previous ? 9_000 : INPUT_CHARS
   let notes = buildEvidenceChunks(document, budget)
   const ask = async (instruction: string, text: string, label: string): Promise<Completion> => {
@@ -321,7 +321,7 @@ export async function generateDoclingAbstract(document: ParsedDocument, paperId:
       await checkpoint?.save('batch', index, result.content)
       parts.push(`## 第 ${index + 1} 部分\n\n${result.content}`)
     }
-    return { ...materializeAbstract(parts.join('\n\n---\n\n'), document, paperId), truncated: false }
+    return { ...materializeAbstract(parts.join('\n\n---\n\n'), document, documentId), truncated: false }
   }
   for (let round = 0; notes.join('\n\n').length > budget; round++) {
     if (round >= 6) return generateBatched()
@@ -346,5 +346,5 @@ export async function generateDoclingAbstract(document: ParsedDocument, paperId:
   }
   const result = await askReadableSummary(`论文标题：${title}\n${previous ? '从上一条解读的中断处继续，不重复已输出内容。上一条末尾：\n' + previous.slice(-9000) : '生成可直接阅读的完整中文论文摘要，重点说明方法和实验趋势，避免密集数字。'}\n以下是原文证据或其提炼：`, notes.join('\n\n'), previous ? '正在继续图文解读…' : '正在生成论文摘要…')
   if (!result.content.trim()) throw new Error('当前对话模型未返回有效论文解读')
-  return { ...materializeAbstract(result.content, document, paperId), truncated: result.truncated }
+  return { ...materializeAbstract(result.content, document, documentId), truncated: result.truncated }
 }

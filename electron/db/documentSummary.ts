@@ -48,13 +48,13 @@ export interface DocumentSummaryBackup {
   assets: Array<{ id: string; kind: SummarySourceKind; sourceId: string; data: string }>
 }
 
-export function validateDocumentSummaryBackup(value: unknown, paperIds?: Set<string>, snapshotIds?: Set<string>): asserts value is DocumentSummaryBackup | undefined {
+export function validateDocumentSummaryBackup(value: unknown, documentIds?: Set<string>, snapshotIds?: Set<string>): asserts value is DocumentSummaryBackup | undefined {
   if (value === undefined) return
   const backup = value as DocumentSummaryBackup | null
   if (!backup || !Array.isArray(backup.records) || !Array.isArray(backup.assets)) throw new Error('摘要备份格式无效')
   const exists = (kind: SummarySourceKind, sourceId: string) => {
     source(kind, sourceId)
-    const ids = kind === 'paper' ? paperIds : snapshotIds
+    const ids = kind === 'paper' ? documentIds : snapshotIds
     if (ids && !ids.has(sourceId)) throw new Error('摘要备份来源不存在')
   }
   const records = new Set<string>()
@@ -94,36 +94,42 @@ export function validateDocumentSummaryBackup(value: unknown, paperIds?: Set<str
 }
 
 export function createDocumentSummaryRepository(db: Database.Database) {
+  // Temporary PDF API façade; persisted ownership uses the document domain.
+  const storedKind = (kind: SummarySourceKind) => {
+    if (kind !== 'paper') throw new Error('网页摘要不再属于文档摘要缓存')
+    return 'document'
+  }
+  const publicKind = (kind: string): SummarySourceKind => kind === 'document' ? 'paper' : kind as SummarySourceKind
   const checkOwner = (kind: SummarySourceKind, sourceId: string) => {
     source(kind, sourceId)
-    const table = kind === 'paper' ? 'papers' : 'web_snapshots'
-    if (!db.prepare(`SELECT 1 FROM ${table} WHERE id=?`).get(sourceId)) throw new Error('摘要来源已不存在')
+    if (kind !== 'paper') throw new Error('网页摘要不再属于文档摘要缓存')
+    if (!db.prepare('SELECT 1 FROM documents WHERE id=?').get(sourceId)) throw new Error('摘要来源已不存在')
   }
   const get = (kind: SummarySourceKind, sourceId: string, slot: SummaryRecordSlot): DocumentSummaryRecord | null => {
     source(kind, sourceId)
     if (!slots.includes(slot)) throw new Error('摘要缓存类型无效')
     const row = db.prepare(`SELECT kind, source_id AS sourceId, slot, source_hash AS sourceHash,
       payload, updated_at AS updatedAt FROM document_summary_records WHERE kind=? AND source_id=? AND slot=?`)
-      .get(kind, sourceId, slot) as DocumentSummaryRecord | undefined
-    return row ?? null
+      .get(storedKind(kind), sourceId, slot) as DocumentSummaryRecord | undefined
+    return row ? { ...row, kind: publicKind(row.kind) } : null
   }
   const save = (record: DocumentSummaryWrite): DocumentSummaryRecord => {
     validateRecord(record)
     checkOwner(record.kind, record.sourceId)
     const updatedAt = Date.now()
-    db.prepare(`INSERT INTO document_summary_records(kind,source_id,slot,source_hash,payload,updated_at,paper_id,snapshot_id)
-      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(kind,source_id,slot) DO UPDATE SET
+    db.prepare(`INSERT INTO document_summary_records(kind,source_id,slot,source_hash,payload,updated_at,document_id)
+      VALUES (?,?,?,?,?,?,?) ON CONFLICT(kind,source_id,slot) DO UPDATE SET
       source_hash=excluded.source_hash,payload=excluded.payload,updated_at=excluded.updated_at`)
-      .run(record.kind, record.sourceId, record.slot, record.sourceHash, record.payload, updatedAt,
-        record.kind === 'paper' ? record.sourceId : null, record.kind === 'web' ? record.sourceId : null)
+      .run(storedKind(record.kind), record.sourceId, record.slot, record.sourceHash, record.payload, updatedAt,
+        record.sourceId)
     return { ...record, updatedAt }
   }
   const saveAsset = (kind: SummarySourceKind, sourceId: string, data: string): string => {
     checkOwner(kind, sourceId)
     const { mime, bytes } = decodeImage(data)
     const id = assetIdentity(kind, sourceId, data)
-    db.prepare(`INSERT OR IGNORE INTO document_summary_assets(id,kind,source_id,mime,bytes,paper_id,snapshot_id)
-      VALUES (?,?,?,?,?,?,?)`).run(id, kind, sourceId, mime, bytes, kind === 'paper' ? sourceId : null, kind === 'web' ? sourceId : null)
+    db.prepare(`INSERT OR IGNORE INTO document_summary_assets(id,kind,source_id,mime,bytes,document_id)
+      VALUES (?,?,?,?,?,?)`).run(id, storedKind(kind), sourceId, mime, bytes, sourceId)
     return id
   }
   const readAsset = (id: string): string | null => {
@@ -133,11 +139,11 @@ export function createDocumentSummaryRepository(db: Database.Database) {
     return `data:${row.mime};base64,${row.bytes.toString('base64')}`
   }
   const exportBackup = (): DocumentSummaryBackup => ({
-    records: db.prepare(`SELECT kind,source_id AS sourceId,slot,source_hash AS sourceHash,payload,updated_at AS updatedAt
-      FROM document_summary_records`).all() as DocumentSummaryRecord[],
+    records: (db.prepare(`SELECT kind,source_id AS sourceId,slot,source_hash AS sourceHash,payload,updated_at AS updatedAt
+      FROM document_summary_records`).all() as DocumentSummaryRecord[]).map(row => ({ ...row, kind: publicKind(row.kind) })),
     assets: (db.prepare('SELECT id,kind,source_id AS sourceId,mime,bytes FROM document_summary_assets').all() as
       Array<{ id: string; kind: SummarySourceKind; sourceId: string; mime: string; bytes: Buffer }>).map(({ id, kind, sourceId, mime, bytes }) =>
-      ({ id, kind, sourceId, data: `data:${mime};base64,${bytes.toString('base64')}` })),
+      ({ id, kind: publicKind(kind), sourceId, data: `data:${mime};base64,${bytes.toString('base64')}` })),
   })
   const importBackup = (value: unknown) => {
     validateDocumentSummaryBackup(value)
@@ -147,7 +153,7 @@ export function createDocumentSummaryRepository(db: Database.Database) {
       for (const record of value.records) {
         save(record)
         db.prepare('UPDATE document_summary_records SET updated_at=? WHERE kind=? AND source_id=? AND slot=?')
-          .run(record.updatedAt, record.kind, record.sourceId, record.slot)
+          .run(record.updatedAt, storedKind(record.kind), record.sourceId, record.slot)
       }
     })()
   }

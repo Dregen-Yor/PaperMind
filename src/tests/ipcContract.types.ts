@@ -1,22 +1,55 @@
-import type { DbApi, IpcArgs, IpcResult, TypedInvoke } from '../types/ipcContract'
+import type { DbApi, IpcArgs, IpcChannel, IpcResult, TypedInvoke } from '../types/ipcContract'
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false
 type Assert<T extends true> = T
 
-type PaperCreateArgs = Assert<Equal<IpcArgs<'paper:create'>, Parameters<DbApi['paper']['create']>>>
-type PaperListResult = Assert<Equal<IpcResult<'paper:list'>, Awaited<ReturnType<DbApi['paper']['list']>>>>
+type DocumentUpdateArgs = Assert<Equal<IpcArgs<'document:update'>, Parameters<DbApi['document']['update']>>>
+type DocumentListResult = Assert<Equal<IpcResult<'document:list'>, Awaited<ReturnType<DbApi['document']['list']>>>>
+// No document DTO carries a filesystem path, and no paper storage channel remains.
+type DocumentHasNoPath = Assert<Equal<'filePath' extends keyof NonNullable<IpcResult<'document:get'>> ? true : false, false>>
+type NoPaperChannel = Assert<Equal<Extract<IpcChannel, `paper:${string}`>, never>>
+type NoPaperNamespace = Assert<Equal<'paper' extends keyof DbApi ? true : false, false>>
+type LivePreviewChannels = Assert<Equal<
+  Extract<IpcChannel, 'preview:readCurrentSource' | 'preview:prepareSummary'>,
+  'preview:readCurrentSource' | 'preview:prepareSummary'
+>>
+type WebSummaryChannels = Assert<Equal<
+  Extract<IpcChannel, `webSummary:${string}`>,
+  'webSummary:listByPage' | 'webSummary:get' | 'webSummary:start' | 'webSummary:complete'
+    | 'webSummary:fail' | 'webSummary:cancel' | 'webSummary:remove' | 'webSummary:readAsset'
+>>
+type NoSnapshotChannels = Assert<Equal<Extract<IpcChannel,
+  'preview:openAndCapture' | 'preview:showCached' | 'preview:captureSnapshot' | 'preview:summaryPdf'
+  | 'webQa:archive' | 'webQa:getPreview' | 'webQa:findAppearance' | 'webQa:getSnapshot'>, never>>
 
 declare const invoke: TypedInvoke
 
 function compileOnly() {
-  // @ts-expect-error A paper object is required, not an arbitrary string.
-  invoke('paper:create', 'paper-1')
+  invoke('document:update', 'id', { title: 'Title', status: 'reading' })
+  invoke('preview:readCurrentSource', { finalUrl: 'https://example.org/', navigationGeneration: 1, pageId: 'page-1', entryUrl: 'https://example.org' })
+  invoke('webSummary:listByPage', 'page-1')
+  // @ts-expect-error Source identity is immutable through document metadata updates.
+  invoke('document:update', 'id', { sourceHash: 'hash' })
+  // @ts-expect-error Imports go through the native picker; the renderer cannot supply bytes.
+  invoke('document:selectAndImport', 'default', 'JVBERi0=')
+  // @ts-expect-error The paper storage channels were removed with the paper domain.
+  invoke('paper:create', { id: 'paper-1' })
   // @ts-expect-error Channel names are part of the shared contract.
-  invoke('paper:missing')
+  invoke('document:missing')
+  // @ts-expect-error Snapshot capture channels are not part of the live preview contract.
+  invoke('preview:captureSnapshot')
+  // @ts-expect-error Snapshot-owned web repositories were removed.
+  invoke('webQa:getSnapshot', 'snapshot-1')
   // @ts-expect-error The backup import takes exactly one value.
   invoke('data:import')
 }
 
-void (null as unknown as PaperCreateArgs)
-void (null as unknown as PaperListResult)
+void (null as unknown as DocumentUpdateArgs)
+void (null as unknown as DocumentListResult)
+void (null as unknown as DocumentHasNoPath)
+void (null as unknown as NoPaperChannel)
+void (null as unknown as NoPaperNamespace)
+void (null as unknown as LivePreviewChannels)
+void (null as unknown as WebSummaryChannels)
+void (null as unknown as NoSnapshotChannels)
 void compileOnly

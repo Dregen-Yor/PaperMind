@@ -20,7 +20,7 @@ export function mergeSegments(segments: HighlightSegment[]): HighlightSegment[] 
 
 export interface FragmentRow {
   id: string
-  paperId: string
+  documentId: string
   pageNum: number
   text: string
   startOffset: number
@@ -68,7 +68,7 @@ function mergeCluster(
 export function planFragmentMerge(rows: FragmentRow[]): FragmentMergePlan {
   const groups = new Map<string, FragmentRow[]>()
   for (const row of rows) {
-    const key = `${row.paperId}|${row.pageNum}|${row.text}`
+    const key = `${row.documentId}|${row.pageNum}|${row.text}`
     const list = groups.get(key)
     if (list) list.push(row)
     else groups.set(key, [row])

@@ -17,7 +17,7 @@ import type { PaperAbstractReport } from '../utils/paperAbstract'
 const db = () => (globalThis as any).mockDb
 const response = (content: string) => ({ ok: true, json: async () => ({ choices: [{ message: { content }, finish_reason: 'stop' }] }) })
 const denied = () => ({ ok: false, status: 401, text: async () => 'Invalid credential' })
-const report = (content: string, truncated = false): PaperAbstractReport => ({ paperId: 'paper', content, truncated, sources: [], updatedAt: 1 })
+const report = (content: string, truncated = false): PaperAbstractReport => ({ documentId: 'paper', content, truncated, sources: [], updatedAt: 1 })
 const requests: Array<{ resolve: (value: unknown) => void; signal: AbortSignal }> = []
 const tasks: Array<Promise<unknown>> = []
 let reports: Map<string, PaperAbstractReport>
@@ -27,7 +27,7 @@ beforeEach(() => {
   requests.length = 0
   tasks.length = 0
   reports = new Map()
-  db().paper.readFile.mockResolvedValue('YQ==')
+  db().document.readPdfSource.mockResolvedValue('YQ==')
   db().documentSummary.get.mockReset().mockImplementation(async (_kind: string, _id: string, slot: string) => slot === 'materials' ? {
     sourceHash: 'visual-test-hash', payload: JSON.stringify({ version: 1, sourceHash: 'visual-test-hash', protocol: 'visual-materials-v2-padded-crops', items: [], coveredPages: [0], usage: [] }),
   } : null)
@@ -39,11 +39,11 @@ beforeEach(() => {
   db().settings.get.mockResolvedValue(null)
   db().chat.listConversations.mockResolvedValue([])
   db().index.list.mockResolvedValue([])
-  db().paper.get.mockImplementation(async (id: string) => ({ id, title: id }))
+  db().document.get.mockImplementation(async (id: string) => ({ id, type: 'pdf', knowledgeBaseId: 'default', title: id, creators: [], description: '', year: 0, tags: [], status: 'unread', sourceName: `${id}.pdf`, sourceHash: 'a'.repeat(64), sourceSize: 3, addedAt: 0, updatedAt: 0 }))
   db().paperAbstract.get.mockReset().mockImplementation(async (id: string) => reports.get(id) ?? null)
   db().paperAbstract.save.mockReset().mockImplementation(async (input: Omit<PaperAbstractReport, 'updatedAt'>) => {
     const saved = { ...input, updatedAt: 2 }
-    reports.set(saved.paperId, saved)
+    reports.set(saved.documentId, saved)
     return saved
   })
   db().abstractCheckpoint.get.mockReset().mockResolvedValue(null)
@@ -74,7 +74,7 @@ async function openPanel() {
   await store.updateProfile(store.chatProfileId, { apiKey: 'test', model: 'summary-model' })
   const generate = vi.spyOn(store, 'generatePaperAbstract')
   const router = createRouter({ history: createMemoryHistory(), routes: [
-    { path: '/paper/:paperId', component: PaperAbstractPanel, props: true },
+    { path: '/paper/:documentId', component: PaperAbstractPanel, props: true },
     { path: '/other', component: { template: '<p>Other feature</p>' } },
   ] })
   await router.push('/paper/paper')

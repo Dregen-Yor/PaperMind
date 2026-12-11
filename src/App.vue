@@ -20,7 +20,7 @@
         >
           <el-icon aria-hidden="true"><component :is="item.icon" /></el-icon>
           <span class="nav-label">{{ item.label }}</span>
-          <span v-if="item.path === '/library' && paperStore.papers.length" class="nav-count tabular-nums">{{ paperStore.papers.length }}</span>
+          <span v-if="item.path === '/library' && documentStore.documents.length" class="nav-count tabular-nums">{{ documentStore.documents.length }}</span>
         </router-link>
       </nav>
 
@@ -31,10 +31,10 @@
           :key="paper.id"
           :to="'/library/' + paper.id"
           class="reading-link"
-          :title="paper.title || paper.fileName"
+          :title="paper.title || paper.sourceName"
         >
           <el-icon aria-hidden="true"><Document /></el-icon>
-          <span>{{ paper.title || paper.fileName }}</span>
+          <span>{{ paper.title || paper.sourceName }}</span>
         </router-link>
       </div>
 
@@ -64,20 +64,20 @@
 import { computed, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import { Collection, ChatDotRound, Document, Link, Setting, Star } from '@element-plus/icons-vue'
-import { usePaperStore } from './stores/paper'
+import { useDocumentStore } from './stores/document'
 import { useChatStore } from './stores/chat'
 
 const paperMindMark = new URL('../assets/brand/papermind-mark.svg', import.meta.url).href
 const paperMindWordmark = new URL('../assets/brand/papermind-wordmark.svg', import.meta.url).href
 
-const paperStore = usePaperStore()
+const documentStore = useDocumentStore()
 const chatStore = useChatStore()
 const route = useRoute()
 const isReading = computed(() => route.path.startsWith('/library/') || route.path === '/web-preview' || route.path === '/reading-map')
-const readingPapers = computed(() => paperStore.papers.filter(paper => paper.status === 'reading').slice(0, 4))
+const readingPapers = computed(() => documentStore.pdfDocuments.filter(paper => paper.status === 'reading').slice(0, 4))
 
 onMounted(async () => {
-  await Promise.all([paperStore.init(), chatStore.init()])
+  await Promise.all([documentStore.init(), chatStore.init()])
 })
 
 const navItems = [

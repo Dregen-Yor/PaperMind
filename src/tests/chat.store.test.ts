@@ -39,8 +39,8 @@ const sse = (chunks: string[], finishReason = 'stop') => {
 }
 describe('useChatStore', () => {
   beforeEach(() => {
-    vi.mocked(window.db.paper.readFile).mockResolvedValue('PDF')
-    vi.mocked(window.db.paper.list).mockResolvedValue([])
+    vi.mocked(window.db.document.readPdfSource).mockResolvedValue('PDF')
+    vi.mocked(window.db.document.list).mockResolvedValue([])
     setActivePinia(createPinia())
     ;(globalThis as any).mockDb.chat.listConversations.mockResolvedValue([])
     ;(globalThis as any).mockDb.settings.get.mockResolvedValue(null)
@@ -54,17 +54,6 @@ describe('useChatStore', () => {
     expect(store.profiles).toHaveLength(1)
     expect(store.chatProfile.provider).toBe('openai')
     expect(store.loaded).toBe(true)
-  })
-
-  it('migrates legacy Docling settings and persists only normalized credentials', async () => {
-    ;(globalThis as any).mockDb.settings.get.mockImplementation((key: string) => Promise.resolve(key === 'docling_config'
-      ? { apiKey: ' key ', baseUrl: 'http://127.0.0.1:5001', timeoutSeconds: 600, ocr: false, formula: false }
-      : null))
-    const store = useChatStore()
-    await store.init()
-    expect(store.doclingCredentials).toEqual({ apiKey: 'key' })
-    await store.setDoclingCredentials({ apiKey: ' new-key ' })
-    expect((globalThis as any).mockDb.settings.set).toHaveBeenCalledWith('docling_config', { apiKey: 'new-key' })
   })
 
   it('init restores saved profiles list', async () => {
@@ -91,7 +80,7 @@ describe('useChatStore', () => {
     const conv = await store.newConversation('Test', ['p1'])
     expect(store.conversations).toHaveLength(1)
     expect(conv.title).toBe('Test')
-    expect(conv.paperIds).toEqual(['p1'])
+    expect(conv.documentIds).toEqual(['p1'])
     expect(conv.messages).toHaveLength(0)
   })
 
@@ -240,9 +229,9 @@ describe('useChatStore', () => {
 
   it('/abstract summarizes parsed materials with one current-model request', async () => {
     vi.mocked(window.db.docling.convert).mockClear()
-    vi.mocked(window.db.paper.get).mockResolvedValue({
-      id: 'paper-1', title: 'Attention Is All You Need', authors: [], abstract: '', year: 2017,
-      tags: [], status: 'unread', fileName: 'paper.pdf', fileHash: '', addedAt: 1, knowledgeBaseId: 'default',
+    vi.mocked(window.db.document.get).mockResolvedValue({
+      id: 'paper-1', type: 'pdf', title: 'Attention Is All You Need', creators: [], description: '', year: 2017,
+      tags: [], status: 'unread', sourceName: 'paper.pdf', sourceHash: '', sourceSize: 3, addedAt: 1, updatedAt: 1, knowledgeBaseId: 'default',
     })
     vi.mocked(window.db.documentSummary.parse).mockResolvedValue({ kind: 'paper', sourceId: 'paper-1', title: 'Attention Is All You Need', sourceHash: 'hash', parserKey: 'docling-v1', document: { version: 1, warnings: [], items: [{ id: 'text-1', kind: 'text', text: 'The transformer uses attention.', caption: '', pages: [0], regions: [], images: [] }] } })
     global.fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ choices: [{ message: { content: 'A transformer paper summary.' }, finish_reason: 'stop' }] }) })
@@ -251,7 +240,7 @@ describe('useChatStore', () => {
     await store.updateProfile(store.chatProfile.id, { apiKey: 'test-key', model: 'deepseek-flash' })
     const conv = await store.newConversation('Summary', ['paper-1'])
     expect(await store.sendMessage(conv.id, '/abstract')).toBe('A transformer paper summary.')
-    expect(conv.messages[1].sources).toEqual([{ label: 'Attention Is All You Need', paperId: 'paper-1' }])
+    expect(conv.messages[1].sources).toEqual([{ label: 'Attention Is All You Need', documentId: 'paper-1' }])
     expect(global.fetch).toHaveBeenCalledTimes(1)
     expect(window.db.documentSummary.parse).toHaveBeenCalledWith('paper', 'paper-1')
     expect(vi.mocked(global.fetch).mock.calls[0][0]).toContain('/chat/completions')

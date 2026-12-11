@@ -1,7 +1,5 @@
 import rawConfig from '../../config/docling-service.json'
-import type { DoclingCredentials, OfficialDoclingConfig } from '../types/doclingConfig'
-
-export const DOCLING_SETTINGS_KEY = 'docling_config'
+import type { OfficialDoclingConfig } from '../types/doclingConfig'
 
 type JsonObject = Record<string, unknown>
 
@@ -121,21 +119,6 @@ function deepFreeze<T>(value: T): T {
     Object.freeze(value)
   }
   return value
-}
-
-export function normalizeDoclingCredentials(value: unknown): DoclingCredentials {
-  if (value === null || value === undefined) return { apiKey: '' }
-  const credentials = object(value, 'Docling 凭据')
-  if (credentials.apiKey === undefined) return { apiKey: '' }
-  if (typeof credentials.apiKey !== 'string') throw new Error('Docling API Key 必须是字符串')
-  return { apiKey: credentials.apiKey.trim() }
-}
-
-export function parseDoclingCredentials(value: unknown): DoclingCredentials {
-  const credentials = object(value, 'Docling 凭据')
-  exactKeys(credentials, ['apiKey'], 'Docling 凭据')
-  if (typeof credentials.apiKey !== 'string') throw new Error('Docling API Key 必须是字符串')
-  return { apiKey: credentials.apiKey.trim() }
 }
 
 export function parseOfficialDoclingConfig(value: unknown): Readonly<OfficialDoclingConfig> {

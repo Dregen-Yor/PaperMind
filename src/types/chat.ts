@@ -23,7 +23,8 @@ export interface Message {
 export interface Conversation {
   id: string
   title: string
-  paperIds: string[]
+  /** PDF documents this conversation can retrieve from. */
+  documentIds: string[]
   messages: Message[]
   createdAt: number
 }

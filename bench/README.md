@@ -33,7 +33,7 @@ npm run bench:product -- --task summary --pdf /path/paper.pdf --docling-official
 
 `BENCH_EMBEDDER_REVISION` 必须是不可变的 40 位 commit SHA；模型固定为产品的 `Xenova/bge-small-en-v1.5` / q8，Node 使用本地文件、ONNX backend。应用默认 revision 为 `main`、运行于浏览器 WASM；必须自行核对两侧实际权重，不能仅因模型名称相同就声称运行环境完全等价。`BENCH_LLM_REVISION` 是操作者声明的部署版本，入口不远程证明其真实性。summary-only 不加载向量模型。
 
-输入 Docling JSON 使用 `{ "sourceSha256": "原始PDF字节SHA-256", "document": ... }` 封装；document 可以是原始 DoclingDocument 或应用的 version=1 归一化文档。入口校验声明的 hash 与当前 PDF 字节完全一致，记录输入 JSON 内容 hash；声明绑定本身不证明解析质量。`--docling-official` 与 `--docling-json` 互斥；远程转换复用 `electron/doclingClient.convertPdf`，固定使用官方 HTTPS 地址、60 秒上限以及项目维护的 OCR/公式/表格配置。服务 key 从 `BENCH_DOCLING_API_KEY` 读取，结果不含 key。
+输入 Docling JSON 使用 `{ "sourceSha256": "原始PDF字节SHA-256", "document": ... }` 封装；document 可以是原始 DoclingDocument 或应用的 version=1 归一化文档。入口校验声明的 hash 与当前 PDF 字节完全一致，记录输入 JSON 内容 hash；声明绑定本身不证明解析质量。`--docling-official` 与 `--docling-json` 互斥；远程转换复用 `electron/doclingClient.convertPdf`，固定使用官方 HTTPS 地址、认证、60 秒上限以及项目维护的 OCR/公式/表格配置，不接受 benchmark 侧凭据。
 
 可用 `--extracted-json FILE` 显式从已提取阶段进入，封装为 `{ "sourceSha256": "...", "document": { "pages": [...], "layoutLines": [...], "outline": [...] } }`；结果将标 `provided-extracted-document`，不将该次输入说成 PDF 解析测量。正常 `--pdf` 入口使用真实共享 PDF.js 提取，安装目录内 worker/fonts 由 Node 适配器解析。
 

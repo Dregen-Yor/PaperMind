@@ -2,6 +2,25 @@
 import { vi } from 'vitest'
 
 const mockDb = {
+  document: {
+    list: vi.fn().mockResolvedValue([]),
+    get: vi.fn().mockImplementation(id => Promise.resolve({
+      id, type: 'pdf', knowledgeBaseId: 'default', title: id, creators: [], description: '', year: 0, tags: [], status: 'unread',
+      sourceName: `${id}.pdf`, sourceHash: 'a'.repeat(64), sourceSize: 3, addedAt: 0, updatedAt: 0,
+    })),
+    update: vi.fn().mockImplementation((id, patch) => Promise.resolve({
+      id, type: 'pdf', knowledgeBaseId: 'default', title: id, creators: [], description: '', year: 0, tags: [], status: 'unread',
+      sourceName: `${id}.pdf`, sourceHash: 'a'.repeat(64), sourceSize: 3, addedAt: 0, updatedAt: 0, ...patch,
+    })),
+    selectAndImport: vi.fn().mockResolvedValue([]),
+    remove: vi.fn().mockResolvedValue(undefined),
+    sourceUrl: vi.fn().mockResolvedValue(null),
+    readPdfSource: vi.fn().mockResolvedValue(null),
+    resources: vi.fn().mockResolvedValue([]),
+    repair: vi.fn().mockResolvedValue(null),
+    openSource: vi.fn().mockResolvedValue(undefined),
+    openExternalUrl: vi.fn().mockResolvedValue(undefined),
+  },
   documentSummary: {
     parse: vi.fn().mockRejectedValue(new Error('未配置摘要解析结果')),
     get: vi.fn().mockResolvedValue(null),
@@ -10,7 +29,9 @@ const mockDb = {
     readAsset: vi.fn().mockResolvedValue(null),
   },
   webQa: {
+    upsertPage: vi.fn().mockRejectedValue(new Error('未配置网页打开测试结果')),
     listPages: vi.fn().mockResolvedValue([]),
+    getPage: vi.fn().mockResolvedValue(null),
     archive: vi.fn().mockRejectedValue(new Error('未配置网页归档测试结果')),
     getPreview: vi.fn().mockResolvedValue(null),
     findAppearance: vi.fn().mockResolvedValue(null),
@@ -36,6 +57,16 @@ const mockDb = {
     updateMessage: vi.fn().mockResolvedValue(undefined),
     remove: vi.fn().mockResolvedValue(undefined),
   },
+  webSummary: {
+    listByPage: vi.fn().mockResolvedValue([]),
+    get: vi.fn().mockResolvedValue(null),
+    start: vi.fn().mockRejectedValue(new Error('未配置网页摘要开始结果')),
+    complete: vi.fn().mockRejectedValue(new Error('未配置网页摘要完成结果')),
+    fail: vi.fn().mockRejectedValue(new Error('未配置网页摘要失败结果')),
+    cancel: vi.fn().mockRejectedValue(new Error('未配置网页摘要取消结果')),
+    remove: vi.fn().mockResolvedValue(undefined),
+    readAsset: vi.fn().mockResolvedValue(null),
+  },
   docling: {
     convert: vi.fn().mockRejectedValue(new Error('未配置测试解析结果')),
     save: vi.fn().mockImplementation((_id, record) => Promise.resolve(record)),
@@ -55,16 +86,6 @@ const mockDb = {
     create: vi.fn().mockImplementation(kb => Promise.resolve(kb)),
     remove: vi.fn().mockResolvedValue(undefined),
   },
-  paper: {
-    list: vi.fn().mockResolvedValue([]),
-    get: vi.fn().mockResolvedValue(null),
-    create: vi.fn().mockImplementation(p => Promise.resolve(p)),
-    update: vi.fn().mockResolvedValue(undefined),
-    remove: vi.fn().mockResolvedValue(undefined),
-    readFile: vi.fn().mockResolvedValue(null),
-    contentUrl: vi.fn().mockResolvedValue(null),
-    restoreFile: vi.fn().mockResolvedValue(undefined),
-  },
   chat: {
     listConversations: vi.fn().mockResolvedValue([]),
     createConversation: vi.fn().mockImplementation(c => Promise.resolve({ ...c, messages: [] })),
@@ -74,7 +95,7 @@ const mockDb = {
     updateMessage: vi.fn().mockResolvedValue(undefined),
   },
   highlight: {
-    listByPaper: vi.fn().mockResolvedValue([]),
+    listByDocument: vi.fn().mockResolvedValue([]),
     create: vi.fn().mockImplementation(h => Promise.resolve(h)),
     remove: vi.fn().mockResolvedValue(undefined),
     update: vi.fn().mockResolvedValue(undefined),
@@ -105,3 +126,15 @@ const mockDb = {
 Object.defineProperty(globalThis, 'window', { value: globalThis, writable: true })
 ;(globalThis as any).window.db = mockDb
 ;(globalThis as any).mockDb = mockDb
+;(globalThis as any).window.preview = {
+  open: vi.fn().mockRejectedValue(new Error('未配置网页打开结果')),
+  setBounds: vi.fn().mockResolvedValue(undefined),
+  back: vi.fn().mockResolvedValue(undefined),
+  forward: vi.fn().mockResolvedValue(undefined),
+  reload: vi.fn().mockResolvedValue(undefined),
+  close: vi.fn().mockResolvedValue(undefined),
+  openExternal: vi.fn().mockResolvedValue(undefined),
+  readCurrentSource: vi.fn().mockRejectedValue(new Error('未配置实时网页来源')),
+  prepareSummary: vi.fn().mockRejectedValue(new Error('未配置实时网页摘要材料')),
+  onState: vi.fn(() => () => {}),
+}

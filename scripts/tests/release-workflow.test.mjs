@@ -4,6 +4,15 @@ import { readFileSync } from 'node:fs'
 
 const workflow = readFileSync('.github/workflows/release.yml', 'utf8')
 
+function assertExactGateOrder(source) {
+  const bootstrap = source.indexOf('npm install --global npm@10.9.4 --ignore-scripts')
+  const exact = source.indexOf('npm run verify:toolchain:exact')
+  const install = source.indexOf('run: npm ci')
+  assert.ok(bootstrap >= 0)
+  assert.ok(exact > bootstrap)
+  assert.ok(install > exact)
+}
+
 test('release builds all four targets on their native runners', () => {
   const expected = [
     ['ubuntu-22.04', '--linux --x64'],
@@ -20,6 +29,7 @@ test('release builds all four targets on their native runners', () => {
 test('every release matrix entry uses the reproducible install and source build contract', () => {
   for (const command of [
     'npm install --global npm@10.9.4 --ignore-scripts',
+    'npm run verify:toolchain:exact',
     'npm ci',
     'npm run verify:install',
     'git diff --exit-code -- package.json package-lock.json .npmrc',
@@ -27,6 +37,12 @@ test('every release matrix entry uses the reproducible install and source build 
     'npm exec electron-builder -- ${{ matrix.eb_args }}',
   ]) assert.ok(workflow.includes(command), command)
   assert.doesNotMatch(workflow, /python3 make g\+\+|npm ci --ignore-scripts|--omit=optional/)
+  assertExactGateOrder(workflow)
+
+  const reordered = workflow
+    .replace('          npm run verify:toolchain:exact\n', '')
+    .replace('        run: npm ci', '        run: npm ci\n          npm run verify:toolchain:exact')
+  assert.throws(() => assertExactGateOrder(reordered))
 })
 
 test('release artifacts include per-file and aggregate SHA-256 checksums', () => {

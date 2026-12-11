@@ -45,7 +45,22 @@ active unified summary request path.
 
 `pdfDocument.ts`, `pdfOutline.ts`, `pdfHighlight.ts`, `pdfEvidence.ts`, and
 `pdfUtils.ts` handle PDF extraction/rendering support and source mapping.
-`readingPosition.ts` persists page/offset to renderer `localStorage`.
+`readingPosition.ts` reads the legacy ID-only PDF position that the PDF
+adapter migrates once.
+
+### Unified document reading
+
+- `documentReader.ts` holds the reader state reducer, generation guard, and
+  the `documentId + sourceHash` position key.
+- `documentValidation.ts` validates document IDs and is shared with Electron.
+- `markdownDocumentResources.ts` creates the document Markdown parser and
+  collects/rewrites image tokens; import and rendering share it.
+- `documentMarkdown.ts` builds the sanitized Markdown model, outline, and
+  text index.
+- `docxRenderPolicy.ts` holds the fixed `docx-preview` options, DOM and CSS
+  sanitization, heading-style lookup, and DOCX outline/text indexing.
+- `documentTextIndex.ts` is the plain-text search shared by flow renderers;
+  `documentUrl.ts` accepts only credential-free HTTPS links.
 
 ### Provider, Markdown, and security
 

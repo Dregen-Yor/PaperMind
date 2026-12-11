@@ -174,7 +174,7 @@ describe('ChatPanel 截断条（#3）', () => {
   afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.restoreAllMocks() })
 
   const truncatedConv = (): Conversation => ({
-    id: 'c1', title: 't', paperIds: [], createdAt: 0,
+    id: 'c1', title: 't', documentIds: [], createdAt: 0,
     messages: [
       { id: 'm1', role: 'user', content: '问题', timestamp: 1 },
       { id: 'm2', role: 'assistant', content: '半截回答', timestamp: 2, truncated: true },

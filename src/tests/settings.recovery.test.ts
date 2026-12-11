@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import ElementPlus, { ElMessageBox } from 'element-plus'
+import ElementPlus from 'element-plus'
 import SettingsView from '../views/SettingsView.vue'
 import { useChatStore } from '../stores/chat'
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({ GlobalWorkerOptions: {} }))
@@ -60,6 +60,17 @@ describe('backup recovery consent and unsaved settings', () => {
     expect(wrapper!.get('[data-test="restore-preview"]').text()).toContain('1 篇缺少 PDF')
     expect(window.db.data.import).not.toHaveBeenCalled()
   })
+  it('previews and submits v2 document backups through the same restore flow', async () => {
+    await setup()
+    const v2 = { version: 2, knowledgeBases: [], documents: [{ id: 'notes', type: 'markdown', sourceData: 'Iw==' }],
+      resources: [], conversations: [], highlights: [], settings: [] }
+    await choose(v2)
+    expect(wrapper!.find('[data-test="restore-preview"]').exists()).toBe(true)
+    expect(window.db.data.import).not.toHaveBeenCalled()
+    await wrapper!.get('[data-test="restore-confirm"]').trigger('click')
+    await flushPromises()
+    expect(window.db.data.import).toHaveBeenCalledWith(v2)
+  })
   it('does not replace data when the user cancels exporting a safety copy', async () => {
     await setup()
     vi.mocked(window.db.data.exportFile).mockResolvedValueOnce({ canceled: true })
@@ -68,24 +79,6 @@ describe('backup recovery consent and unsaved settings', () => {
     await flushPromises()
     expect(window.db.data.import).not.toHaveBeenCalled()
     expect(wrapper!.find('[data-test="restore-preview"]').exists()).toBe(true)
-  })
-  it('blocks navigation with unsaved Docling settings and lets the user keep editing', async () => {
-    const { router } = await setup()
-    await wrapper!.get('[data-test="docling-api-key"] input').setValue('candidate-key')
-    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
-    await router.push('/library')
-    expect(confirm).toHaveBeenCalled()
-    expect(router.currentRoute.value.path).toBe('/settings')
-    expect((wrapper!.get('[data-test="docling-api-key"] input').element as HTMLInputElement).value).toBe('candidate-key')
-  })
-  it('shows explicit and automatic save modes and keeps failed settings dirty', async () => {
-    const { store } = await setup()
-    vi.spyOn(store, 'setDoclingCredentials').mockRejectedValueOnce(new Error('写入失败'))
-    await wrapper!.get('[data-test="docling-api-key"] input').setValue('candidate-key')
-    await wrapper!.get('[data-test="docling-save"]').trigger('click')
-    await flushPromises()
-    expect(wrapper!.text()).toContain('自动保存')
-    expect(wrapper!.get('[data-test="docling-save-state"]').text()).toContain('未保存')
   })
   it('does not submit the same restore twice while its first write is pending', async () => {
     const { router } = await setup()
@@ -96,20 +89,6 @@ describe('backup recovery consent and unsaved settings', () => {
     await router.push('/library')
     expect(window.db.data.import).toHaveBeenCalledTimes(1)
     expect(router.currentRoute.value.path).toBe('/settings')
-  })
-  it('warns before closing a window with an unsaved Docling edit', async () => {
-    await setup()
-    await wrapper!.get('[data-test="docling-api-key"] input').setValue('candidate-key')
-    const event = new Event('beforeunload', { cancelable: true })
-    window.dispatchEvent(event)
-    expect(event.defaultPrevented).toBe(true)
-  })
-  it('keeps edited Docling fields intact if a late initial settings load arrives', async () => {
-    const { store } = await setup()
-    await wrapper!.get('[data-test="docling-api-key"] input').setValue('candidate-key')
-    store.doclingCredentials = { apiKey: 'saved-key' }
-    await flushPromises()
-    expect((wrapper!.get('[data-test="docling-api-key"] input').element as HTMLInputElement).value).toBe('candidate-key')
   })
   it('allows the required reload after a successful confirmed restore', async () => {
     await setup()

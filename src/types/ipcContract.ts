@@ -1,51 +1,66 @@
-import type { DoclingCredentials } from './doclingConfig'
+import type { DocumentImportResult, DocumentResourceDescriptor, LocalDocument, DocumentMetadataPatch, KnowledgeBase, Highlight } from './document'
 import type { DoclingRecord } from '../utils/doclingDocument'
 import type { PaperAbstractReport } from '../utils/paperAbstract'
 import type { ChatMessageWrite, ChatMessagePatch } from './chatRun'
-import type { PreviewBounds, PreviewSnapshot } from './webPreview'
+import type { LiveWebReadRequest, LiveWebSource, LiveWebSummaryRequest, PreviewBounds, WebOpenResult } from './webPreview'
 import type { Conversation } from './chat'
-import type { WebPageSummary, WebQaAppendInput, WebQaCreateInput, WebQaMessage, WebQaMessagePatch, WebQaNewSessionInput, WebQaPageSessionSummary, WebQaSavedSession, WebQaSessionDetail, WebQaSessionSummary, WebSnapshotPreview } from './webQa'
-import type { Paper, KnowledgeBase, Highlight } from './paper'
+import type { LiveWebPageSummary, LiveWebQaSavedSession, LiveWebQaSessionSummary, WebPageUpsertInput, WebQaMessagePatch, WebQaTurnInput } from './webQa'
+import type { WebSummaryCompleteInput, WebSummaryPreparation, WebSummaryRecord, WebSummaryStartInput } from './webSummary'
 import type { DocumentSummaryApi } from './documentSummary'
 
-export type PaperCreateInput = Paper & { fileData: string }
 export type ChatConversationWrite = Omit<Conversation, 'messages'>
 
 // One contract for renderer callers, preload wrappers, and main handlers.
 export interface DbApi {
+  document: {
+    list: () => Promise<LocalDocument[]>
+    get: (id: string) => Promise<LocalDocument | null>
+    update: (id: string, patch: DocumentMetadataPatch) => Promise<LocalDocument>
+    selectAndImport: (knowledgeBaseId: string) => Promise<DocumentImportResult[]>
+    remove: (id: string) => Promise<void>
+    sourceUrl: (id: string) => Promise<string | null>
+    /** Base64 source bytes for PDF indexing and summaries; other formats are refused. */
+    readPdfSource: (id: string) => Promise<string | null>
+    resources: (id: string) => Promise<DocumentResourceDescriptor[]>
+    repair: (id: string) => Promise<DocumentImportResult | null>
+    openSource: (id: string) => Promise<void>
+    openExternalUrl: (url: string) => Promise<void>
+  }
   documentSummary: DocumentSummaryApi
   webQa: {
-    listPages: () => Promise<WebPageSummary[]>
-    archive: (snapshot: PreviewSnapshot, openedAt: number) => Promise<WebPageSummary>
-    getPreview: (snapshotId: string) => Promise<WebSnapshotPreview | null>
-    findAppearance: (pageId: string, contentHash: string) => Promise<WebSnapshotPreview | null>
-    getSnapshot: (snapshotId: string) => Promise<PreviewSnapshot | null>
-    listSessions: (pageId: string) => Promise<WebQaPageSessionSummary[]>
-    getSession: (id: string) => Promise<WebQaSavedSession | null>
-    createSession: (input: WebQaNewSessionInput) => Promise<WebQaSavedSession>
-    appendTurn: (input: WebQaAppendInput) => Promise<WebQaSavedSession>
-    ensureAssistantForLastUser: (sessionId: string, assistantId: string, modelId: string) => Promise<WebQaSavedSession>
+    upsertPage: (input: WebPageUpsertInput) => Promise<LiveWebPageSummary>
+    listPages: () => Promise<LiveWebPageSummary[]>
+    getPage: (id: string) => Promise<LiveWebPageSummary | null>
+    listSessions: (pageId: string) => Promise<LiveWebQaSessionSummary[]>
+    getSession: (id: string) => Promise<LiveWebQaSavedSession | null>
+    createSession: (input: WebQaTurnInput) => Promise<LiveWebQaSavedSession>
+    appendTurn: (input: WebQaTurnInput) => Promise<LiveWebQaSavedSession>
+    updateMessage: (id: string, patch: WebQaMessagePatch) => Promise<void>
     removeSession: (id: string) => Promise<void>
     removePage: (id: string) => Promise<void>
-    list: () => Promise<WebQaSessionSummary[]>
-    get: (id: string) => Promise<WebQaSessionDetail | null>
-    create: (input: WebQaCreateInput) => Promise<WebQaSessionDetail>
-    addMessage: (message: WebQaMessage) => Promise<void>
-    updateMessage: (id: string, patch: WebQaMessagePatch) => Promise<void>
+  }
+  webSummary: {
+    listByPage: (pageId: string) => Promise<WebSummaryRecord[]>
+    get: (id: string) => Promise<WebSummaryRecord | null>
+    start: (input: WebSummaryStartInput, taskId: string) => Promise<WebSummaryRecord>
+    complete: (input: WebSummaryCompleteInput) => Promise<WebSummaryRecord>
+    fail: (id: string, error: string, updatedAt: number, taskId: string) => Promise<WebSummaryRecord>
+    cancel: (id: string, error: string, updatedAt: number) => Promise<WebSummaryRecord | null>
     remove: (id: string) => Promise<void>
+    readAsset: (id: string, summaryId: string) => Promise<string | null>
   }
   docling: {
-    convert: (paperId: string) => Promise<DoclingRecord>
-    save: (paperId: string, record: DoclingRecord) => Promise<DoclingRecord>
+    convert: (documentId: string) => Promise<DoclingRecord>
+    save: (documentId: string, record: DoclingRecord) => Promise<DoclingRecord>
     readAsset: (id: string) => Promise<string | null>
-    testConnection: (credentials: DoclingCredentials) => Promise<string>
+    testConnection: () => Promise<string>
   }
   abstractCheckpoint: {
-    get: (paperId: string, runKey: string, stage: string, position: number) => Promise<string | null>
-    save: (paperId: string, runKey: string, stage: string, position: number, content: string) => Promise<void>
+    get: (documentId: string, runKey: string, stage: string, position: number) => Promise<string | null>
+    save: (documentId: string, runKey: string, stage: string, position: number, content: string) => Promise<void>
   }
   paperAbstract: {
-    get: (paperId: string) => Promise<PaperAbstractReport | null>
+    get: (documentId: string) => Promise<PaperAbstractReport | null>
     save: (report: Omit<PaperAbstractReport, 'updatedAt'>) => Promise<PaperAbstractReport>
   }
   kb: {
@@ -53,26 +68,16 @@ export interface DbApi {
     create: (kb: KnowledgeBase) => Promise<KnowledgeBase>
     remove: (id: string) => Promise<void>
   }
-  paper: {
-    list: () => Promise<Paper[]>
-    get: (id: string) => Promise<Paper | null>
-    create: (paper: PaperCreateInput) => Promise<PaperCreateInput & { filePath: string }>
-    update: (id: string, patch: Partial<Paper>) => Promise<void>
-    remove: (id: string) => Promise<void>
-    readFile: (id: string) => Promise<string | null>
-    contentUrl: (id: string) => Promise<string | null>
-    restoreFile: (id: string, fileData: string) => Promise<void>
-  }
   chat: {
     listConversations: () => Promise<Conversation[]>
     createConversation: (conv: ChatConversationWrite) => Promise<Conversation>
-    updateConversation: (id: string, patch: Partial<Pick<Conversation, 'title' | 'paperIds'>>) => Promise<void>
+    updateConversation: (id: string, patch: Partial<Pick<Conversation, 'title' | 'documentIds'>>) => Promise<void>
     removeConversation: (id: string) => Promise<void>
     addMessage: (msg: ChatMessageWrite) => Promise<void>
     updateMessage: (id: string, patch: ChatMessagePatch) => Promise<void>
   }
   highlight: {
-    listByPaper: (paperId: string) => Promise<Highlight[]>
+    listByDocument: (documentId: string) => Promise<Highlight[]>
     create: (h: Highlight) => Promise<Highlight>
     remove: (id: string) => Promise<void>
     update: (id: string, patch: Partial<Pick<Highlight, 'note'>>) => Promise<void>
@@ -90,30 +95,28 @@ export interface DbApi {
   }
   index: {
     list: () => Promise<string[]>
-    get: (paperId: string) => Promise<{ indexJson: string; pagesJson: string } | null>
-    set: (paperId: string, indexJson: string, pagesJson: string) => Promise<void>
+    get: (documentId: string) => Promise<{ indexJson: string; pagesJson: string } | null>
+    set: (documentId: string, indexJson: string, pagesJson: string) => Promise<void>
   }
   tree: {
     /** 传 filter 时只返回当前建树配置下可直接复用的论文 id（不拖 tree_json 过 IPC）。 */
     list: (filter?: { schemaVersion: number; buildConfigHash: string }) => Promise<string[]>
-    get: (paperId: string) => Promise<PaperTreeRecord | null>
-    set: (paperId: string, record: PaperTreeRecordInput) => Promise<void>
-    remove: (paperId: string) => Promise<void>
+    get: (documentId: string) => Promise<PaperTreeRecord | null>
+    set: (documentId: string, record: PaperTreeRecordInput) => Promise<void>
+    remove: (documentId: string) => Promise<void>
   }
 }
 
 export interface PreviewInvokeApi {
-  summaryPdf: (snapshotId: string) => Promise<string>
-  open: (url: string, bounds: PreviewBounds) => Promise<void>
-  openAndCapture: (url: string, bounds: PreviewBounds) => Promise<PreviewSnapshot>
+  open: (url: string, bounds: PreviewBounds) => Promise<WebOpenResult>
   setBounds: (bounds: PreviewBounds) => Promise<void>
-  showCached: (snapshotId: string, bounds: PreviewBounds) => Promise<boolean>
   back: () => Promise<void>
   forward: () => Promise<void>
   reload: () => Promise<void>
   close: () => Promise<void>
   openExternal: (url: string) => Promise<void>
-  captureSnapshot: () => Promise<PreviewSnapshot>
+  readCurrentSource: (request: LiveWebReadRequest) => Promise<LiveWebSource>
+  prepareSummary: (request: LiveWebSummaryRequest) => Promise<WebSummaryPreparation>
 }
 
 type IpcSurface = DbApi & { preview: PreviewInvokeApi }
@@ -142,7 +145,7 @@ export type IpcHandlers<Event> = {
 
 /** 轻量语义树的持久化记录（主进程 snake_case → 渲染层 camelCase）。 */
 export interface PaperTreeRecord extends PaperTreeRecordInput {
-  paperId: string
+  documentId: string
   /** 由主进程写入 */
   createdAt: number
 }

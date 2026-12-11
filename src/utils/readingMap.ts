@@ -1,6 +1,6 @@
 import type { Conversation } from '../types/chat'
-import type { Paper } from '../types/paper'
-import type { WebPageSummary } from '../types/webQa'
+import type { LocalDocument } from '../types/document'
+import type { LiveWebPageSummary } from '../types/webQa'
 
 export type ReadingSource = 'pdf' | 'web'
 export type ReadingFilter = ReadingSource | 'all'
@@ -22,8 +22,8 @@ function conversationActivity(conversation: Conversation): number {
   return Math.max(0, ...conversation.messages.map(message => message.timestamp))
 }
 
-export function latestPaperConversation(conversations: Conversation[], paperId: string, requested?: string): Conversation | undefined {
-  const matching = conversations.filter(conversation => conversation.paperIds.includes(paperId))
+export function latestPaperConversation(conversations: Conversation[], documentId: string, requested?: string): Conversation | undefined {
+  const matching = conversations.filter(conversation => conversation.documentIds.includes(documentId))
   return matching.find(conversation => conversation.id === requested)
     ?? matching.sort((a, b) => conversationActivity(b) - conversationActivity(a) || b.createdAt - a.createdAt || a.id.localeCompare(b.id))[0]
 }
@@ -49,23 +49,23 @@ export function starPosition(id: string): { x: number; y: number } {
   return { x: 5 + x * 90, y: 8 + ((hash >>> 0) / 4294967296) * 82 }
 }
 
-export function buildReadingMap(papers: Paper[], pages: WebPageSummary[], conversations: Conversation[]): ReadingStar[] {
+export function buildReadingMap(papers: LocalDocument[], pages: LiveWebPageSummary[], conversations: Conversation[]): ReadingStar[] {
   return [
     ...papers.map((paper): ReadingStar => {
       const recent = latestPaperConversation(conversations, paper.id)
       const activity = recent ? conversationActivity(recent) : 0
       return {
         id: `pdf:${paper.id}`, sourceId: paper.id, source: 'pdf',
-        title: paper.title || paper.fileName, detail: paper.authors.join(' · ') || paper.fileName,
+        title: paper.title || paper.sourceName, detail: paper.creators.join(' · ') || paper.sourceName,
         addedAt: paper.addedAt, activityAt: activity || paper.addedAt,
         activityLabel: activity ? '最近对话' : '加入时间',
-        conversationCount: conversations.filter(conversation => conversation.paperIds.includes(paper.id)).length,
+        conversationCount: conversations.filter(conversation => conversation.documentIds.includes(paper.id)).length,
         conversationId: recent?.id, position: starPosition(`pdf:${paper.id}`),
       }
     }),
     ...pages.map((page): ReadingStar => ({
-      id: `web:${page.id}`, sourceId: page.id, source: 'web', title: page.title || page.canonicalUrl,
-      detail: page.canonicalUrl, addedAt: page.createdAt, activityAt: page.lastOpenedAt,
+      id: `web:${page.id}`, sourceId: page.id, source: 'web', title: page.title || page.entryUrl,
+      detail: page.lastFinalUrl || page.entryUrl, addedAt: page.createdAt, activityAt: page.lastOpenedAt,
       activityLabel: '网页打开', conversationCount: page.sessionCount, position: starPosition(`web:${page.id}`),
     })),
   ]

@@ -8,12 +8,17 @@ import { createHash } from 'crypto'
 
 const appPath = vi.hoisted(() => ({
   userData: '',
+  selected: [] as string[],
+  openPath: vi.fn(async (_path: string) => ''),
+  openExternal: vi.fn(async (_url: string) => {}),
   frame: { url: 'file:///app/dist/index.html#/reader/a' },
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
   browserData: new Map<string, { cache: string[]; storage: string[]; codeCache: string[] }>(),
 }))
 vi.mock('electron', () => ({
   app: { getPath: () => appPath.userData, getAppPath: () => '/app', isPackaged: true },
+  dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: appPath.selected }) },
+  shell: { openPath: appPath.openPath, openExternal: appPath.openExternal },
   ipcMain: { handle: (channel: string, handler: (...args: unknown[]) => unknown) => appPath.handlers.set(channel, handler) },
   BrowserWindow: { getAllWindows: () => [{ webContents: trustedSender }] },
   session: {
@@ -29,7 +34,9 @@ vi.mock('../../electron/doclingClient', async importOriginal => ({
   testDoclingConnection: vi.fn(async () => 'Docling 官方服务连接成功'),
 }))
 
-import { clearAll, exportAll, getWebQaRepository, getDocumentSummaryRepository, importAll, initDb, paperApi } from '../../electron/db'
+import { clearAll, exportAll, getWebQaRepository, getWebSummaryRepository, getDocumentSummaryRepository, getDocumentRepository, importAll, initDb } from '../../electron/db'
+import { pdfLibrary } from './fixtures/pdfLibrary'
+import { webSummaryTaskRegistry, webSummaryAssetId } from '../../electron/webSummaryTasks'
 import { registerIpc } from '../../electron/ipc'
 
 const trustedSender = { mainFrame: appPath.frame }
@@ -61,6 +68,32 @@ function backup(paperId: string) {
 }
 
 describe('same backup import task before and after IPC boundary changes', () => {
+  it('registers only live webpage channels and rejects unknown windows and remote subframes first', async () => {
+    initDb()
+    registerIpc()
+    const channels = new Set(appPath.handlers.keys())
+    for (const channel of [
+      'preview:readCurrentSource', 'preview:prepareSummary',
+      'webQa:upsertPage', 'webQa:listPages', 'webQa:getPage', 'webQa:listSessions',
+      'webQa:getSession', 'webQa:createSession', 'webQa:appendTurn', 'webQa:updateMessage',
+      'webQa:removeSession', 'webQa:removePage',
+      'webSummary:listByPage', 'webSummary:get', 'webSummary:start', 'webSummary:complete',
+      'webSummary:fail', 'webSummary:cancel', 'webSummary:remove', 'webSummary:readAsset',
+    ]) expect(channels.has(channel), channel).toBe(true)
+    for (const channel of [
+      'preview:openAndCapture', 'preview:showCached', 'preview:captureSnapshot', 'preview:summaryPdf',
+      'webQa:archive', 'webQa:getPreview', 'webQa:findAppearance', 'webQa:getSnapshot',
+    ]) expect(channels.has(channel), channel).toBe(false)
+
+    const unknown = { sender: {}, senderFrame: { url: 'https://evil.test' } }
+    const subframe = { sender: trustedSender, senderFrame: { url: 'https://evil.test/frame' } }
+    for (const channel of ['preview:readCurrentSource', 'preview:prepareSummary', 'webQa:listPages', 'webSummary:listByPage']) {
+      const handler = appPath.handlers.get(channel)!
+      expect(() => handler(unknown, { pageId: 'page-1', entryUrl: 'https://example.org' }), channel).toThrow('拒绝')
+      expect(() => handler(subframe, { pageId: 'page-1', entryUrl: 'https://example.org' }), channel).toThrow('拒绝')
+    }
+  })
+
   it('records the result of a valid import and a malformed follow-up import', () => {
     initDb()
     importAll(backup('paper-1'))
@@ -77,7 +110,7 @@ describe('same backup import task before and after IPC boundary changes', () => 
       runStatusPreserved: importedMessage?.runStatus === 'cancelled',
       malformedRejected,
       outsideWrite: existsSync(join(appPath.userData, 'escape.pdf')),
-      previousPaperRetained: second.papers.some((paper: { id: string }) => paper.id === 'paper-1'),
+      previousPaperRetained: second.documents.some((paper: { id: string }) => paper.id === 'paper-1'),
     }
     console.log(`IPC_CONTRACT_RESULT=${JSON.stringify(result)}`)
     expect(result).toEqual({
@@ -89,32 +122,36 @@ describe('same backup import task before and after IPC boundary changes', () => 
     })
   })
 
-  it('round-trips web QA through the global backup and rejects broken snapshot references before clearing data', () => {
-    const html = '<!DOCTYPE html><html>动态正文</html>'
-    getWebQaRepository().create({
-      sessionId: 'web-s1', messageId: 'web-m1', question: '文章结论？', createdAt: 10,
-      snapshot: { finalUrl: 'https://example.org/article', title: '文章', html,
-        capturedAt: 9, byteLength: Buffer.byteLength(html, 'utf8'),
-        contentHash: createHash('sha256').update(html).digest('hex') },
+  it('round-trips live web QA through the global backup and rejects broken page references before clearing data', () => {
+    const page = getWebQaRepository().upsertPage({
+      entryUrl: 'https://example.org/article', lastFinalUrl: 'https://example.org/article',
+      title: '文章', openedAt: 9,
     })
+    getWebQaRepository().createSession({
+      sessionId: 'web-s1', pageId: page.id, questionId: 'web-q1', assistantId: 'web-a1',
+      question: '文章结论？', modelId: 'model', createdAt: 10,
+      source: { sourceUrl: 'https://example.org/article', sourceTitle: '文章',
+        sourceHash: createHash('sha256').update('动态正文').digest('hex'), sourceReadAt: 9 },
+    })
+    getWebQaRepository().updateMessage('web-a1', { content: '结论', status: 'completed' })
     const saved = exportAll()
-    expect(saved.webQa.pages).toHaveLength(1)
-    expect(saved.webQa.snapshots[0].pageId).toBe(saved.webQa.pages[0].id)
+    expect(saved.liveWeb.pages).toEqual(getWebQaRepository().exportBackup().pages)
+    expect(saved.liveWeb.pages).toHaveLength(1)
+    expect(saved.liveWeb.sessions[0].pageId).toBe(saved.liveWeb.pages[0].id)
     clearAll()
-    expect(getWebQaRepository().list()).toHaveLength(0)
     expect(getWebQaRepository().listPages()).toHaveLength(0)
     importAll(saved)
-    expect(getWebQaRepository().get('web-s1')?.snapshot.html).toBe(html)
+    expect(getWebQaRepository().getSession('web-s1')?.messages[0].content).toBe('文章结论？')
 
     const invalidPage = structuredClone(saved)
-    invalidPage.webQa.snapshots[0].pageId = 'missing'
-    expect(() => importAll(invalidPage)).toThrow('网页')
-    expect(getWebQaRepository().get('web-s1')?.messages[0].content).toBe('文章结论？')
+    invalidPage.liveWeb.sessions[0].pageId = 'missing'
+    expect(() => importAll(invalidPage)).toThrow('pageId')
+    expect(getWebQaRepository().getSession('web-s1')?.messages[0].content).toBe('文章结论？')
 
     const invalid = structuredClone(saved)
-    invalid.webQa.sessions[0].snapshotId = 'missing'
-    expect(() => importAll(invalid)).toThrow('网页快照')
-    expect(getWebQaRepository().get('web-s1')?.snapshot.html).toBe(html)
+    invalid.liveWeb.messages[0].sessionId = 'missing'
+    expect(() => importAll(invalid)).toThrow('sessionId')
+    expect(getWebQaRepository().getSession('web-s1')?.messages[0].content).toBe('文章结论？')
   })
 
   it('keeps files untouched when a nested Docling record makes import fail', () => {
@@ -123,15 +160,16 @@ describe('same backup import task before and after IPC boundary changes', () => 
     } }
     expect(() => importAll(bad)).toThrow()
     expect(existsSync(join(appPath.userData, 'papers', 'docling-paper.pdf'))).toBe(false)
-    expect(exportAll().papers.some((paper: { id: string }) => paper.id === 'paper-1')).toBe(true)
+    expect(exportAll().documents.some((paper: { id: string }) => paper.id === 'paper-1')).toBe(true)
   })
 
-  it('rejects an incomplete paper before writing its PDF', () => {
-    expect(() => paperApi.create({
+  it('rejects an incomplete document record before writing its source', () => {
+    expect(() => pdfLibrary.create({
       id: 'incomplete-paper', knowledgeBaseId: 'default', fileName: 'paper.pdf',
       fileData: Buffer.from('%PDF-1.7').toString('base64'), addedAt: 1,
     } as never)).toThrow()
-    expect(existsSync(join(appPath.userData, 'papers', 'incomplete-paper.pdf'))).toBe(false)
+    expect(existsSync(join(appPath.userData, 'documents', 'incomplete-paper'))).toBe(false)
+    expect(pdfLibrary.get('incomplete-paper')).toBeNull()
   })
 
   it('rejects a bad chat run state at the IPC handler before writing a message', () => {
@@ -150,11 +188,9 @@ describe('same backup import task before and after IPC boundary changes', () => 
     expect(exportAll().conversations[0].messages[0].runStatus).toBe('cancelled')
   })
 
-  it('accepts only API-key credentials at the Docling IPC boundary', async () => {
+  it('tests the fixed Docling service without renderer credentials', async () => {
     const testConnection = appPath.handlers.get('docling:testConnection')!
-    await expect(testConnection(trustedEvent, { apiKey: 'key' })).resolves.toContain('连接成功')
-    expect(() => testConnection(trustedEvent, { apiKey: 'key', baseUrl: 'https://other.example' })).toThrow()
-    expect(() => testConnection(trustedEvent, { apiKey: 'key', timeoutSeconds: 120 })).toThrow()
+    await expect(testConnection(trustedEvent)).resolves.toContain('连接成功')
   })
 
   it('rejects every registered privileged channel before dispatch for unknown windows or child frames', () => {
@@ -172,32 +208,34 @@ describe('same backup import task before and after IPC boundary changes', () => 
     expect(exportAll().knowledgeBases[0].name).toBe('')
   })
 
-  it('does not delete a file outside the managed paper directory from a stale database row', () => {
+  it('does not interpret source display names as filesystem paths when deleting', () => {
     const protectedFile = join(appPath.userData, 'protected.pdf')
     writeFileSync(protectedFile, 'keep me')
     const direct = new Database(join(appPath.userData, 'papermind.db'))
     try {
-      direct.prepare('UPDATE papers SET file_path = ? WHERE id = ?').run(protectedFile, 'paper-empty-label')
+      direct.prepare('UPDATE documents SET source_name = ? WHERE id = ?').run(protectedFile, 'paper-empty-label')
     } finally { direct.close() }
-    paperApi.remove('paper-empty-label')
+    pdfLibrary.remove('paper-empty-label')
     expect(existsSync(protectedFile)).toBe(true)
   })
 
   it('rejects a symlinked PDF destination before touching its target', () => {
     const protectedFile = join(appPath.userData, 'protected.pdf')
-    const link = join(appPath.userData, 'papers', 'symlink-paper.pdf')
+    mkdirSync(join(appPath.userData, 'documents', 'symlink-paper'))
+    const link = join(appPath.userData, 'documents', 'symlink-paper', 'source.pdf')
     symlinkSync(protectedFile, link)
     expect(() => importAll(backup('symlink-paper'))).toThrow()
     expect(readFileSync(protectedFile, 'utf8')).toBe('keep me')
+    rmSync(join(appPath.userData, 'documents', 'symlink-paper'), { recursive: true })
   })
 
   it('rejects a blocked PDF destination before replacing database rows', () => {
-    const before = exportAll().papers.map((paper: { id: string }) => paper.id)
-    mkdirSync(join(appPath.userData, 'papers', 'blocked-paper.pdf'))
+    const before = exportAll().documents.map((paper: { id: string }) => paper.id)
+    mkdirSync(join(appPath.userData, 'documents', 'blocked-paper', 'source.pdf'), { recursive: true })
     expect(() => importAll(backup('blocked-paper'))).toThrow()
     const direct = new Database(join(appPath.userData, 'papermind.db'))
     try {
-      expect((direct.prepare('SELECT id FROM papers ORDER BY id').all() as Array<{ id: string }>).map(row => row.id)).toEqual(before)
+      expect((direct.prepare('SELECT id FROM documents ORDER BY id').all() as Array<{ id: string }>).map(row => row.id)).toEqual(before)
     } finally { direct.close() }
   })
 
@@ -227,5 +265,251 @@ describe('same backup import task before and after IPC boundary changes', () => 
     importAll(saved)
     expect(repo.readAsset(image)).toBe(png)
     expect(repo.get('paper', 'native-paper', 'report')?.payload).toContain(image)
+  })
+})
+
+
+describe('native document IPC boundary', () => {
+  it('returns safe owned Markdown resource descriptors, rejects invalid IPC inputs and round-trips resources through backup v2', async () => {
+    initDb()
+    registerIpc()
+    const selected = join(taskRoot, 'native.md')
+    const png = Buffer.from('89504e470d0a1a0a0000000049454e44ae426082', 'hex')
+    writeFileSync(join(taskRoot, 'image.png'), png)
+    writeFileSync(selected, '![image](image.png) ![remote](https://example.org/image.png) ![missing](secret-missing.png)')
+    appPath.selected = [selected]
+    const invoke = (channel: string, ...args: unknown[]) => appPath.handlers.get(channel)!(trustedEvent, ...args)
+    const [result] = await invoke('document:selectAndImport', 'default') as import('../types/document').DocumentImportResult[]
+    if (!result.success) throw new Error('Import failed')
+    const resources = await invoke('document:resources', result.document.id) as import('../types/document').DocumentResourceDescriptor[]
+    expect(resources).toHaveLength(1)
+    expect(resources[0].logicalPath).toBe('image.png')
+    expect(Object.keys(resources[0]).sort()).toEqual(['byteLength', 'contentHash', 'id', 'logicalPath', 'mime', 'url'])
+    expect(JSON.stringify({ result, resources })).not.toContain(taskRoot)
+    expect(JSON.stringify({ result, resources })).not.toMatch(/secret-missing|ENOENT|fileData|filePath/)
+    for (const id of ['../secret', '/secret', { path: '/secret' }, null]) {
+      await expect(Promise.resolve().then(() => invoke('document:resources', id))).rejects.toThrow('无法访问文档')
+    }
+    expect(() => appPath.handlers.get('document:resources')!({ sender: {}, senderFrame: { url: 'https://evil.test' } }, result.document.id)).toThrow('拒绝')
+    const saved = exportAll()
+    expect(saved.resources.filter(row => row.documentId === result.document.id)).toHaveLength(1)
+    clearAll()
+    importAll(saved)
+    expect(await invoke('document:resources', result.document.id)).toEqual(resources)
+    expect(readFileSync(join(appPath.userData, 'documents', result.document.id, 'resources', `${resources[0].id}.png`))).toEqual(png)
+  })
+  it('imports through a native picker, returns path-free DTOs and separates opening capabilities', async () => {
+    initDb()
+    registerIpc()
+    const selected = join(taskRoot, 'native.pdf')
+    writeFileSync(selected, '%PDF-1.7\nnative source')
+    appPath.selected = [selected]
+    const invoke = (channel: string, ...args: unknown[]) => appPath.handlers.get(channel)!(trustedEvent, ...args)
+    const results = await invoke('document:selectAndImport', 'default') as import('../types/document').DocumentImportResult[]
+    expect(results).toHaveLength(1)
+    expect(results[0].success).toBe(true)
+    if (!results[0].success) throw new Error('Expected successful import')
+    const document = results[0].document
+    expect(document.type).toBe('pdf')
+    expect(JSON.stringify(results)).not.toMatch(/fileData|filePath|file:\/\//)
+    expect(JSON.stringify(results)).not.toContain(taskRoot)
+    expect(await invoke('document:get', document.id)).toEqual(document)
+    expect(await invoke('document:list')).toContainEqual(document)
+    expect(await invoke('document:update', document.id, { title: 'Updated', status: 'done' })).toMatchObject({ title: 'Updated', status: 'done', sourceHash: document.sourceHash })
+    for (const patch of [{ sourceHash: 'b'.repeat(64) }, { status: 'invalid' }, { knowledgeBaseId: 'missing' }]) {
+      await expect(Promise.resolve().then(() => invoke('document:update', document.id, patch))).rejects.toThrow('无法访问文档')
+    }
+    expect(await invoke('document:get', document.id)).toMatchObject({ title: 'Updated', status: 'done', sourceHash: document.sourceHash })
+    expect(await invoke('document:sourceUrl', document.id)).toBe(`papermind-document://${document.id}/source`)
+    await invoke('document:openSource', document.id)
+    expect(appPath.openPath).toHaveBeenCalledWith(expect.stringMatching(/source\.pdf$/))
+    await invoke('document:openExternalUrl', 'https://EXAMPLE.org:443/a')
+    expect(appPath.openExternal).toHaveBeenCalledWith('https://example.org/a')
+    for (const [channel, argument] of [
+      ['document:get', { path: '/secret/token' }],
+      ['document:sourceUrl', '../secret/token'],
+      ['document:openSource', selected],
+      ['document:openExternalUrl', 'https://user:secret@example.org'],
+      ['document:openExternalUrl', selected],
+    ]) {
+      await expect(Promise.resolve().then(() => invoke(channel as string, argument))).rejects.toThrow('无法访问文档')
+    }
+    expect(() => appPath.handlers.get('document:list')!({ sender: {}, senderFrame: { url: 'https://evil.test' } })).toThrow('拒绝')
+    await invoke('document:remove', document.id)
+    expect(await invoke('document:get', document.id)).toBeNull()
+    expect(existsSync(join(appPath.userData, 'documents', document.id))).toBe(false)
+  })
+})
+
+describe('PDF-only intelligence boundary', () => {
+  const invoke = (channel: string, ...args: unknown[]) => Promise.resolve().then(() => appPath.handlers.get(channel)!(trustedEvent, ...args))
+  function seed(type: 'pdf' | 'docx' | 'markdown', id = `gate-${type}`) {
+    getDocumentRepository().create({ id, knowledgeBaseId: 'default', type, title: id, creators: [], description: '', year: 0, tags: [],
+      status: 'unread', sourceName: `${id}.${type}`, sourceHash: 'a'.repeat(64), sourceSize: 1, addedAt: 1, updatedAt: 1 })
+    return id
+  }
+  const highlight = (documentId: string, id = `highlight-${documentId}`) => ({ id, documentId, text: 'Quote', pageNum: 1, color: '#c9a84c', note: '', startOffset: 0, endOffset: 5, createdAt: 1 })
+
+  it.each(['docx', 'markdown'] as const)('rejects %s IDs at every PDF intelligence boundary', async type => {
+    initDb()
+    registerIpc()
+    clearAll()
+    const id = seed(type)
+    const record = { treeJson: '{}', blocksJson: '[]', schemaVersion: 1, promptVersion: 'p', buildModel: 'm', sourceHash: 'h' }
+    for (const [channel, ...args] of [
+      ['index:get', id], ['index:set', id, '{}', '[]'],
+      ['tree:get', id], ['tree:set', id, record], ['tree:remove', id],
+    ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow('仅 PDF 支持索引')
+    for (const [channel, ...args] of [
+      ['documentSummary:parse', 'paper', id], ['documentSummary:get', 'paper', id, 'report'],
+      ['documentSummary:save', { kind: 'paper', sourceId: id, slot: 'report', payload: '{}', sourceHash: 'h', parserKey: 'k' }],
+      ['documentSummary:saveAsset', 'paper', id, 'AAAA'],
+      ['abstractCheckpoint:get', id, 'run', 'stage', 0], ['abstractCheckpoint:save', id, 'run', 'stage', 0, 'text'],
+      ['paperAbstract:get', id], ['paperAbstract:save', { documentId: id, content: 'text', sources: [], truncated: false }],
+    ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow('仅 PDF 支持摘要')
+    for (const [channel, ...args] of [
+      ['highlight:listByDocument', id], ['highlight:create', highlight(id)],
+    ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow('仅 PDF 支持高亮')
+    for (const [channel, ...args] of [
+      ['docling:convert', id], ['docling:save', id, { document: {}, sourceHash: 'h', configHash: 'c', cached: false }],
+    ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow('仅 PDF 支持解析')
+    for (const [channel, ...args] of [
+      ['document:readPdfSource', id],
+      ['chat:createConversation', { id: `chat-${type}`, title: 'Chat', documentIds: [id], createdAt: 1 }],
+    ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow()
+    const direct = new Database(join(appPath.userData, 'papermind.db'), { readonly: true })
+    try {
+      for (const table of ['document_indexes', 'document_trees', 'highlights', 'document_abstracts', 'abstract_checkpoints', 'document_summary_records', 'document_parses', 'conversations']) {
+        expect(direct.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get(), table).toEqual({ n: 0 })
+      }
+    } finally { direct.close() }
+  })
+
+  it('keeps PDF intelligence working and refuses to move a conversation or highlight onto a non-PDF document', async () => {
+    initDb()
+    registerIpc()
+    clearAll()
+    const pdf = seed('pdf')
+    const word = seed('docx')
+    await invoke('index:set', pdf, '{"a":1}', '["page"]')
+    expect(await invoke('index:get', pdf)).toEqual({ indexJson: '{"a":1}', pagesJson: '["page"]' })
+    expect(await invoke('index:list')).toEqual([pdf])
+    await invoke('highlight:create', highlight(pdf, 'mark'))
+    expect(await invoke('highlight:listByDocument', pdf)).toMatchObject([{ id: 'mark', documentId: pdf }])
+    await invoke('highlight:update', 'mark', { note: 'Note' })
+    await invoke('chat:createConversation', { id: 'chat', title: 'Chat', documentIds: [pdf], createdAt: 1 })
+    await expect(invoke('chat:updateConversation', 'chat', { documentIds: [pdf, word] })).rejects.toThrow('仅 PDF 支持问答')
+    expect((await invoke('chat:listConversations') as Array<{ documentIds: string[] }>)[0].documentIds).toEqual([pdf])
+    expect(await invoke('index:get', 'never-imported')).toBeNull()
+    await expect(invoke('index:set', 'never-imported', '{}', '[]')).rejects.toThrow('仅 PDF 支持索引')
+    for (const id of ['../escape', { id: pdf }, null]) await expect(invoke('index:get', id)).rejects.toThrow('仅 PDF 支持索引')
+    // Malformed payloads are refused by the gate itself, not by an incidental TypeError.
+    for (const payload of [null, undefined, 'text', {}]) {
+      await expect(invoke('highlight:create', payload)).rejects.toThrow('仅 PDF 支持高亮')
+      await expect(invoke('chat:createConversation', payload)).rejects.toThrow('仅 PDF 支持问答')
+    }
+    // A highlight row that ended up on a non-PDF document cannot be edited or removed through the PDF path.
+    const direct = new Database(join(appPath.userData, 'papermind.db'))
+    try {
+      direct.prepare('INSERT INTO highlights (id, document_id, text, page_num, color, note, created_at) VALUES (?,?,?,?,?,?,?)').run('stray', word, 'x', 1, '', '', 1)
+      await expect(invoke('highlight:remove', 'stray')).rejects.toThrow('仅 PDF 支持高亮')
+      await expect(invoke('highlight:update', 'stray', { note: 'n' })).rejects.toThrow('仅 PDF 支持高亮')
+      expect(direct.prepare('SELECT note FROM highlights WHERE id=?').pluck().get('stray')).toBe('')
+    } finally { direct.close() }
+    await invoke('highlight:remove', 'missing-highlight')
+    await invoke('highlight:remove', 'mark')
+    expect(await invoke('highlight:listByDocument', pdf)).toEqual([])
+  })
+
+  it('exposes no paper storage channel or protocol to the renderer', () => {
+    initDb()
+    registerIpc()
+    expect([...appPath.handlers.keys()].filter(channel => channel.startsWith('paper:'))).toEqual([])
+    expect(existsSync(join(__dirname, '../../electron/paperProtocol.ts'))).toBe(false)
+  })
+  it('binds completion to the stored page and every frozen source field, and releases terminal tasks', async () => {
+    initDb()
+    registerIpc()
+    const qa = getWebQaRepository()
+    const page = (url: string) => qa.upsertPage({ entryUrl: url, lastFinalUrl: url, title: url, openedAt: 1 }).id
+    const a = page('https://owner-a.example/'), b = page('https://owner-b.example/')
+    const source = { sourceUrl: 'https://source.example/', sourceTitle: 'title', sourceHash: 'b'.repeat(64), sourceReadAt: 2 }
+    const call = (channel: string, ...args: unknown[]) => appPath.handlers.get(channel)!(trustedEvent, ...args)
+    const changes = [{ pageId: b }, { source: { ...source, sourceReadAt: 3 } },
+      { source: { ...source, sourceTitle: 'elsewhere' } }, { source: { ...source, sourceUrl: 'https://other.example/' } },
+      { source: { ...source, sourceHash: 'f'.repeat(64) } }]
+    for (const [index, patch] of changes.entries()) {
+      const id = 'bound-' + index
+      const taskId = webSummaryTaskRegistry.create(id, a, source, [])
+      const mismatched = { id, pageId: a, modelId: 'm', source, createdAt: 3, ...patch }
+      expect(() => call('webSummary:start', mismatched, taskId)).toThrow('不匹配')
+      getWebSummaryRepository().start(mismatched)
+      await expect(call('webSummary:complete', { id, taskId, content: 'answer', truncated: false, updatedAt: 4 }))
+        .rejects.toThrow('不匹配')
+      expect(call('webSummary:get', id)).toMatchObject({ status: 'generating' })
+      webSummaryTaskRegistry.cancel(taskId)
+    }
+    for (const action of ['fail', 'cancel', 'remove']) {
+      const id = 'release-' + action
+      const taskId = webSummaryTaskRegistry.create(id, a, source, [])
+      call('webSummary:start', { id, pageId: a, modelId: 'm', source, createdAt: 3 }, taskId)
+      call('webSummary:' + action, id, 'stopped', 4, taskId)
+      expect(webSummaryTaskRegistry.size).toBe(0)
+    }
+  })
+  it('preserves both concurrent summaries after swapped completion/failure and rejects terminal replays', async () => {
+    initDb()
+    registerIpc()
+    const qa = getWebQaRepository()
+    const source = { sourceUrl: 'https://concurrent.example/', sourceTitle: 'title', sourceHash: 'b'.repeat(64), sourceReadAt: 2 }
+    const call = (name: string, ...args: unknown[]) => appPath.handlers.get('webSummary:' + name)!(trustedEvent, ...args)
+    const owners = ['concurrent-first', 'concurrent-second'].map(id => {
+      const url = 'https://' + id + '.example/'
+      const pageId = qa.upsertPage({ entryUrl: url, lastFinalUrl: url, title: id, openedAt: 2 }).id
+      const taskId = webSummaryTaskRegistry.create(id, pageId, source, [])
+      call('start', { id, pageId, source, modelId: 'm', createdAt: 3 }, taskId)
+      return { id, taskId, content: 'report', truncated: false, updatedAt: 5 }
+    })
+    for (const [index, owner] of owners.entries()) {
+      const other = owners[1 - index]
+      await expect(call('complete', { ...owner, taskId: other.taskId })).rejects.toThrow('不匹配')
+      expect(() => call('fail', owner.id, 'late', 5, other.taskId)).toThrow('不匹配')
+      expect(call('get', owner.id)).toMatchObject({ status: 'generating' })
+    }
+    const [first, second] = owners
+    expect(await call('complete', first)).toMatchObject({ status: 'completed' })
+    await expect(call('complete', first)).rejects.toThrow()
+    call('cancel', second.id, 'stop', 5)
+    await expect(call('complete', second)).rejects.toThrow()
+    expect(() => call('fail', second.id, 'late', 6, second.taskId)).toThrow()
+    expect(call('get', first.id)).toMatchObject({ status: 'completed' })
+    expect(call('get', second.id)).toMatchObject({ status: 'cancelled' })
+  })
+  it('expires the matching generating record and candidate bytes without affecting another generation', async () => {
+    initDb()
+    registerIpc()
+    vi.useFakeTimers()
+    try {
+      const source = { sourceUrl: 'https://expiry.example/', sourceTitle: 'Title', sourceHash: 'a'.repeat(64), sourceReadAt: 1 }
+      const pageId = getWebQaRepository().upsertPage({ entryUrl: source.sourceUrl, lastFinalUrl: source.sourceUrl, title: 'Title', openedAt: 1 }).id
+      const call = (name: string, ...args: unknown[]) => appPath.handlers.get('webSummary:' + name)!(trustedEvent, ...args)
+      const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1])
+      const candidate = { id: webSummaryAssetId('expire', 'image/png', bytes), materialId: 'p', mime: 'image/png' as const, bytes }
+      const input = { id: 'expire', pageId, source, modelId: 'm', createdAt: 2 }
+      const taskId = webSummaryTaskRegistry.create(input.id, pageId, source, [candidate])
+      call('start', input, taskId)
+      const delayed = webSummaryTaskRegistry.create('never-started', pageId, source, [])
+      const old = webSummaryTaskRegistry.create('replaced', pageId, source, [])
+      call('start', { ...input, id: 'replaced' }, old)
+      const repo = getWebSummaryRepository()
+      repo.remove('replaced')
+      repo.start({ ...input, id: 'replaced', createdAt: 3, source: { ...source, sourceHash: 'c'.repeat(64) } })
+      await vi.advanceTimersByTimeAsync(16 * 60_000)
+      expect(call('get', 'expire')).toMatchObject({ status: 'failed', error: expect.stringContaining('过期') })
+      expect(call('get', 'replaced')).toMatchObject({ status: 'generating', sourceHash: 'c'.repeat(64) })
+      expect(() => call('start', { ...input, id: 'never-started' }, delayed)).toThrow('失效')
+      expect(webSummaryTaskRegistry.size).toBe(0)
+      expect(bytes.every(value => value === 0)).toBe(true)
+    } finally { vi.useRealTimers() }
   })
 })

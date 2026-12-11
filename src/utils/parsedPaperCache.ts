@@ -16,15 +16,15 @@ const MAX_PARSED_PAPERS = 8
 export function createParsedPaperCache() {
   const entries = new Map<string, CacheEntry>()
   return {
-    get(paperId: string, record: PassageIndexRecord | null | undefined): ParsedPaper | undefined {
-      const cached = entries.get(paperId)
+    get(documentId: string, record: PassageIndexRecord | null | undefined): ParsedPaper | undefined {
+      const cached = entries.get(documentId)
       if (record && cached?.indexJson === record.indexJson && cached.pagesJson === record.pagesJson) {
-        entries.delete(paperId)
-        entries.set(paperId, cached)
+        entries.delete(documentId)
+        entries.set(documentId, cached)
         return cached.parsed
       }
       // Invalidate before parsing so a failed or missing replacement cannot revive old objects.
-      entries.delete(paperId)
+      entries.delete(documentId)
       if (!record) return undefined
       // Preserve the collection path's page JSON error boundary, including legacy records.
       const pages: string[] = JSON.parse(record.pagesJson)
@@ -38,7 +38,7 @@ export function createParsedPaperCache() {
       if (!passageIndex) return { pages, rawIndex }
 
       const parsed = { pages, passageIndex }
-      entries.set(paperId, { indexJson: record.indexJson, pagesJson: record.pagesJson, parsed })
+      entries.set(documentId, { indexJson: record.indexJson, pagesJson: record.pagesJson, parsed })
       if (entries.size > MAX_PARSED_PAPERS) entries.delete(entries.keys().next().value!)
       return parsed
     },

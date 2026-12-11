@@ -3,7 +3,7 @@
     <aside v-if="!compactSources" class="chat-left" aria-label="参考文献与历史对话">
       <ChatSources
         v-model:active-kb-id="activeKbId"
-        :selected-paper-ids="selectedPaperIds"
+        :selected-document-ids="selectedDocumentIds"
         :active-conv-id="activeConvId"
         @toggle-paper="toggleSelect"
         @index-paper="doIndex"
@@ -23,7 +23,7 @@
     >
       <ChatSources
         v-model:active-kb-id="activeKbId"
-        :selected-paper-ids="selectedPaperIds"
+        :selected-document-ids="selectedDocumentIds"
         :active-conv-id="activeConvId"
         @toggle-paper="toggleSelect"
         @index-paper="doIndex"
@@ -38,7 +38,7 @@
       <header class="center-header">
         <div class="ch-left">
           <h1 class="font-display">{{ activeConv?.title || '论文问答' }}</h1>
-          <span v-if="selectedPaperIds.length" class="ctx-badge"><el-icon aria-hidden="true"><Files /></el-icon> 已关联 {{ selectedPaperIds.length }} 篇论文</span>
+          <span v-if="selectedDocumentIds.length" class="ctx-badge"><el-icon aria-hidden="true"><Files /></el-icon> 已关联 {{ selectedDocumentIds.length }} 篇论文</span>
           <p v-else>围绕一篇或多篇论文，深入讨论。</p>
         </div>
         <div class="chat-actions">
@@ -72,16 +72,16 @@ import { Files, Plus, Setting } from '@element-plus/icons-vue'
 import ChatPanel from '../components/ChatPanel.vue'
 import ParamPanel from '../components/ParamPanel.vue'
 import ChatSources from '../components/ChatSources.vue'
-import { usePaperStore } from '../stores/paper'
+import { useDocumentStore } from '../stores/document'
 import { useChatStore, type Conversation } from '../stores/chat'
 import { sourceRouteQuery, type SourceRef } from '../utils/sourceRef'
 
-const paperStore = usePaperStore()
+const documentStore = useDocumentStore()
 const chatStore = useChatStore()
 const router = useRouter()
 
-const activeKbId = ref(paperStore.knowledgeBases[0]?.id ?? 'default')
-const selectedPaperIds = ref<string[]>([])
+const activeKbId = ref(documentStore.knowledgeBases[0]?.id ?? 'default')
+const selectedDocumentIds = ref<string[]>([])
 const activeConvId = ref('')
 const showParams = ref(false)
 const showSources = ref(false)
@@ -107,25 +107,25 @@ onMounted(async () => {
   }
 })
 
-async function doIndex(paperId: string) {
+async function doIndex(documentId: string) {
   try {
-    await chatStore.indexPaper(paperId)
+    await chatStore.indexPaper(documentId)
   } catch (e: any) {
     ElMessage.error(`建立索引失败：${e.message}`)
   }
 }
 
 function toggleSelect(id: string) {
-  const idx = selectedPaperIds.value.indexOf(id)
-  if (idx === -1) selectedPaperIds.value.push(id)
-  else selectedPaperIds.value.splice(idx, 1)
+  const idx = selectedDocumentIds.value.indexOf(id)
+  if (idx === -1) selectedDocumentIds.value.push(id)
+  else selectedDocumentIds.value.splice(idx, 1)
   // sync context into active conversation
-  if (activeConv.value) chatStore.syncPaperIds(activeConv.value.id, selectedPaperIds.value)
+  if (activeConv.value) chatStore.syncDocumentIds(activeConv.value.id, selectedDocumentIds.value)
 }
 
 async function startNewConv() {
   if (activeConvId.value) void chatStore.discardEmptyConversation(activeConvId.value)
-  const conv = await chatStore.newConversation('新对话', [...selectedPaperIds.value])
+  const conv = await chatStore.newConversation('新对话', [...selectedDocumentIds.value])
   activeConvId.value = conv.id
   showSources.value = false
 }
@@ -133,14 +133,14 @@ async function startNewConv() {
 function selectConv(c: Conversation) {
   if (activeConvId.value && activeConvId.value !== c.id) void chatStore.discardEmptyConversation(activeConvId.value)
   activeConvId.value = c.id
-  selectedPaperIds.value = [...c.paperIds]
+  selectedDocumentIds.value = [...c.documentIds]
   showSources.value = false
 }
 
 /** 来源芯片跳页：论文问答页直接跳到对应论文的阅读页并定位（#1）。 */
 function onOpenSource(ref: SourceRef) {
-  if (!ref.paperId || ref.startPage === undefined) return
-  void router.push({ path: '/library/' + ref.paperId, query: sourceRouteQuery(ref) })
+  if (!ref.documentId || ref.startPage === undefined) return
+  void router.push({ path: '/library/' + ref.documentId, query: sourceRouteQuery(ref) })
 }
 
 async function delConv(id: string) {

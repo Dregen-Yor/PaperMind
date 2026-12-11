@@ -1,10 +1,37 @@
 import { execFileSync } from 'node:child_process'
 import os from 'node:os'
 
-export const EXPECTED_NODE = '24.22.1'
-export const EXPECTED_NPM = '10.9.4'
+export const BASELINE_NODE = '24.22.1'
+export const BASELINE_NPM = '10.9.4'
+export const SUPPORTED_NODE_RANGE = '>=24.22.1 <25'
+export const SUPPORTED_NPM_RANGE = '>=10.9.4 <12'
 export const EXPECTED_ELECTRON = '44.11.3'
+// Local DOCX reading: pure JavaScript, upgraded only with fixture and security tests.
+export const DOCX_DEPENDENCIES = { 'docx-preview': '0.4.1', jszip: '3.10.1' }
 export const PREBUILT_ONLY_NODE_OPTIONS = '--import=data:text/javascript,process.env.SHARP_IGNORE_GLOBAL_LIBVIPS%3D%271%27%3Bdelete%20process.env.npm_config_build_from_source'
+const MAX_NODE_EXCLUSIVE = '25.0.0'
+const MAX_NPM_EXCLUSIVE = '12.0.0'
+const EXACT_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+
+function versionParts(value) {
+  const match = EXACT_VERSION.exec(String(value))
+  return match ? match.slice(1).map(Number) : null
+}
+
+function compareVersionParts(left, right) {
+  for (let index = 0; index < 3; index += 1) {
+    const difference = left[index] - right[index]
+    if (difference !== 0) return Math.sign(difference)
+  }
+  return 0
+}
+
+function inSupportedRange(actual, minimum, maximumExclusive) {
+  const value = versionParts(actual)
+  const lower = versionParts(minimum)
+  const upper = versionParts(maximumExclusive)
+  return !!value && compareVersionParts(value, lower) >= 0 && compareVersionParts(value, upper) < 0
+}
 
 function compareVersions(actual, expected) {
   const left = String(actual).split('.').map(Number)
@@ -16,13 +43,22 @@ function compareVersions(actual, expected) {
   return 0
 }
 
-export function toolchainErrors({ node, npm, platform, arch, release, glibc }) {
+export function toolchainErrors({ node, npm, platform, arch, release, glibc }, { exact = false } = {}) {
   const errors = []
-  if (node !== EXPECTED_NODE) {
-    errors.push(`Node.js version mismatch: expected=${EXPECTED_NODE} actual=${node ?? 'unknown'}`)
+  const nodeAccepted = exact
+    ? node === BASELINE_NODE
+    : inSupportedRange(node, BASELINE_NODE, MAX_NODE_EXCLUSIVE)
+  const npmAccepted = exact
+    ? npm === BASELINE_NPM
+    : inSupportedRange(npm, BASELINE_NPM, MAX_NPM_EXCLUSIVE)
+
+  if (!nodeAccepted) {
+    const expected = exact ? BASELINE_NODE : SUPPORTED_NODE_RANGE
+    errors.push(`Node.js version mismatch: expected=${expected} actual=${node ?? 'unknown'}`)
   }
-  if (npm !== EXPECTED_NPM) {
-    errors.push(`npm version mismatch: expected=${EXPECTED_NPM} actual=${npm ?? 'unknown'}`)
+  if (!npmAccepted) {
+    const expected = exact ? BASELINE_NPM : SUPPORTED_NPM_RANGE
+    errors.push(`npm version mismatch: expected=${expected} actual=${npm ?? 'unknown'}`)
   }
 
   if (platform === 'linux') {
@@ -69,7 +105,6 @@ export function readActualToolchain() {
   }
 }
 
-const EXACT_VERSION = /^\d+\.\d+\.\d+$/
 const SHARP_TARGETS = [
   '@img/sharp-darwin-arm64',
   '@img/sharp-darwin-x64',
@@ -137,17 +172,23 @@ export function manifestErrors({ manifest, lock, nvmrc, npmrc }) {
   const lockPackages = lock?.packages ?? {}
   const lockRoot = lockPackages['']
 
-  if (manifest?.packageManager !== `npm@${EXPECTED_NPM}`) {
-    errors.push(`packageManager mismatch: expected=npm@${EXPECTED_NPM} actual=${manifest?.packageManager ?? 'missing'}`)
+  if (manifest?.packageManager !== `npm@${BASELINE_NPM}`) {
+    errors.push(`packageManager mismatch: expected=npm@${BASELINE_NPM} actual=${manifest?.packageManager ?? 'missing'}`)
   }
-  if (manifest?.engines?.node !== EXPECTED_NODE) {
-    errors.push(`engines.node mismatch: expected=${EXPECTED_NODE} actual=${manifest?.engines?.node ?? 'missing'}`)
+  if (manifest?.engines?.node !== SUPPORTED_NODE_RANGE) {
+    errors.push(`engines.node mismatch: expected=${SUPPORTED_NODE_RANGE} actual=${manifest?.engines?.node ?? 'missing'}`)
   }
-  if (manifest?.engines?.npm !== EXPECTED_NPM) {
-    errors.push(`engines.npm mismatch: expected=${EXPECTED_NPM} actual=${manifest?.engines?.npm ?? 'missing'}`)
+  if (manifest?.engines?.npm !== SUPPORTED_NPM_RANGE) {
+    errors.push(`engines.npm mismatch: expected=${SUPPORTED_NPM_RANGE} actual=${manifest?.engines?.npm ?? 'missing'}`)
   }
-  if (String(nvmrc).trim() !== EXPECTED_NODE) {
-    errors.push(`.nvmrc mismatch: expected=${EXPECTED_NODE} actual=${String(nvmrc).trim() || 'missing'}`)
+  if (String(nvmrc).trim() !== BASELINE_NODE) {
+    errors.push(`.nvmrc mismatch: expected=${BASELINE_NODE} actual=${String(nvmrc).trim() || 'missing'}`)
+  }
+  if (lockRoot?.engines?.node !== SUPPORTED_NODE_RANGE) {
+    errors.push(`lock root engines.node mismatch: expected=${SUPPORTED_NODE_RANGE} actual=${lockRoot?.engines?.node ?? 'missing'}`)
+  }
+  if (lockRoot?.engines?.npm !== SUPPORTED_NPM_RANGE) {
+    errors.push(`lock root engines.npm mismatch: expected=${SUPPORTED_NPM_RANGE} actual=${lockRoot?.engines?.npm ?? 'missing'}`)
   }
 
   errors.push(...directDependencyErrors(manifest ?? {}, lockRoot))
@@ -160,6 +201,19 @@ export function manifestErrors({ manifest, lock, nvmrc, npmrc }) {
   }
   if (lockPackages['node_modules/better-sqlite3']?.gypfile !== false) {
     errors.push('better-sqlite3 lock metadata must set gypfile=false to use bundled prebuilds')
+  }
+
+  for (const [name, expected] of Object.entries(DOCX_DEPENDENCIES)) {
+    if (manifest?.dependencies?.[name] !== expected) {
+      errors.push(`DOCX dependency mismatch: ${name} expected=${expected} actual=${manifest?.dependencies?.[name] ?? 'missing'}`)
+    }
+    const locked = lockPackages[`node_modules/${name}`]
+    if (locked?.version !== expected || !locked?.integrity) {
+      errors.push(`DOCX dependency lock mismatch: ${name} expected=${expected} actual=${locked?.version ?? 'missing'}`)
+    }
+    if (locked?.hasInstallScript || locked?.gypfile) {
+      errors.push(`DOCX dependency ${name} must not run install or native build scripts`)
+    }
   }
 
   const scripts = manifest?.scripts ?? {}

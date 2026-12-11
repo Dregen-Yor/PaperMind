@@ -7,7 +7,7 @@ export default createRouter({
     { path: '/', redirect: '/library' },
     { path: '/library', component: LibraryView },
     { path: '/reading-map', component: () => import('../views/ReadingMapView.vue') },
-    { path: '/library/:id', component: () => import('../views/ReaderView.vue') },
+    { path: '/library/:documentId', component: () => import('../views/DocumentReaderView.vue') },
     { path: '/web-preview', component: () => import('../views/WebPreviewView.vue') },
     { path: '/chat', component: () => import('../views/ChatView.vue') },
     { path: '/settings', component: () => import('../views/SettingsView.vue') },

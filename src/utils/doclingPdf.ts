@@ -89,23 +89,23 @@ export async function fillDoclingImages(input: ParsedDocument, base64: string, d
 }
 
 const inFlight = new Map<string, Promise<DoclingRecord>>()
-export async function prepareDoclingPaper(paperId: string, onStage: (label: string) => void): Promise<ParsedDocument> {
+export async function prepareDoclingPaper(documentId: string, onStage: (label: string) => void): Promise<ParsedDocument> {
   onStage('正在解析文档…')
-  let task = inFlight.get(paperId)
+  let task = inFlight.get(documentId)
   if (!task) {
     task = (async () => {
-      const record = await window.db.docling.convert(paperId)
+      const record = await window.db.docling.convert(documentId)
       if (record.cached) return record
       onStage('正在整理原文图片、表格和公式…')
       const needsCrop = record.document.items.some(item => item.regions.some(r => !item.images.some(im => im.page === r.page)) && item.kind !== 'text' && item.kind !== 'heading')
-      const bytes = needsCrop ? await window.db.paper.readFile(paperId) : ''
+      const bytes = needsCrop ? await window.db.document.readPdfSource(documentId) : ''
       if (needsCrop && !bytes) throw new Error('找不到论文 PDF 文件')
       const document = await fillDoclingImages(record.document, bytes || '')
-      return window.db.docling.save(paperId, { ...record, document })
+      return window.db.docling.save(documentId, { ...record, document })
     })()
-    inFlight.set(paperId, task)
+    inFlight.set(documentId, task)
     const current = task
-    void current.finally(() => { if (inFlight.get(paperId) === current) inFlight.delete(paperId) }).catch(() => {})
+    void current.finally(() => { if (inFlight.get(documentId) === current) inFlight.delete(documentId) }).catch(() => {})
   }
   return (await task).document
 }

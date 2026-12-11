@@ -1,202 +1,215 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { existsSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
-import { captureWebSummaryPdf } from '../../electron/webSummaryCapture'
+import { WebSummaryTaskRegistry } from '../../electron/webSummaryTasks'
+import { describe, expect, it, vi } from 'vitest'
+import sharp from 'sharp'
+import { prepareLiveWebSummary } from '../../electron/webSummaryCapture'
+import { parseRenderedHtml } from '../../electron/htmlSummary'
+import { setLiveWebNavigationGeneration } from '../../electron/liveWebSource'
+import type { LiveWebSource } from '../types/webPreview'
+const liveSource = (html: string): LiveWebSource => ({
+  pageId: 'page-1',
+  entryUrl: 'https://example.org/article',
+  finalUrl: 'https://example.org/article',
+  title: 'Rendered article',
+  readAt: 10,
+  contentHash: 'a'.repeat(64),
+  navigationGeneration: 4,
+  html,
+})
 
-const fake = vi.hoisted(() => ({ windows: [] as any[], handlers: [] as any[], failed: false, missing: false }))
-vi.mock('electron', () => ({
-  session: { fromPartition: () => ({
-    setPermissionRequestHandler: vi.fn(), setPermissionCheckHandler: vi.fn(), on: vi.fn(),
-    webRequest: { onBeforeRequest: (handler: any) => fake.handlers.push(handler) },
-  }) },
-  BrowserWindow: class {
-    destroyed = false
-    path = ''
-    constructor(public options: any) { fake.windows.push(this) }
-    destroy() { this.destroyed = true }
-    isDestroyed() { return this.destroyed }
-    webContents = {
-      setWindowOpenHandler: vi.fn(), on: vi.fn(),
-      loadURL: async (url: string) => { this.path = fileURLToPath(url); expect(existsSync(this.path)).toBe(true) },
-      executeJavaScript: vi.fn(async () => { throw new Error('MHTML scripts are disabled') }),
-      debugger: { attach: vi.fn(), sendCommand: vi.fn(async (method: string, _params?: any) => method === 'Runtime.evaluate'
-        ? { result: { value: { missingImages: fake.missing ? 1 : 0, pendingMath: false, height: 2000 } } } : {}), detach: vi.fn(), isAttached: () => true },
-      printToPDF: vi.fn(async () => { if (fake.failed) throw new Error('print failed'); return Buffer.from('%PDF-1.7\nresult') }),
-    }
-  },
-}))
-function liveProtocol(method: string, params: any, status: () => any): any {
-  if (method === 'Runtime.evaluate' && params.expression.includes('function createWebSummaryPreparation')) return { result: { objectId: 'preparation' } }
-  if (method === 'Runtime.evaluate') return { result: { value: status() } }
-  if (method === 'Runtime.callFunctionOn') {
-    if (params.functionDeclaration.includes('this.steps')) return { result: { value: 1 } }
-    if (params.functionDeclaration.includes('this.resourceStatus')) return { result: { value: { pendingImages: 0, missingImageSources: [] } } }
-    return { result: { value: { virtualized: false, height: 2000 } } }
-  }
-  return {}
-}
-const snapshot = { finalUrl: 'https://example.org/', title: 'Test', html: '<p>Article</p>', capturedAt: 1, contentHash: 'hash', byteLength: 14,
-  archiveMhtml: Buffer.from('MIME-Version: 1.0\r\nContent-Type: multipart/related\r\n').toString('base64') }
-beforeEach(() => { fake.windows.length = 0; fake.handlers.length = 0; fake.failed = false; fake.missing = false })
-describe('isolated saved webpage capture', () => {
-  it('reuses a saved visual PDF without restoring an MHTML archive', async () => {
-    const pdf = Buffer.from('%PDF-1.7\nvisual').toString('base64')
-    expect(await captureWebSummaryPdf({ ...snapshot, archiveMhtml: undefined, visualPdf: pdf })).toBe(pdf)
-    expect(fake.windows).toHaveLength(0)
+describe('rendered live webpage summary materials', () => {
+  it('prefers structural formulas and preserves table headers and body cells', () => {
+    const source = liveSource(`<main>
+      <math id="native"><mfrac><mi>a</mi><mi>b</mi></mfrac></math>
+      <span class="katex"><math><semantics><mi>x</mi><annotation encoding="application/x-tex">x^2</annotation></semantics></math></span>
+      <mjx-container aria-label="y equals z"><svg></svg></mjx-container>
+      <mjx-container data-papermind-rect='{"x":1,"y":2,"width":30,"height":20}'><svg></svg></mjx-container>
+      <table><caption>Results</caption><thead><tr><th>Method</th><th>Score</th></tr></thead>
+        <tbody><tr><td>A</td><td>95</td></tr></tbody></table>
+    </main>`)
+    const result = parseRenderedHtml(source)
+    const formulas = result.document.items.filter(item => item.kind === 'formula')
+    expect(formulas[0]).toMatchObject({ formulaFormat: 'mathml', text: expect.stringContaining('<mfrac>') })
+    expect(formulas[1]).toMatchObject({ formulaFormat: 'latex', text: 'x^2' })
+    expect(formulas[2]).toMatchObject({ formulaFormat: 'latex', text: 'y equals z' })
+    expect(result.resources).toContainEqual(expect.objectContaining({ kind: 'capture' }))
+    expect(result.document.items.find(item => item.kind === 'table')?.table).toMatchObject({
+      numRows: 2,
+      numCols: 2,
+      cells: expect.arrayContaining([
+        expect.objectContaining({ text: 'Method', columnHeader: true }),
+        expect.objectContaining({ text: '95', row: 1, column: 1 }),
+      ]),
+    })
   })
-  it('prints loaded original resources without changing its DOM and resets media mode', async () => {
-    const { captureLoadedWebSummaryPdf } = await import('../../electron/webSummaryCapture')
-    const contents = { isDestroyed: () => false, debugger: { attach: vi.fn(), detach: vi.fn(), isAttached: () => false,
-      sendCommand: vi.fn(async (method: string, params?: any) => liveProtocol(method, params, () => ({ height: 2000 }))) },
-      printToPDF: vi.fn(async () => Buffer.from('%PDF-1.7\noriginal')) }
-    await expect(captureLoadedWebSummaryPdf(contents as any)).resolves.toBe(Buffer.from('%PDF-1.7\noriginal').toString('base64'))
-    const expression = contents.debugger.sendCommand.mock.calls.find(([method]) => method === 'Runtime.evaluate')![1] as any
-    expect(expression.expression).not.toContain('expandWebSummaryDocument')
-    expect(expression.expression).not.toContain('style.setProperty')
-    expect(contents.debugger.sendCommand).toHaveBeenCalledWith('Emulation.setEmulatedMedia', { media: '' })
-    expect(contents.debugger.detach).toHaveBeenCalled()
+
+  it('marks content that the top rendered DOM cannot faithfully include', () => {
+    const result = parseRenderedHtml(liveSource(`<main><p>Body</p>
+      <iframe src="https://other.example/frame"></iframe><video src="movie.mp4"></video>
+      <div data-papermind-closed-shadow="true"></div><canvas width="100" height="50"></canvas>
+    </main>`))
+    expect(result.limitations.join('\n')).toContain('frame')
+    expect(result.limitations.join('\n')).toContain('视频')
+    expect(result.limitations.join('\n')).toContain('closed shadow root')
+    expect(result.resources).toContainEqual(expect.objectContaining({ kind: 'canvas' }))
   })
-  it('waits for math rendering instead of rejecting the first pending sample', async () => {
-    const { captureLoadedWebSummaryPdf } = await import('../../electron/webSummaryCapture')
-    let samples = 0
-    const contents = { isDestroyed: () => false, debugger: { attach: vi.fn(), detach: vi.fn(), isAttached: () => false,
-      sendCommand: vi.fn(async (method: string, params?: any) => liveProtocol(method, params, () => ({ pendingMath: ++samples === 1, height: 2000 }))) },
-      printToPDF: vi.fn(async () => Buffer.from('%PDF-1.7\nmath')) }
-    await expect(captureLoadedWebSummaryPdf(contents as any)).resolves.toBeTruthy()
-    expect(samples).toBeGreaterThanOrEqual(2)
-    expect(contents.printToPDF).toHaveBeenCalled()
-  })
-  it('restores script execution and detaches the inspector even when printing fails', async () => {
-    const { captureLoadedWebSummaryPdf } = await import('../../electron/webSummaryCapture')
-    const contents = { isDestroyed: () => false, debugger: { attach: vi.fn(), detach: vi.fn(), isAttached: () => false,
-      sendCommand: vi.fn(async (method: string, params?: any) => liveProtocol(method, params, () => ({ height: 2000 }))) },
-      printToPDF: vi.fn(async () => { throw new Error('printer failed') }) }
-    await expect(captureLoadedWebSummaryPdf(contents as any)).rejects.toThrow('printer failed')
-    expect(contents.debugger.sendCommand).toHaveBeenCalledWith('Emulation.setScriptExecutionDisabled', { value: true })
-    expect(contents.debugger.sendCommand).toHaveBeenCalledWith('Emulation.setScriptExecutionDisabled', { value: false })
-    expect(contents.debugger.sendCommand).toHaveBeenCalledWith('Runtime.releaseObject', { objectId: 'preparation' })
-    expect(contents.debugger.detach).toHaveBeenCalled()
-  })
-  it('rejects legacy snapshots rather than summarizing text without the original appearance', async () => {
-    await expect(captureWebSummaryPdf({ ...snapshot, archiveMhtml: undefined })).rejects.toThrow('更新缓存')
-    expect(fake.windows).toHaveLength(0)
-  })
-  it('renders a private offline snapshot and removes its resources after printing', async () => {
-    const result = await captureWebSummaryPdf(snapshot)
-    expect(Buffer.from(result, 'base64').toString()).toContain('%PDF')
-    const win = fake.windows[0]
-    expect(win.options.show).toBe(false)
-    expect(win.options.webPreferences).toMatchObject({ sandbox: true, nodeIntegration: false, javascript: false })
-    expect(win.destroyed).toBe(true)
-    expect(existsSync(win.path)).toBe(false)
-    expect(win.webContents.debugger.sendCommand).toHaveBeenCalledWith('Emulation.setEmulatedMedia', { media: 'screen' })
-    expect(win.webContents.debugger.sendCommand).toHaveBeenCalledWith('Runtime.evaluate', expect.objectContaining({ returnByValue: true, expression: expect.stringContaining('missingImages') }))
-    expect(win.webContents.executeJavaScript).not.toHaveBeenCalled()
-    const callback = vi.fn()
-    fake.handlers[0]({ url: 'https://example.org/image.png', resourceType: 'image' }, callback)
-    expect(callback).toHaveBeenCalledWith({ cancel: true })
-  })
-  it('cleans up when printing fails', async () => {
-    fake.failed = true
-    await expect(captureWebSummaryPdf(snapshot)).rejects.toThrow('print failed')
-    expect(fake.windows[0].destroyed).toBe(true)
-    expect(existsSync(fake.windows[0].path)).toBe(false)
-  })
-  it('preserves readable pages with an explicit source warning when an original image is unavailable', async () => {
-    fake.missing = true
-    await expect(captureWebSummaryPdf(snapshot)).resolves.toBeTruthy()
-    expect(fake.windows[0].webContents.printToPDF).toHaveBeenCalledWith(expect.objectContaining({
-      displayHeaderFooter: true,
-      headerTemplate: expect.stringContaining('1 original image(s) unavailable'),
+
+  it('loads authenticated images through the current session and captures canvas pixels transiently', async () => {
+    const png = await sharp({ create: { width: 2, height: 2, channels: 4, background: '#ff0000' } }).png().toBuffer()
+    const fetch = vi.fn(async () => new Response(png.buffer.slice(
+      png.byteOffset, png.byteOffset + png.byteLength,
+    ) as ArrayBuffer, {
+      status: 200, headers: { 'content-type': 'image/png', 'content-length': String(png.length) },
     }))
-    expect(fake.windows[0].destroyed).toBe(true)
-  })
-})
-
-describe('saved page completeness', () => {
-  it('allows the root scrollbar that Chromium paginates as a full webpage', async () => {
-    const { inspectWebSummaryDocument } = await import('../../electron/webSummaryCapture')
-    document.documentElement.style.overflowY = 'scroll'
-    Object.defineProperty(document.documentElement, 'clientHeight', { value: 600, configurable: true })
-    Object.defineProperty(document.documentElement, 'scrollHeight', { value: 20000, configurable: true })
-    try { expect(inspectWebSummaryDocument(document).clippedContent).toBe(false) }
-    finally { document.documentElement.style.overflowY = ''; delete (document.documentElement as any).clientHeight; delete (document.documentElement as any).scrollHeight }
-  })
-  it('recognizes rendered MathJax SVG and excludes hidden decorative images', async () => {
-    const { inspectWebSummaryDocument } = await import('../../electron/webSummaryCapture')
-    document.body.innerHTML = '<div hidden><img src="tracker.png"></div><span class="MathJax_SVG"></span><script type="math/tex">x</script>'
-    expect(inspectWebSummaryDocument(document)).toMatchObject({ missingImages: 0, pendingImages: 0, pendingMath: false })
-  })
-  it('expands nested fixed-height reading panes before pagination', async () => {
-    const { expandWebSummaryDocument } = await import('../../electron/webSummaryCapture')
-    document.body.innerHTML = '<main style="height:200px;overflow-y:auto;position:fixed"><article>First and last paragraphs</article></main>'
-    const pane = document.querySelector('main')!
-    Object.defineProperty(pane, 'scrollHeight', { value: 5000 })
-    Object.defineProperty(pane, 'clientHeight', { value: 200 })
-    const result = expandWebSummaryDocument(document)
-    expect(result.expanded).toBeGreaterThan(0)
-    expect(pane.style.height).toBe('auto')
-    expect(pane.style.overflow).toBe('visible')
-    expect(pane.style.position).toBe('static')
-    expect(pane.style.flex).toBe('0 0 auto')
-  })
-  it('keeps KaTeX accessibility MathML hidden while expanding reading panes', async () => {
-    const { expandWebSummaryDocument } = await import('../../electron/webSummaryCapture')
-    document.body.innerHTML = '<span class="katex-mathml" style="position:absolute;height:1px;width:1px;overflow-y:hidden"><span>equation</span></span>'
-    const math = document.querySelector<HTMLElement>('.katex-mathml')!
-    Object.defineProperty(math, 'scrollHeight', { value: 40 })
-    Object.defineProperty(math, 'clientHeight', { value: 1 })
-    expect(expandWebSummaryDocument(document).expanded).toBe(0)
-    expect(math.style.position).toBe('absolute')
-  })
-  it('reports canvas pixels and unresolved SVG glyphs absent from MHTML serialization', async () => {
-    const { expandWebSummaryDocument } = await import('../../electron/webSummaryCapture')
-    document.body.innerHTML = '<canvas width="100" height="100"></canvas><svg><use href="#lost-glyph" /></svg>'
-    expect(expandWebSummaryDocument(document)).toMatchObject({ unsupportedCanvases: 1, missingSvgReferences: 1 })
-  })
-})
-
-describe('generic webpage capture preparation', () => {
-  it('promotes native lazy images and restores their original attributes and scroll positions', async () => {
-    const { createWebSummaryPreparation } = await import('../../electron/webSummaryCapture')
-    document.body.innerHTML = '<article><img loading="lazy" src="figure.png"><p>Original article evidence</p></article>'
-    const image = document.querySelector('img')!
-    const preparation = createWebSummaryPreparation(document)
-    expect(image.getAttribute('loading')).toBe('eager')
-    preparation.restore()
-    expect(image.getAttribute('loading')).toBe('lazy')
-  })
-  it('detects removed original rows instead of pretending a virtualized view is complete', async () => {
-    const { createWebSummaryPreparation } = await import('../../electron/webSummaryCapture')
-    document.body.innerHTML = '<article><p>FIRST ORIGINAL ROW</p><p>Second row</p></article>'
-    const preparation = createWebSummaryPreparation(document)
-    document.querySelector('p')!.remove()
-    expect(preparation.step(1).virtualized).toBe(true)
-    preparation.restore()
-  })
-  it('ignores clipped navigation and icons while preserving the main reading pane', async () => {
-    const { inspectWebSummaryDocument } = await import('../../electron/webSummaryCapture')
-    document.body.innerHTML = '<nav style="overflow-y:auto">Navigation</nav><main><span style="overflow:hidden">Icon</span><article style="overflow-y:auto">Original article</article></main>'
-    for (const node of Array.from(document.querySelectorAll('nav, span, article'))) {
-      Object.defineProperty(node, 'clientHeight', { value: node.tagName === 'SPAN' ? 20 : 200 })
-      Object.defineProperty(node, 'scrollHeight', { value: 3000 })
+    const capturePage = vi.fn(async () => ({ toPNG: () => png }))
+    const dom = new DOMParser().parseFromString('<main><p>Evidence</p><img src="fallback.png"><canvas></canvas></main>', 'text/html')
+    const img = dom.querySelector('img')!
+    Object.defineProperty(img, 'currentSrc', { value: 'https://example.org/private/chart.png' })
+    vi.spyOn(img, 'getBoundingClientRect').mockReturnValue({ left: 2, top: 2, right: 7, bottom: 7 } as DOMRect)
+    vi.spyOn(dom.querySelector('canvas')!, 'getBoundingClientRect').mockReturnValue({
+      left: 10, top: 20, right: 110, bottom: 70,
+    } as DOMRect)
+    const executeJavaScript = vi.fn(async (script: string) =>
+      Function('document', 'innerWidth', 'innerHeight', 'return ' + script.trim())(dom, 800, 600))
+    const contents = {
+      isDestroyed: () => false,
+      getURL: () => 'https://example.org/article',
+      session: { fetch },
+      capturePage,
+      executeJavaScript,
     }
-    expect(inspectWebSummaryDocument(document).clippedContent).toBe(true)
-    document.querySelector('article')!.remove()
-    expect(inspectWebSummaryDocument(document).clippedContent).toBe(false)
+    const source = liveSource(`<main><p>Evidence</p>
+      <img src="https://example.org/wrong-fallback.png" alt="Private chart">
+      <canvas aria-label="Interactive plot" data-papermind-rect='{"x":10,"y":20,"width":100,"height":50}'></canvas>
+    </main>`)
+    const prepared = await prepareLiveWebSummary(contents as any, 'summary-1', source)
+
+    expect(fetch).toHaveBeenCalledWith('https://example.org/private/chart.png', {
+      credentials: 'include', redirect: 'follow', signal: expect.anything(),
+    })
+    expect(capturePage).toHaveBeenCalledWith({ x: 10, y: 20, width: 100, height: 50 })
+    expect(prepared.candidates).toHaveLength(1)
+    const images = prepared.input.document.items.flatMap(item => item.images)
+    expect(images.map(image => image.assetId)).toEqual([prepared.candidates[0].id, prepared.candidates[0].id])
+    expect(images.filter(image => image.data?.startsWith('data:image/png;base64,'))).toHaveLength(1)
+    expect(JSON.stringify(prepared.input)).not.toContain('Cookie')
+    expect(JSON.stringify(prepared.input)).not.toContain('session=')
   })
-  it('does not mistake a small live counter or changing navigation for virtualized article rows', async () => {
-    const { createWebSummaryPreparation } = await import('../../electron/webSummaryCapture')
-    document.body.innerHTML = '<nav><li>Navigation</li></nav><article><p>Original article evidence with a live count: 1.</p></article>'
-    const preparation = createWebSummaryPreparation(document)
-    document.querySelector('li')!.remove()
-    document.querySelector('p')!.textContent = 'Original article evidence with a live count: 2.'
-    expect(preparation.step(1).virtualized).toBe(false)
-    preparation.restore()
+
+  it('extracts blob images inside the page without exposing site state', async () => {
+    const png = await sharp({ create: { width: 1, height: 1, channels: 4, background: '#00ff00' } }).png().toBuffer()
+    const executeJavaScript = vi.fn(async (script: string) => script.includes('document.documentElement') ? [] : png.toString('base64'))
+    const contents = {
+      isDestroyed: () => false,
+      getURL: () => 'https://example.org/article',
+      session: { fetch: vi.fn() },
+      capturePage: vi.fn(),
+      executeJavaScript,
+    }
+    const prepared = await prepareLiveWebSummary(contents as any, 'summary-blob', liveSource(
+      '<main><img src="blob:https://example.org/asset" alt="Blob chart"></main>',
+    ))
+    expect(prepared.candidates).toHaveLength(1)
+    expect(executeJavaScript.mock.calls.some(([script]) => script.includes('fetch("blob:'))).toBe(true)
   })
-  it('classifies embedded frame content explicitly instead of silently truncating it', async () => {
-    const { inspectWebSummaryDocument } = await import('../../electron/webSummaryCapture')
-    document.body.innerHTML = '<article>Parent article<iframe title="Embedded article"></iframe></article>'
-    expect(inspectWebSummaryDocument(document).embeddedFrames).toBe(1)
+
+  it('discards all candidates when navigation changes during resource capture', async () => {
+    const png = await sharp({ create: { width: 1, height: 1, channels: 4, background: '#ffffff' } }).png().toBuffer()
+    let url = 'https://example.org/article'
+    const contents = {
+      isDestroyed: () => false,
+      getURL: () => url,
+      session: { fetch: vi.fn(async () => {
+        url = 'https://example.org/other'
+        return new Response(png.buffer.slice(
+          png.byteOffset, png.byteOffset + png.byteLength,
+        ) as ArrayBuffer, { status: 200, headers: { 'content-type': 'image/png' } })
+      }) },
+      capturePage: vi.fn(),
+      executeJavaScript: vi.fn(async () => []),
+    }
+    await expect(prepareLiveWebSummary(contents as any, 'summary-race', liveSource(
+      '<main><img src="https://example.org/private.png" alt="Private"></main>',
+    ))).rejects.toThrow('网页已变化，请重试')
+    expect(contents.capturePage).not.toHaveBeenCalled()
+  })
+
+  it('rejects a same-URL navigation generation mismatch before acquiring resources', async () => {
+    const contents = {
+      isDestroyed: () => false,
+      getURL: () => 'https://example.org/article',
+      session: { fetch: vi.fn() },
+      capturePage: vi.fn(),
+      executeJavaScript: vi.fn(),
+    }
+    setLiveWebNavigationGeneration(contents as any, 5)
+    await expect(prepareLiveWebSummary(contents as any, 'summary-generation', liveSource(
+      '<main><img src="https://example.org/private.png" alt="Private"></main>',
+    ))).rejects.toThrow('网页已变化，请重试')
+    expect(contents.executeJavaScript).not.toHaveBeenCalled()
+  })
+  it('retains div/main prose and nested inline images with the document base URL', () => {
+    const parsed = parseRenderedHtml(liveSource(`<head><base href="https://cdn.example.org/fig/"></head>
+      <main>opening<div>ordinary prose <span>continues</span></div>
+      <p>paragraph <a><em><img src="plot.png" alt="plot"></em></a></p>finish</main>`))
+    const text = parsed.document.items.map(item => item.text).join(' ')
+    for (const expected of ['opening', 'ordinary prose', 'continues', 'paragraph', 'finish']) expect(text).toContain(expected)
+    expect(parsed.resources).toEqual([expect.objectContaining({ url: 'https://cdn.example.org/fig/plot.png', tag: 'img' })])
+  })
+  it('cancels a chunked response as soon as it exceeds 12 MiB without Content-Length', async () => {
+    let chunks = 0
+    let cancelled = false
+    const response = new Response(new ReadableStream({
+      pull(controller) {
+        chunks++
+        controller.enqueue(new Uint8Array(1024 * 1024))
+      },
+      cancel() { cancelled = true },
+    }))
+    const contents = {
+      getURL: () => 'https://example.org/article', isDestroyed: () => false,
+      executeJavaScript: async () => [], session: { fetch: async () => response },
+    }
+    const result = await prepareLiveWebSummary(contents as any, 'bounded', liveSource('<main>body<img src="/stream"></main>'))
+    expect(result.input.document.warnings.join(' ')).toContain('大小超出')
+    expect(chunks).toBeLessThanOrEqual(14)
+    expect(cancelled).toBe(true)
+    expect(result.candidates).toEqual([])
+  })
+
+  it('aborts a stalled fetch during preparation and releases its owner before registration', async () => {
+    const registry = new WebSummaryTaskRegistry()
+    let signal!: AbortSignal
+    const contents = {
+      getURL: () => 'https://example.org/article', isDestroyed: () => false, executeJavaScript: async () => [],
+      session: { fetch: vi.fn((_url, options) => new Promise((_resolve, reject) => {
+        signal = options.signal
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })) },
+    }
+    const run = registry.prepare('stalled', 'page-1', owner => prepareLiveWebSummary(contents as any, 'stalled',
+      liveSource('<main>body<img src="/stalled"></main>'), owner))
+    await vi.waitFor(() => expect(contents.session.fetch).toHaveBeenCalledOnce())
+    registry.cancelSummary('stalled')
+    await expect(run).rejects.toThrow('取消')
+    expect(signal.aborted).toBe(true)
+    expect(registry.size).toBe(0)
+  })
+  it('uses a deadline to cancel a stalled chunk stream after response headers arrive', async () => {
+    const clock = new AbortController()
+    const deadline = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(clock.signal)
+    const cancel = vi.fn()
+    const response = new Response(new ReadableStream({ cancel }))
+    const contents = {
+      getURL: () => 'https://example.org/article', isDestroyed: () => false, executeJavaScript: async () => [],
+      session: { fetch: vi.fn(async () => response) },
+    }
+    try {
+      const run = prepareLiveWebSummary(contents as any, 'timeout', liveSource('<p>body<img src="/slow"></p>'))
+      await vi.waitFor(() => expect(response.body?.locked).toBe(true))
+      expect(deadline).toHaveBeenCalledWith(30_000)
+      clock.abort(new Error('capture deadline'))
+      await expect(run).rejects.toThrow('capture deadline')
+      expect(cancel).toHaveBeenCalledOnce()
+    } finally { deadline.mockRestore() }
   })
 })

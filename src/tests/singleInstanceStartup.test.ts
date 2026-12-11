@@ -31,6 +31,7 @@ const startup = vi.hoisted(() => {
     initDb: vi.fn(),
     registerIpc: vi.fn(),
     handleProtocol: vi.fn(),
+    registerSchemes: vi.fn(),
   }
 })
 
@@ -45,16 +46,15 @@ vi.mock('electron', () => ({
     getAppPath: () => '/app',
   },
   BrowserWindow: startup.Window,
-  protocol: { registerSchemesAsPrivileged: vi.fn(), handle: startup.handleProtocol },
+  protocol: { registerSchemesAsPrivileged: startup.registerSchemes, handle: startup.handleProtocol },
   nativeImage: { createFromPath: vi.fn() },
   net: { fetch: vi.fn() },
   shell: { openExternal: vi.fn() },
 }))
-vi.mock('../../electron/db', () => ({ initDb: startup.initDb, paperApi: { filePath: vi.fn() } }))
+vi.mock('../../electron/db', () => ({ initDb: startup.initDb, getDocumentRepository: vi.fn(), getDocumentsRoot: vi.fn() }))
 vi.mock('../../electron/ipc', () => ({ registerIpc: startup.registerIpc }))
 vi.mock('../../electron/branding', () => ({ configureIdentity: vi.fn(), getIconPath: () => '/icon.png' }))
 vi.mock('../../electron/webPreview', () => ({ registerPreviewWindow: vi.fn(), unregisterPreviewWindow: vi.fn() }))
-vi.mock('../../electron/paperProtocol', () => ({ servePaperRequest: vi.fn() }))
 
 let finishReady: () => void
 beforeEach(() => {
@@ -93,6 +93,7 @@ describe('single instance main process startup', () => {
     expect(startup.initDb).not.toHaveBeenCalled()
     expect(startup.registerIpc).not.toHaveBeenCalled()
     expect(startup.handleProtocol).not.toHaveBeenCalled()
+    expect(startup.registerSchemes).not.toHaveBeenCalled()
     expect(startup.windows).toHaveLength(0)
     expect(startup.requestLock).toHaveBeenCalledOnce()
     expect(startup.quit).toHaveBeenCalledOnce()
@@ -104,13 +105,17 @@ describe('single instance main process startup', () => {
     expect(startup.requestLock).toHaveBeenCalledOnce()
     expect(startup.initDb).not.toHaveBeenCalled()
     expect(startup.windows).toHaveLength(0)
+    // The managed document protocol is the only privileged local scheme.
+    expect(startup.registerSchemes).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ scheme: 'papermind-document' })])
+    expect(startup.registerSchemes.mock.invocationCallOrder[0]).toBeLessThan(startup.whenReady.mock.invocationCallOrder[0])
 
     await ready()
 
     expect(startup.quit).not.toHaveBeenCalled()
     expect(startup.initDb).toHaveBeenCalledOnce()
     expect(startup.registerIpc).toHaveBeenCalledOnce()
-    expect(startup.handleProtocol).toHaveBeenCalledWith('papermind-paper', expect.any(Function))
+    expect(startup.handleProtocol).toHaveBeenCalledExactlyOnceWith('papermind-document', expect.any(Function))
+    expect(startup.initDb.mock.invocationCallOrder[0]).toBeLessThan(startup.handleProtocol.mock.invocationCallOrder[0])
     expect(startup.windows).toHaveLength(1)
     expect(startup.requestLock.mock.invocationCallOrder[0]).toBeLessThan(startup.whenReady.mock.invocationCallOrder[0])
     expect(startup.initDb.mock.invocationCallOrder[0]).toBeLessThan(startup.registerIpc.mock.invocationCallOrder[0])

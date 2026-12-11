@@ -34,8 +34,8 @@ const INDEX_JSON = JSON.stringify({
 
 describe('来源芯片与跳转一致性（#1）', () => {
   beforeEach(() => {
-    vi.mocked(window.db.paper.readFile).mockResolvedValue('PDF')
-    vi.mocked(window.db.paper.list).mockResolvedValue([])
+    vi.mocked(window.db.document.readPdfSource).mockResolvedValue('PDF')
+    vi.mocked(window.db.document.list).mockResolvedValue([])
     setActivePinia(createPinia())
     mockDb().chat.listConversations.mockResolvedValue([])
     mockDb().chat.addMessage.mockClear()
@@ -44,7 +44,7 @@ describe('来源芯片与跳转一致性（#1）', () => {
     mockDb().index.get.mockResolvedValue({ indexJson: INDEX_JSON, pagesJson: JSON.stringify(['p0', 'p1', 'p2', 'p3']) })
   })
 
-  it('芯片文本页区间与 startPage 一致，且带 paperId', async () => {
+  it('芯片文本页区间与 startPage 一致，且带 documentId', async () => {
     global.fetch = vi.fn()
       .mockResolvedValueOnce(sse('答案')) // 生成
     const store = useChatStore()
@@ -57,7 +57,7 @@ describe('来源芯片与跳转一致性（#1）', () => {
     for (const ref of assistant.sources!) {
       const match = /第 (\d+)/.exec(ref.label)
       if (match && ref.startPage !== undefined) expect(Number(match[1])).toBe(ref.startPage + 1)
-      expect(ref.paperId).toBe('p1')
+      expect(ref.documentId).toBe('p1')
       expect(typeof ref.endPage).toBe('number')
     }
   })

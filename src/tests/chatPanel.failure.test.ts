@@ -13,7 +13,7 @@ let wrapper: VueWrapper | undefined
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.restoreAllMocks() })
 
 const failedConv = (): Conversation => ({
-  id: 'c1', title: 't', paperIds: [], createdAt: 0,
+  id: 'c1', title: 't', documentIds: [], createdAt: 0,
   messages: [
     { id: 'm1', role: 'user', content: '你好', timestamp: 1 },
     { id: 'm2', role: 'assistant', content: '', timestamp: 2, error: 'LLM 请求失败 (401)：缺少 API Key' },
@@ -22,7 +22,7 @@ const failedConv = (): Conversation => ({
 
 /** 尚无失败卡的会话：用于观察「store 完全没落卡」时的兜底反馈。 */
 const healthyConv = (): Conversation => ({
-  id: 'c1', title: 't', paperIds: [], createdAt: 0,
+  id: 'c1', title: 't', documentIds: [], createdAt: 0,
   messages: [{ id: 'm1', role: 'user', content: '你好', timestamp: 1 }],
 })
 

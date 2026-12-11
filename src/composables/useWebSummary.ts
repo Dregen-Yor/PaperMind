@@ -1,88 +1,295 @@
-import { computed, reactive, ref, watch, type Ref } from 'vue'
-import { useVisualSummaryStore } from '../stores/visualSummary'
+import { computed, ref, shallowRef, watch, type Ref } from 'vue'
 import { useChatStore, type LLMProfile } from '../stores/chat'
-import type { ParsedSummaryInput } from '../utils/parsedSummary'
-import type { WebSnapshotPreview } from '../types/webQa'
+import type { DbApi } from '../types/ipcContract'
+import type { LiveWebNavigation, PreviewApi, WebSourceMetadata } from '../types/webPreview'
+import type { LiveWebPageSummary } from '../types/webQa'
+import type { WebSummaryRecord } from '../types/webSummary'
+import { requestParsedSummary, type ParsedSummaryInput } from '../utils/parsedSummary'
 
-// These tasks outlive their view. Closing the preview must not close the separate
-// HTML parser or cancel the model request.
-const pending = new WeakMap<object, Map<string, Promise<ParsedSummaryInput>>>()
-const captures = new WeakMap<object, Record<string, { busy: boolean; error: string; pageId: string }>>()
-const revisions = new WeakMap<object, Map<string, number>>()
-export function webSummaryHash(snapshot: WebSnapshotPreview) {
-  return `${snapshot.id}:${snapshot.contentHash}:${snapshot.capturedAt}`
+type SummaryResult = Awaited<ReturnType<typeof requestParsedSummary>>
+type WebSummaryRepository = DbApi['webSummary']
+
+interface WebSummaryDependencies {
+  repository: WebSummaryRepository
+  preview: Pick<PreviewApi, 'prepareSummary'>
+  getNavigation: () => LiveWebNavigation
+  getProfile: () => LLMProfile
+  requestSummary: (
+    input: ParsedSummaryInput,
+    profile: LLMProfile,
+    previous?: string,
+    signal?: AbortSignal,
+  ) => Promise<SummaryResult>
+  randomUUID?: () => string
+  now?: () => number
 }
 
-export function useWebSummary(selected: Ref<WebSnapshotPreview | null>) {
-  const store = useVisualSummaryStore()
-  const chat = useChatStore()
-  if (!pending.has(store)) pending.set(store, new Map())
-  if (!captures.has(store)) captures.set(store, reactive({}))
-  if (!revisions.has(store)) revisions.set(store, new Map())
-  const sourceRevisions = revisions.get(store)!
-  const tasks = pending.get(store)!
-  const captureStates = captures.get(store)!
+interface WebSummaryJob {
+  summaryId: string
+  pageId: string
+  controller: AbortController
+  promise: Promise<WebSummaryRecord>
+  navigation: LiveWebNavigation
+}
+
+// Application-owned jobs intentionally outlive every view/composable instance.
+const jobs = new Map<string, WebSummaryJob>()
+type WebSummaryOwner = Pick<WebSummaryJob, 'pageId' | 'navigation'>
+const jobChange = shallowRef<WebSummaryOwner | null>(null)
+function notifyJob(job: WebSummaryJob) {
+  jobChange.value = { pageId: job.pageId, navigation: job.navigation }
+}
+
+function cloneProfile(profile: LLMProfile): LLMProfile {
+  return { ...profile }
+}
+
+function messageOf(cause: unknown, fallback: string) {
+  return cause instanceof Error && cause.message ? cause.message : fallback
+}
+
+function cancelJobsForPage(pageId: string) {
+  for (const job of jobs.values()) {
+    if (job.pageId === pageId) job.controller.abort(new Error('摘要任务已取消'))
+  }
+}
+
+export function createWebSummaryController(
+  selectedPage: Ref<LiveWebPageSummary | null>,
+  currentSource: Ref<WebSourceMetadata | null>,
+  deps: WebSummaryDependencies,
+) {
+  const summaries = ref<WebSummaryRecord[]>([])
+  const selectedSummaryId = ref('')
   const cacheLoading = ref(false)
-  const cacheError = ref('')
-  const state = computed(() => selected.value ? store.states[`web:${selected.value.id}`] : undefined)
-  const capture = computed(() => selected.value ? captureStates[selected.value.id] : undefined)
-  const busy = computed(() => !!(capture.value?.busy || state.value?.preparing || state.value?.generating))
-  const error = computed(() => capture.value?.error || state.value?.error || cacheError.value)
-  const progress = computed(() => capture.value?.busy ? '正在解析已保存网页的正文与素材…' : state.value?.progress || '正在处理原文…')
-  let version = 0
-  watch(selected, async snapshot => {
-    const current = ++version
-    cacheError.value = ''
-    cacheLoading.value = !!snapshot
-    if (!snapshot) return
-    try { await store.load('web', snapshot.id, webSummaryHash(snapshot)) }
-    catch (cause) { if (version === current) cacheError.value = cause instanceof Error ? cause.message : '摘要读取失败' }
-    finally { if (version === current) cacheLoading.value = false }
-  }, { immediate: true })
+  const localError = ref('')
+  let selectionVersion = 0
+  const randomUUID = deps.randomUUID ?? (() => globalThis.crypto.randomUUID())
+  const now = deps.now ?? (() => Date.now())
 
-  async function inputFor(snapshot: WebSnapshotPreview): Promise<ParsedSummaryInput> {
-    const key = webSummaryHash(snapshot)
-    const existing = tasks.get(key)
-    if (existing) return existing
-    const revision = sourceRevisions.get(snapshot.id) ?? 0
-    const check = () => { if ((sourceRevisions.get(snapshot.id) ?? 0) !== revision) throw new Error('任务已取消') }
-    const run = (async () => {
-      captureStates[snapshot.id] = { busy: true, error: '', pageId: snapshot.pageId }
-      try {
-        const input = await window.db.documentSummary.parse('web', snapshot.id)
-        check()
-        if (input.kind !== 'web' || input.sourceId !== snapshot.id || input.sourceHash !== key) throw new Error('网页快照版本已变化，请重新选择后生成')
-        return input
-      } catch (cause) {
-        if ((sourceRevisions.get(snapshot.id) ?? 0) === revision) captureStates[snapshot.id].error = cause instanceof Error ? cause.message : '网页解析失败'
-        throw cause
-      } finally { if ((sourceRevisions.get(snapshot.id) ?? 0) === revision) captureStates[snapshot.id].busy = false }
-    })()
-    tasks.set(key, run)
-    try { return await run } finally { if (tasks.get(key) === run) tasks.delete(key) }
+  const selectedSummary = computed(() => summaries.value.find(summary =>
+    summary.id === selectedSummaryId.value) ?? summaries.value[0] ?? null)
+  const busy = computed(() => {
+    void jobChange.value
+    const pageId = selectedPage.value?.id
+    if (!pageId) return false
+    let navigation: LiveWebNavigation
+    try { navigation = deps.getNavigation() } catch { return false }
+    return [...jobs.values()].some(job => job.pageId === pageId
+      && job.navigation.finalUrl === navigation.finalUrl
+      && job.navigation.navigationGeneration === navigation.navigationGeneration)
+  })
+  const error = computed(() => localError.value
+    || (selectedSummary.value && ['failed', 'cancelled', 'interrupted'].includes(selectedSummary.value.status)
+      ? selectedSummary.value.error : ''))
+  const progress = computed(() => busy.value ? '正在读取当前网页并生成摘要…'
+    : selectedSummary.value?.status === 'completed' ? '摘要已完成' : '')
+  const sourceMatch = computed<'same' | 'changed' | 'unknown'>(() => {
+    if (!selectedSummary.value || !currentSource.value) return 'unknown'
+    return selectedSummary.value.sourceHash === currentSource.value.sourceHash ? 'same' : 'changed'
+  })
+
+  async function refresh(owner?: WebSummaryOwner) {
+    if (owner && !ownsSelection(owner)) return
+    const pageId = selectedPage.value?.id
+    const version = ++selectionVersion
+    localError.value = ''
+    if (!pageId) {
+      summaries.value = []
+      selectedSummaryId.value = ''
+      return
+    }
+    cacheLoading.value = true
+    try {
+      const records = await deps.repository.listByPage(pageId)
+      if (version !== selectionVersion || selectedPage.value?.id !== pageId || owner && !ownsSelection(owner)) return
+      summaries.value = records
+      if (!records.some(record => record.id === selectedSummaryId.value)) {
+        selectedSummaryId.value = records[0]?.id ?? ''
+      }
+    } catch (cause) {
+      if (version === selectionVersion && (!owner || ownsSelection(owner))) localError.value = messageOf(cause, '摘要历史读取失败')
+    } finally {
+      if (version === selectionVersion) cacheLoading.value = false
+    }
   }
 
-  async function prepare(snapshot: WebSnapshotPreview) {
-    const source = { ...snapshot }
-    const profile = JSON.parse(JSON.stringify(chat.chatProfile)) as LLMProfile
-    return store.prepare(await inputFor(source), profile)
+  watch(jobChange, owner => {
+    if (owner && ownsSelection(owner)) void refresh(owner)
+  }, { flush: 'sync' })
+  watch(() => selectedPage.value?.id, () => {
+    summaries.value = []
+    selectedSummaryId.value = ''
+    void refresh()
+  }, { immediate: true, flush: 'sync' })
+
+  function navigationChanged(url: string, stable: boolean, failed: boolean) {
+    selectionVersion++
+    cacheLoading.value = false
+    localError.value = ''
+    const page = selectedPage.value
+    if (!page || !stable && !failed) return
+    if (url === page.entryUrl || url === page.lastFinalUrl) {
+      if (failed) void refresh()
+      else void refresh({ pageId: page.id, navigation: deps.getNavigation() })
+    } else {
+      summaries.value = []
+      selectedSummaryId.value = ''
+    }
   }
-  async function generate(force = false) {
-    if (!selected.value) throw new Error('请先保存或选择网页快照')
-    const source = { ...selected.value }
-    const profile = JSON.parse(JSON.stringify(chat.chatProfile)) as LLMProfile
-    return store.generate(await inputFor(source), profile, force)
+
+  function selectSummary(id: string) {
+    if (!summaries.value.some(summary => summary.id === id)) throw new Error('网页摘要不存在')
+    selectedSummaryId.value = id
   }
-  function cancel(sourceId = selected.value?.id) {
-    if (!sourceId) return
-    sourceRevisions.set(sourceId, (sourceRevisions.get(sourceId) ?? 0) + 1)
-    if (captureStates[sourceId]) { captureStates[sourceId].busy = false; captureStates[sourceId].error = '' }
-    for (const key of tasks.keys()) if (key.startsWith(`${sourceId}:`)) tasks.delete(key)
-    store.cancel('web', sourceId)
+
+  function ownsSelection(job: WebSummaryOwner) {
+    if (selectedPage.value?.id !== job.pageId) return false
+    try {
+      const navigation = deps.getNavigation()
+      return navigation.finalUrl === job.navigation.finalUrl
+        && navigation.navigationGeneration === job.navigation.navigationGeneration
+    } catch { return false }
   }
+
+  async function execute(job: WebSummaryJob, page: LiveWebPageSummary,
+    profile: LLMProfile, navigation: LiveWebNavigation): Promise<WebSummaryRecord> {
+    let taskId: string | undefined
+    let started = false
+    let cancellation: Promise<unknown> | undefined
+    const cancelStarted = () => {
+      cancellation ??= deps.repository.cancel(job.summaryId, '摘要任务已取消', now()).catch(() => {})
+    }
+    const cancelPreparing = () => {
+      // The main process registers this ID before reading any remote resources.
+      void deps.repository.cancel(job.summaryId, '摘要任务已取消', now()).catch(() => {})
+    }
+    job.controller.signal.addEventListener('abort', cancelPreparing, { once: true })
+    try {
+      const preparation = await deps.preview.prepareSummary({
+        summaryId: job.summaryId,
+        pageId: page.id,
+        entryUrl: page.entryUrl,
+        ...navigation,
+      })
+      taskId = preparation.taskId
+      if (preparation.input.kind !== 'web' || preparation.input.sourceId !== page.id
+        || preparation.input.sourceHash !== preparation.source.sourceHash) {
+        throw new Error('网页摘要材料与当前网页不匹配')
+      }
+      const createdAt = now()
+      await deps.repository.start({
+        id: job.summaryId,
+        pageId: page.id,
+        modelId: profile.id,
+        source: preparation.source,
+        createdAt,
+      }, preparation.taskId)
+      started = true
+      notifyJob(job)
+      job.controller.signal.removeEventListener('abort', cancelPreparing)
+      job.controller.signal.addEventListener('abort', cancelStarted, { once: true })
+      job.controller.signal.throwIfAborted()
+      if (ownsSelection(job)) selectedSummaryId.value = job.summaryId
+      const result = await deps.requestSummary(preparation.input, profile, '', job.controller.signal)
+      job.controller.signal.throwIfAborted()
+      return await deps.repository.complete({
+        id: job.summaryId,
+        taskId: preparation.taskId,
+        content: result.content,
+        truncated: result.truncated,
+        updatedAt: now(),
+      })
+    } catch (cause) {
+      const cancelled = job.controller.signal.aborted
+      const reason = cancelled ? '摘要任务已取消' : messageOf(cause, '网页摘要生成失败')
+      if (cancelled) {
+        cancelStarted()
+        await cancellation
+      }
+      else if (taskId && started) await deps.repository.fail(job.summaryId, reason, now(), taskId).catch(() => {})
+      else if (taskId) await deps.repository.cancel(job.summaryId, reason, now()).catch(() => {})
+      throw new Error(reason, { cause })
+    } finally {
+      job.controller.signal.removeEventListener('abort', cancelPreparing)
+      job.controller.signal.removeEventListener('abort', cancelStarted)
+      jobs.delete(job.summaryId)
+      notifyJob(job)
+      if (ownsSelection(job)) await refresh(job)
+    }
+  }
+
+  async function generate(_force = false, navigation = deps.getNavigation(), profile = cloneProfile(deps.getProfile())): Promise<WebSummaryRecord> {
+    const page = selectedPage.value ? { ...selectedPage.value } : null
+    if (!page) throw new Error('请先打开或选择网页')
+    // A new explicit generation replaces only an unfinished task for this page.
+    for (const job of jobs.values()) {
+      if (job.pageId === page.id && job.navigation.navigationGeneration === navigation.navigationGeneration
+        && job.navigation.finalUrl === navigation.finalUrl) job.controller.abort(new Error('摘要任务已取消'))
+    }
+    const summaryId = randomUUID()
+    const controller = new AbortController()
+    const job: WebSummaryJob = {
+      summaryId,
+      pageId: page.id,
+      controller,
+      promise: Promise.resolve(null as unknown as WebSummaryRecord),
+      navigation,
+    }
+    job.promise = execute(job, page, profile, navigation)
+    jobs.set(summaryId, job)
+    notifyJob(job)
+    localError.value = ''
+    try {
+      const result = await job.promise
+      if (ownsSelection(job)) selectedSummaryId.value = result.id
+      return result
+    } catch (cause) {
+      if (ownsSelection(job)) localError.value = messageOf(cause, '网页摘要生成失败')
+      throw cause
+    }
+  }
+
+  function cancel(summaryId?: string) {
+    const target = summaryId ? jobs.get(summaryId) : [...jobs.values()].findLast(ownsSelection)
+    target?.controller.abort(new Error('摘要任务已取消'))
+  }
+
   function cancelPage(pageId: string) {
-    for (const [sourceId, capture] of Object.entries(captureStates)) if (capture.pageId === pageId) cancel(sourceId)
-    if (selected.value?.pageId === pageId) cancel(selected.value.id)
+    cancelJobsForPage(pageId)
   }
-  return { state, busy, error, progress, cacheLoading, prepare, generate, cancel, cancelPage }
+
+  function readAsset(id: string) {
+    return selectedSummary.value ? deps.repository.readAsset(id, selectedSummary.value.id) : Promise.resolve(null)
+  }
+
+  return {
+    summaries,
+    selectedSummaryId,
+    selectedSummary,
+    busy,
+    error,
+    progress,
+    cacheLoading,
+    sourceMatch,
+    refresh,
+    selectSummary,
+    navigationChanged,
+    generate,
+    cancel,
+    cancelPage,
+    readAsset,
+  }
+}
+
+export function useWebSummary(selected: Ref<LiveWebPageSummary | null>,
+  currentSource: Ref<WebSourceMetadata | null>, getNavigation: () => LiveWebNavigation) {
+  const chat = useChatStore()
+  return createWebSummaryController(selected, currentSource, {
+    repository: window.db.webSummary,
+    preview: window.preview,
+    getProfile: () => chat.chatProfile,
+    getNavigation,
+    requestSummary: requestParsedSummary,
+  })
 }

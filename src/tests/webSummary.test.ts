@@ -1,75 +1,332 @@
+import { effectScope, nextTick, ref } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { effectScope, nextTick, reactive, ref } from 'vue'
-import { useWebSummary } from '../composables/useWebSummary'
-import type { WebSnapshotPreview } from '../types/webQa'
-const fake = vi.hoisted(() => ({ store: null as any, profile: { id: 'model', model: 'deepseek-flash' }, render: vi.fn() }))
-vi.mock('../stores/visualSummary', () => ({ useVisualSummaryStore: () => fake.store }))
-vi.mock('../stores/chat', () => ({ useChatStore: () => ({ chatProfile: fake.profile }) }))
-vi.mock('../utils/visualSummaryPdf', () => ({ renderSummaryPdf: fake.render }))
-const snapshot = (id: string): WebSnapshotPreview => ({ id, pageId: 'page', title: id, finalUrl: 'https://example.org',
-  capturedAt: 1, byteLength: 1, contentHash: 'same-text', hasOriginalAppearance: true, preview: { blocks: [], truncated: false } })
-const parsed = (id: string) => ({ kind: 'web' as const, sourceId: id, title: id, sourceHash: `${id}:same-text:1`, parserKey: 'html-v1', document: { version: 1 as const, warnings: [], items: [{ id: 'text-1', kind: 'text' as const, text: '正文', caption: '', pages: [], regions: [], images: [] }] } })
-beforeEach(() => {
-  fake.store = { states: reactive({}), load: vi.fn(async () => {}), prepare: vi.fn(async () => ({})),
-    cancel: vi.fn(), generate: vi.fn(async () => ({ content: 'done', truncated: false })) }
-  fake.render.mockResolvedValue([{ page: 0, width: 100, height: 100, data: 'data:image/png;base64,a' }])
-  window.preview = { summaryPdf: vi.fn(async () => 'pdf') } as any
-  window.db.documentSummary.parse = vi.fn(async (_kind, id) => parsed(id))
-})
-describe('saved webpage HTML summary', () => {
-  it('loads saved summary without capturing or sending model requests', async () => {
-    const scope = effectScope()
-    scope.run(() => useWebSummary(ref(snapshot('a'))))
-    await nextTick()
-    expect(fake.store.load).toHaveBeenCalledWith('web', 'a', expect.stringContaining('a:'))
-    expect(window.preview.summaryPdf).not.toHaveBeenCalled()
-    expect(fake.store.prepare).not.toHaveBeenCalled()
-    scope.stop()
+import { createWebSummaryController } from '../composables/useWebSummary'
+import type { LLMProfile } from '../stores/chat'
+import type { WebSourceMetadata } from '../types/webPreview'
+import type { LiveWebPageSummary } from '../types/webQa'
+import type { WebSummaryRecord, WebSummaryStartInput } from '../types/webSummary'
+import type { ParsedSummaryInput } from '../utils/parsedSummary'
+
+type RequestSummary = (
+  input: ParsedSummaryInput,
+  profile: LLMProfile,
+  previous?: string,
+  signal?: AbortSignal,
+) => Promise<{ content: string; truncated: boolean; usage: null; elapsedMs: number }>
+type WebPreparationFixture = {
+  taskId: string
+  source: WebSourceMetadata
+  input: ReturnType<typeof parsed>
+}
+
+const profile: LLMProfile = {
+  id: 'summary-model',
+  name: 'Summary model',
+  provider: 'openai',
+  model: 'summary-model',
+  apiKey: 'key',
+  baseUrl: 'https://api.example.org',
+  temperature: 0,
+  maxTokens: 0,
+  topK: 0,
+  systemPrompt: '',
+}
+
+function page(id = 'page-1'): LiveWebPageSummary {
+  return {
+    id,
+    entryUrl: `https://example.org/${id}`,
+    lastFinalUrl: `https://example.org/${id}`,
+    title: id,
+    createdAt: 1,
+    lastOpenedAt: 2,
+    sessionCount: 0,
+    summaryCount: 0,
+  }
+}
+
+function source(hash = 'a'.repeat(64)): WebSourceMetadata {
+  return {
+    sourceUrl: 'https://example.org/page-1?rendered=1',
+    sourceTitle: 'Rendered page',
+    sourceHash: hash,
+    sourceReadAt: 10,
+  }
+}
+
+function parsed(pageId = 'page-1', hash = 'a'.repeat(64)) {
+  return {
+    kind: 'web' as const,
+    sourceId: pageId,
+    title: 'Rendered page',
+    sourceHash: hash,
+    parserKey: 'rendered-live-web-v1',
+    document: {
+      version: 1 as const,
+      warnings: [],
+      items: [{
+        id: 'text-1',
+        kind: 'text' as const,
+        text: '完整正文',
+        caption: '',
+        pages: [],
+        regions: [],
+        images: [],
+      }],
+    },
+  }
+}
+
+function clone<T>(value: T): T {
+  return structuredClone(value)
+}
+
+function harness(initial: WebSummaryRecord[] = []) {
+  const records = new Map(initial.map(record => [record.id, clone(record)]))
+  const trace: string[] = []
+  let id = 0
+  let task = 0
+  let clock = 100
+  const repository = {
+    listByPage: vi.fn(async (pageId: string) => [...records.values()]
+      .filter(record => record.pageId === pageId)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map(clone)),
+    get: vi.fn(async (summaryId: string) => clone(records.get(summaryId) ?? null)),
+    start: vi.fn(async (input: WebSummaryStartInput) => {
+      trace.push(`start:${input.id}`)
+      const record: WebSummaryRecord = {
+        id: input.id,
+        pageId: input.pageId,
+        content: '',
+        status: 'generating',
+        error: '',
+        modelId: input.modelId,
+        truncated: false,
+        ...input.source,
+        createdAt: input.createdAt,
+        updatedAt: input.createdAt,
+      }
+      records.set(record.id, record)
+      return clone(record)
+    }),
+    complete: vi.fn(async (input: { id: string; taskId: string; content: string; truncated: boolean; updatedAt: number }) => {
+      trace.push(`complete:${input.taskId}`)
+      const record = records.get(input.id)!
+      Object.assign(record, {
+        content: input.content,
+        status: 'completed',
+        error: '',
+        truncated: input.truncated,
+        updatedAt: input.updatedAt,
+      })
+      return clone(record)
+    }),
+    fail: vi.fn(async (summaryId: string, error: string, updatedAt: number) => {
+      const record = records.get(summaryId)!
+      Object.assign(record, { status: 'failed', error, updatedAt })
+      return clone(record)
+    }),
+    cancel: vi.fn(async (summaryId: string, error: string, updatedAt: number) => {
+      const record = records.get(summaryId)!
+      Object.assign(record, { status: 'cancelled', error, updatedAt })
+      return clone(record)
+    }),
+    readAsset: vi.fn(async (assetId: string) => assetId === 'referenced'
+      ? 'data:image/png;base64,AAAA' : null),
+  }
+  const preview = {
+    prepareSummary: vi.fn(async (request: { summaryId: string; pageId: string }) => {
+      const taskId = `task-${++task}`
+      trace.push(`prepare:${request.summaryId}`)
+      return { taskId, source: source(), input: parsed(request.pageId) }
+    }),
+  }
+  const requestSummary = vi.fn<RequestSummary>(async () => {
+    trace.push('model')
+    return { content: '# Summary', truncated: false, usage: null, elapsedMs: 1 }
   })
-  it('keeps in-flight source immutable across selection changes and disposal', async () => {
-    let resolveCapture!: (input: any) => void
-    vi.mocked(window.db.documentSummary.parse).mockImplementation(() => new Promise(resolve => { resolveCapture = resolve }))
-    const selected = ref<WebSnapshotPreview | null>(snapshot('a'))
+  const selectedPage = ref<LiveWebPageSummary | null>(page())
+  const currentSource = ref<WebSourceMetadata | null>(source())
+  const controller = createWebSummaryController(selectedPage, currentSource, {
+    repository: repository as any,
+    preview: preview as any,
+    getProfile: () => ref(profile).value,
+    getNavigation: () => ({ finalUrl: page().lastFinalUrl, navigationGeneration: 1 }),
+    requestSummary,
+    randomUUID: () => {
+      const summaryId = `summary-${++id}`
+      trace.push(`reserve:${summaryId}`)
+      return summaryId
+    },
+    now: () => ++clock,
+  })
+  return { controller, currentSource, preview, records, repository, requestSummary, selectedPage, trace }
+}
+
+beforeEach(() => vi.restoreAllMocks())
+
+describe('historical live webpage summaries', () => {
+  it('reserves an ID before capture, starts persistence before the model, and completes with the exact task', async () => {
+    const h = harness()
+
+    const result = await h.controller.generate()
+
+    expect(result).toMatchObject({ id: 'summary-1', status: 'completed', content: '# Summary' })
+    expect(h.trace).toEqual([
+      'reserve:summary-1',
+      'prepare:summary-1',
+      'start:summary-1',
+      'model',
+      'complete:task-1',
+    ])
+    expect(h.repository.complete).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'summary-1',
+      taskId: 'task-1',
+    }))
+  })
+
+  it('creates a new immutable record for every generation and preserves older content', async () => {
+    const h = harness()
+    h.requestSummary.mockResolvedValueOnce({ content: '# First', truncated: false, usage: null, elapsedMs: 1 })
+      .mockResolvedValueOnce({ content: '# Second', truncated: false, usage: null, elapsedMs: 1 })
+
+    const first = await h.controller.generate()
+    const second = await h.controller.generate()
+
+    expect(first.id).not.toBe(second.id)
+    expect([...h.records.values()].map(record => record.content)).toEqual(['# First', '# Second'])
+    expect(h.repository.complete).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a job alive across page selection changes and view disposal without retargeting its result', async () => {
+    const h = harness()
+    let finish!: (value: { content: string; truncated: boolean; usage: null; elapsedMs: number }) => void
+    h.requestSummary.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
     const scope = effectScope()
-    const controller = scope.run(() => useWebSummary(selected))!
+    const controller = scope.run(() => createWebSummaryController(h.selectedPage, h.currentSource, {
+      repository: h.repository as any,
+      preview: h.preview as any,
+      getProfile: () => ref(profile).value,
+      getNavigation: () => ({ finalUrl: page().lastFinalUrl, navigationGeneration: 1 }),
+      requestSummary: h.requestSummary,
+      randomUUID: () => 'detached-summary',
+      now: () => 500,
+    }))!
     const run = controller.generate()
-    selected.value = snapshot('b')
+    await vi.waitFor(() => expect(h.requestSummary).toHaveBeenCalledOnce())
+
+    h.selectedPage.value = page('page-2')
     await nextTick()
     scope.stop()
-    resolveCapture(parsed('a'))
+    finish({ content: '# Detached result', truncated: false, usage: null, elapsedMs: 1 })
+
+    expect(await run).toMatchObject({ pageId: 'page-1', content: '# Detached result' })
+    expect(h.records.get('detached-summary')).toMatchObject({
+      pageId: 'page-1',
+      status: 'completed',
+    })
+    expect(controller.summaries.value).toEqual([])
+  })
+
+  it('persists explicit cancellation and page deletion cancellation for the owning jobs', async () => {
+    const h = harness()
+    h.requestSummary.mockImplementation((
+      _input: ParsedSummaryInput,
+      _profile: LLMProfile,
+      _previous?: string,
+      signal?: AbortSignal,
+    ) => new Promise<{ content: string; truncated: boolean; usage: null; elapsedMs: number }>(
+      (_resolve, reject) => signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true }),
+    ))
+    const stopped = h.controller.generate()
+    await vi.waitFor(() => expect(h.requestSummary).toHaveBeenCalledTimes(1))
+    h.controller.cancel()
+    await expect(stopped).rejects.toThrow(/取消/)
+    expect(h.records.get('summary-1')).toMatchObject({ status: 'cancelled' })
+
+    const deleting = h.controller.generate()
+    await vi.waitFor(() => expect(h.requestSummary).toHaveBeenCalledTimes(2))
+    h.controller.cancelPage('page-1')
+    await expect(deleting).rejects.toThrow(/取消/)
+    expect(h.records.get('summary-2')).toMatchObject({ status: 'cancelled' })
+  })
+
+  it('persists cancellation after an in-flight preparation eventually returns source metadata', async () => {
+    const h = harness()
+    let finishPreparation!: (value: WebPreparationFixture) => void
+    h.preview.prepareSummary.mockImplementationOnce(() => new Promise(resolve => {
+      finishPreparation = resolve
+    }))
+    const run = h.controller.generate()
+    await vi.waitFor(() => expect(h.preview.prepareSummary).toHaveBeenCalledOnce())
+
+    h.controller.cancel()
+    expect(h.repository.cancel).toHaveBeenCalledWith('summary-1', '摘要任务已取消', expect.any(Number))
+    finishPreparation({ taskId: 'task-delayed', source: source(), input: parsed() })
+
+    await expect(run).rejects.toThrow(/取消/)
+    expect(h.records.get('summary-1')).toMatchObject({ status: 'cancelled' })
+    expect(h.requestSummary).not.toHaveBeenCalled()
+  })
+
+  it('keeps truncated output as a completed historical summary', async () => {
+    const h = harness()
+    h.requestSummary.mockResolvedValueOnce({ content: '# Partial', truncated: true, usage: null, elapsedMs: 1 })
+
+    const result = await h.controller.generate()
+
+    expect(result).toMatchObject({ status: 'completed', content: '# Partial', truncated: true })
+    expect(h.records.get(result.id)).toMatchObject({ status: 'completed', truncated: true })
+  })
+
+  it('shows interrupted startup rows and compares hashes without automatically regenerating', async () => {
+    const interrupted: WebSummaryRecord = {
+      id: 'interrupted-summary',
+      pageId: 'page-1',
+      content: '',
+      status: 'interrupted',
+      error: '应用已重启，请重试。',
+      modelId: 'summary-model',
+      truncated: false,
+      ...source('b'.repeat(64)),
+      createdAt: 1,
+      updatedAt: 2,
+    }
+    const h = harness([interrupted])
+
+    await h.controller.refresh()
+    expect(h.controller.selectedSummary.value).toMatchObject({ status: 'interrupted' })
+    expect(h.controller.sourceMatch.value).toBe('changed')
+    h.currentSource.value = source('b'.repeat(64))
+    await nextTick()
+    expect(h.controller.sourceMatch.value).toBe('same')
+    expect(h.requestSummary).not.toHaveBeenCalled()
+  })
+
+  it('resolves persisted web assets only through the web summary repository', async () => {
+    const h = harness()
+
+    await h.controller.generate()
+    expect(await h.controller.readAsset('referenced')).toBe('data:image/png;base64,AAAA')
+    expect(await h.controller.readAsset('unreferenced')).toBeNull()
+    expect(h.repository.readAsset).toHaveBeenCalledTimes(2)
+  })
+  it('refreshes a newly mounted observer when another view completes the job', async () => {
+    const h = harness()
+    let finish!: (result: Awaited<ReturnType<RequestSummary>>) => void
+    h.requestSummary.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const run = h.controller.generate()
+    await vi.waitFor(() => expect(h.requestSummary).toHaveBeenCalledOnce())
+    const observer = createWebSummaryController(h.selectedPage, h.currentSource, {
+      repository: h.repository as any, preview: h.preview, getProfile: () => profile,
+      getNavigation: () => ({ finalUrl: page().lastFinalUrl, navigationGeneration: 1 }),
+      requestSummary: h.requestSummary,
+    })
+    await observer.refresh()
+    expect(observer.selectedSummary.value?.status).toBe('generating')
+    finish({ content: 'Finished', truncated: false, usage: null, elapsedMs: 1 })
     await run
-    expect(fake.store.generate).toHaveBeenCalledWith(expect.objectContaining({ kind: 'web', sourceId: 'a', title: 'a' }),
-      expect.objectContaining({ model: 'deepseek-flash' }), false)
-    expect(window.db.documentSummary.parse).toHaveBeenCalledWith('web', 'a')
-    expect(window.preview.summaryPdf).not.toHaveBeenCalled()
-  })
-  it('does not start a paid model request after explicit stop during page capture', async () => {
-    let resolveCapture!: (input: any) => void
-    vi.mocked(window.db.documentSummary.parse).mockImplementation(() => new Promise(resolve => { resolveCapture = resolve }))
-    const controller = useWebSummary(ref(snapshot('stop')))
-    const run = controller.generate()
-    controller.cancel()
-    resolveCapture(parsed('stop'))
-    await expect(run).rejects.toThrow('任务已取消')
-    expect(fake.store.generate).not.toHaveBeenCalled()
-    expect(fake.store.cancel).toHaveBeenCalledWith('web', 'stop')
-  })
-  it('deduplicates simultaneous capture/prepare for one snapshot', async () => {
-    const controller = useWebSummary(ref(snapshot('c')))
-    await Promise.all([controller.prepare(snapshot('c')), controller.prepare(snapshot('c'))])
-    expect(window.db.documentSummary.parse).toHaveBeenCalledTimes(1)
-  })
-  it('can summarize a saved visual PDF even when oversized MHTML was unavailable', async () => {
-    const controller = useWebSummary(ref({ ...snapshot('visual'), hasOriginalAppearance: false, hasSummaryVisual: true }))
-    await controller.generate()
-    expect(window.db.documentSummary.parse).toHaveBeenCalledWith('web', 'visual')
-    expect(window.preview.summaryPdf).not.toHaveBeenCalled()
-    expect(fake.store.generate).toHaveBeenCalledWith(expect.objectContaining({ sourceId: 'visual' }), expect.anything(), false)
-  })
-  it('summarizes stored HTML even without a visual appearance snapshot', async () => {
-    const controller = useWebSummary(ref({ ...snapshot('old'), hasOriginalAppearance: false }))
-    await controller.generate()
-    expect(fake.store.generate).toHaveBeenCalledWith(expect.objectContaining({ sourceId: 'old', document: expect.anything() }), expect.anything(), false)
-    expect(window.preview.summaryPdf).not.toHaveBeenCalled()
+    await vi.waitFor(() => expect(observer.selectedSummary.value?.status).toBe('completed'))
   })
 })

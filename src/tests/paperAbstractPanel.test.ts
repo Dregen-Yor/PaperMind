@@ -17,10 +17,10 @@ beforeEach(() => {
 
 describe('paper abstract panel', () => {
   it('shows a saved report immediately without generating it', async () => {
-    db().paperAbstract.get.mockResolvedValue({ paperId: 'paper', content: '# Saved report', sources: [], truncated: false, updatedAt: 1 })
+    db().paperAbstract.get.mockResolvedValue({ documentId: 'paper', content: '# Saved report', sources: [], truncated: false, updatedAt: 1 })
     const pinia = createPinia()
     const generate = vi.spyOn(useChatStore(pinia), 'generatePaperAbstract')
-    const wrapper = shallowMount(PaperAbstractPanel, { props: { paperId: 'paper' }, global: { plugins: [pinia], stubs } })
+    const wrapper = shallowMount(PaperAbstractPanel, { props: { documentId: 'paper' }, global: { plugins: [pinia], stubs } })
     await flushPromises()
     expect(wrapper.find('.rendered-report').text()).toContain('Saved report')
     expect(wrapper.text()).not.toContain('生成摘要')
@@ -31,9 +31,9 @@ describe('paper abstract panel', () => {
   it('waits for the button before starting and displays the saved result', async () => {
     const pinia = createPinia()
     const generate = vi.spyOn(useChatStore(pinia), 'generatePaperAbstract').mockResolvedValue({
-      paperId: 'paper', content: '# Fresh report', sources: [], truncated: false, updatedAt: 2,
+      documentId: 'paper', content: '# Fresh report', sources: [], truncated: false, updatedAt: 2,
     })
-    const wrapper = shallowMount(PaperAbstractPanel, { props: { paperId: 'paper' }, global: { plugins: [pinia], stubs } })
+    const wrapper = shallowMount(PaperAbstractPanel, { props: { documentId: 'paper' }, global: { plugins: [pinia], stubs } })
     await flushPromises()
     expect(wrapper.text()).toContain('生成摘要')
     expect(generate).not.toHaveBeenCalled()
@@ -45,12 +45,12 @@ describe('paper abstract panel', () => {
   })
 
   it('lets a saved report be regenerated with the current Docling pipeline', async () => {
-    db().paperAbstract.get.mockResolvedValue({ paperId: 'paper', content: '# Old', sources: [], truncated: false, updatedAt: 1 })
+    db().paperAbstract.get.mockResolvedValue({ documentId: 'paper', content: '# Old', sources: [], truncated: false, updatedAt: 1 })
     const pinia = createPinia()
     const generate = vi.spyOn(useChatStore(pinia), 'generatePaperAbstract').mockResolvedValue({
-      paperId: 'paper', content: '# New', sources: [], truncated: false, updatedAt: 2,
+      documentId: 'paper', content: '# New', sources: [], truncated: false, updatedAt: 2,
     })
-    const wrapper = shallowMount(PaperAbstractPanel, { props: { paperId: 'paper' }, global: { plugins: [pinia], stubs } })
+    const wrapper = shallowMount(PaperAbstractPanel, { props: { documentId: 'paper' }, global: { plugins: [pinia], stubs } })
     await flushPromises()
     await wrapper.find('button').trigger('click')
     await flushPromises()
@@ -63,11 +63,11 @@ describe('paper abstract panel', () => {
     let resolveFirst!: (value: unknown) => void
     db().paperAbstract.get.mockImplementation((id: string) => id === 'first'
       ? new Promise(resolve => { resolveFirst = resolve })
-      : Promise.resolve({ paperId: 'second', content: '# Second', sources: [], truncated: false, updatedAt: 1 }))
-    const wrapper = shallowMount(PaperAbstractPanel, { props: { paperId: 'first' }, global: { plugins: [createPinia()], stubs } })
-    await wrapper.setProps({ paperId: 'second' })
+      : Promise.resolve({ documentId: 'second', content: '# Second', sources: [], truncated: false, updatedAt: 1 }))
+    const wrapper = shallowMount(PaperAbstractPanel, { props: { documentId: 'first' }, global: { plugins: [createPinia()], stubs } })
+    await wrapper.setProps({ documentId: 'second' })
     await flushPromises()
-    resolveFirst({ paperId: 'first', content: '# First', sources: [], truncated: false, updatedAt: 1 })
+    resolveFirst({ documentId: 'first', content: '# First', sources: [], truncated: false, updatedAt: 1 })
     await flushPromises()
     expect(wrapper.find('.rendered-report').text()).toContain('Second')
     wrapper.unmount()

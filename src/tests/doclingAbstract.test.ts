@@ -70,7 +70,7 @@ describe('illustrated abstract evidence and references', () => {
     expect(result.content).toContain('paper-source:paper:1')
     expect(result.content).not.toContain('example.com')
     expect(result.content).not.toContain('invented')
-    expect(result.sources).toContainEqual(expect.objectContaining({ paperId: 'paper', startPage: 1 }))
+    expect(result.sources).toContainEqual(expect.objectContaining({ documentId: 'paper', startPage: 1 }))
   })
   it('anchors distinct text sentences separately and treats each table as one source unit', () => {
     const doc = document()
@@ -228,10 +228,10 @@ describe('illustrated abstract evidence and references', () => {
     const raw = `[invented](paper-source&#58;other&#58;999) [escaped](paper-source\\:other\\:998) [reference][source]\n\n[source]: paper-source&#58;other&#58;997\n\n![invented](asset&#58;${'b'.repeat(64)})\n\n{{cite:text-1}}`
     const result = materializeAbstract(raw, document(), 'paper')
     const html = renderMarkdown(result.content)
-    expect(html).not.toContain('data-paper-id="other"')
+    expect(html).not.toContain('data-document-id="other"')
     expect(html).not.toContain('data-asset-id="' + 'b'.repeat(64))
-    expect(html).toContain('data-paper-id="paper"')
-    expect(result.sources).toEqual([{ label: '文1', paperId: 'paper', startPage: 1, endPage: 1 }])
+    expect(html).toContain('data-document-id="paper"')
+    expect(result.sources).toEqual([{ label: '文1', documentId: 'paper', startPage: 1, endPage: 1 }])
   })
   it('never creates a page link for unlocated evidence', () => {
     const doc = document(); doc.items[0].pages = []
@@ -243,7 +243,7 @@ describe('illustrated abstract evidence and references', () => {
     const doc = document(); doc.items[0].pages = []
     for (const middle of ['![remove](https://example.com/image.png)', '{{cite:unknown}}', '{{cite:text-1}}']) {
       const result = materializeAbstract(`[invented]${middle}(paper-source:other:999)`, doc, 'paper')
-      expect(renderMarkdown(result.content)).not.toContain('data-paper-id="other"')
+      expect(renderMarkdown(result.content)).not.toContain('data-document-id="other"')
       expect(result.sources).toEqual([])
     }
   })
@@ -390,7 +390,7 @@ describe('Docling cross-page provenance', () => {
   })
   it('anchors a second-page sentence to its actual provenance instead of the first item page', () => {
     const result = materializeAbstract('{{cite:text-1-s2}}', crossPage(), 'p')
-    expect(result.sources).toEqual([{ label: '文2', paperId: 'p', startPage: 2, endPage: 2 }])
+    expect(result.sources).toEqual([{ label: '文2', documentId: 'p', startPage: 2, endPage: 2 }])
     const link = documentElement(renderMarkdown(result.content)).querySelector('a')!
     expect(link.getAttribute('data-page')).toBe('2')
     expect(link.getAttribute('data-region')).toBe('0.1,0.4,0.8,0.2')
