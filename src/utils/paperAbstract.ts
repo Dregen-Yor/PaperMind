@@ -1,6 +1,6 @@
 import type { SourceRef } from './sourceRef'
 
-/** One saved Docling report per paper, independent of chat conversations. */
+/** One saved summary report per paper, independent of chat conversations. */
 export interface PaperAbstractReport {
   documentId: string
   content: string

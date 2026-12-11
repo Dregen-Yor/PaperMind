@@ -21,9 +21,9 @@
 
 普通用户不能修改地址、超时、OCR、公式、表格、布局或图片选项。PDF 解析失败时显式报错，不回退到本地解析、端口探测或 SSH 转发。网页 HTML/MHTML 摘要材料仍由 `electron/htmlSummary.ts` 在本地解析，不经过 Docling。
 
-### 摘要解析与显示解析是两件事
+### 本地显示与摘要解析
 
-上表只约束 PDF **摘要**用的材料解析（`/abstract` 与摘要面板）。在阅读器里**显示** PDF、DOCX 或 Markdown 不读取这份配置，也不发出任何 Docling 请求：PDF 由 PDF.js 渲染，DOCX 由随应用打包的 `docx-preview` 渲染，Markdown 由本地 parser 渲染。官方服务不可用时，三种格式的导入和阅读仍不受影响。DOCX 与 Markdown 不进入摘要链路，因此不会被发送到官方服务。
+官方 Docling 配置供主进程的 Docling 转换接口使用。独立论文摘要使用 PDF.js 在本地提取逐页文本和渲染整页 JPEG，再发送给用户所选的 OpenAI 兼容多模态模型。阅读器分别使用 PDF.js、本地打包的 `docx-preview` 和 Markdown parser 显示文档，三种格式的导入和阅读均可在官方服务不可用时使用。
 
 ## User-Maintained Secrets
 
@@ -44,7 +44,8 @@ Docling 不接受用户凭据或其他运行时配置。`docling:testConnection`
 | Docling 缓存 | pipeline version + 官方配置 SHA-256 | `electron/docling.ts` |
 | Docling 安全 | 64 MiB PDF、最多 2 个并发请求、64 MiB JSON、禁止重定向 | `electron/doclingClient.ts` |
 | 解析文档 | `ParsedDocument.version = 1`、12 MiB 单图上限 | `src/utils/doclingDocument.ts` |
-| 统一摘要 | `parsed-materials-v1` 与 source/parser identity | `electron/summaryParsing.ts` |
+| 独立论文摘要 | PDF 内容哈希 + `multimodal-pdf-v1` | `src/utils/multimodalPdfSummary.ts` |
+| Docling 摘要解析接口 | `parsed-materials-v1` 与来源、解析版本 | `electron/summaryParsing.ts` |
 | SAG2 | `sag2-v1`、默认 2 跳、每跳 12 个候选段、每篇最多 8 个证据段、默认 120000 字符上下文 | `src/utils/sag2/`、`src/stores/chat.ts` |
 | benchmark | `--docling-official` 使用生产官方配置；`--docling-json` 可提供绑定原 PDF hash 的离线材料 | `bench/src/productCli.ts` |
 | UI | 保存/恢复提示、预览尺寸和交互延时 | 对应 view/component；这些是产品行为常量，不是用户部署配置 |

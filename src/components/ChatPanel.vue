@@ -38,7 +38,7 @@
             <span>回答已达长度上限</span>
             <el-button size="small" text :loading="continuing === msg.id" @click="continueMsg(msg)">继续</el-button>
           </div>
-          <div v-if="msg.sources?.length && conversation?.messages[index - 1]?.content.trim().toLowerCase() !== '/abstract'" class="msg-sources">
+          <div v-if="msg.sources?.length" class="msg-sources">
             <span class="sources-label"><el-icon aria-hidden="true"><Link /></el-icon> 参考来源</span>
             <span
               v-for="(s, i) in msg.sources"
@@ -54,7 +54,7 @@
         </div>
       </div>
 
-      <div v-if="(loading || isRunActive || (conversation && chatStore.abstractProgress[conversation.id])) && !hasStreamingBubble" class="message assistant">
+      <div v-if="(loading || isRunActive) && !hasStreamingBubble" class="message assistant">
         <div class="msg-avatar" aria-hidden="true"><img :src="paperMindMarkLight" alt="" /></div>
         <div class="msg-body">
           <div class="msg-author">PaperMind</div>
@@ -143,8 +143,6 @@ const pendingContext = computed(() => props.conversation
   ? draftStore.read(props.conversation.id)?.contexts.map(context => context.text) ?? [] : [])
 /** 已有流式气泡时打字点让位：同一条回答不能同时出现两个「正在生成」 */
 const preparationLabel = computed(() => {
-  const abstract = props.conversation && chatStore.abstractProgress[props.conversation.id]
-  if (abstract) return abstract
   const preparing = props.conversation?.documentIds.some(id => chatStore.indexingPapers.has(id))
   if (!preparing) return '正在生成回答'
   return '正在准备论文索引…'

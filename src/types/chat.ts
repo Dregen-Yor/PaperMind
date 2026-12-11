@@ -12,7 +12,7 @@ export interface Message {
   error?: string
   /** finish_reason=length：回答被截断（#3） */
   truncated?: boolean
-  /** 用户划选原文；/abstract 的助手消息保存带类型的续写状态。 */
+  /** 用户划选原文。 */
   context?: string
   /** 流式渲染中的占位气泡标记（仅内存态，不落库）（#6） */
   streaming?: boolean

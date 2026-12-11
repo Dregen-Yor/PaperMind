@@ -1,10 +1,14 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 vi.mock('../utils/parsedSummary', async original => {
   const actual = await original<typeof import('../utils/parsedSummary')>()
   return { ...actual, parsedSummaryFingerprint: vi.fn(actual.parsedSummaryFingerprint), requestParsedSummary: vi.fn() }
 })
+vi.mock('../utils/visualSummaryPdf', async original => ({
+  ...await original<typeof import('../utils/visualSummaryPdf')>(), renderSummaryPdf: vi.fn(),
+}))
+import { renderSummaryPdf } from '../utils/visualSummaryPdf'
 import { parsedSummaryFingerprint, requestParsedSummary } from '../utils/parsedSummary'
 import { useVisualSummaryStore } from '../stores/visualSummary'
 const input = { kind: 'paper' as const, sourceId: 'p', title: 'paper', sourceHash: 'hash', parserKey: 'parser',
@@ -13,8 +17,21 @@ const profile = { id: 'p', name: '', provider: 'openai' as const, model: 'model'
 beforeEach(() => {
   setActivePinia(createPinia())
   vi.mocked(requestParsedSummary).mockReset().mockResolvedValue({ content: '# Result', truncated: false, usage: null, elapsedMs: 1 })
-  Object.assign(window.db, { documentSummary: { parse: vi.fn().mockResolvedValue(input), get: vi.fn().mockResolvedValue(null), save: vi.fn().mockResolvedValue({}), saveAsset: vi.fn() } })
+  const db = window.db
+  vi.mocked(db.document.readPdfSource).mockReset().mockResolvedValue('YQ==')
+  vi.mocked(db.documentSummary.get).mockReset().mockResolvedValue(null)
+  vi.mocked(db.documentSummary.save).mockReset().mockImplementation(async row => ({ ...row, updatedAt: 1 }))
+  vi.mocked(db.documentSummary.saveAsset).mockReset().mockResolvedValue('a'.repeat(64))
+  vi.mocked(db.documentSummary.parse).mockClear()
+  vi.mocked(renderSummaryPdf).mockReset().mockResolvedValue([
+    { page: 0, width: 640, height: 1280, text: 'Full source', data: 'data:image/jpeg;base64,/9j/' },
+  ])
 })
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
 describe('parsed material summaries', () => {
   it('generates from complete structured material in one call and reuses the report', async () => {
     const store = useVisualSummaryStore()
@@ -24,14 +41,73 @@ describe('parsed material summaries', () => {
     expect(vi.mocked(requestParsedSummary).mock.calls[0][0].document.items[0].text).toBe('Full source')
     expect(window.db.documentSummary.save).toHaveBeenCalledWith(expect.objectContaining({ slot: 'report', sourceHash: 'hash' }))
   })
-  it('parses PDF once for concurrent preparations without paid requests or PDF rasterization', async () => {
+  it('renders the PDF once for concurrent preparations without a model or Docling request', async () => {
     const store = useVisualSummaryStore()
     await Promise.all([store.preparePaper('p', profile), store.preparePaper('p', profile)])
-    expect(window.db.documentSummary.parse).toHaveBeenCalledTimes(1)
-    expect(window.db.documentSummary.parse).toHaveBeenCalledWith('paper', 'p')
+    expect(window.db.document.readPdfSource).toHaveBeenCalledOnce()
+    expect(renderSummaryPdf).toHaveBeenCalledOnce()
+    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
     expect(requestParsedSummary).not.toHaveBeenCalled()
     expect(store.states['paper:p'].preparing).toBe(false)
   })
+  it('resolves model crops before persisting and keeps saved crops through continuation', async () => {
+    const whole = 'a'.repeat(64)
+    const firstCrop = 'b'.repeat(64)
+    const secondCrop = 'c'.repeat(64)
+    const unknown = 'd'.repeat(64)
+    const modelResult = { usage: null, elapsedMs: 18_400 }
+    vi.stubGlobal('Image', class {
+      naturalWidth = 640
+      naturalHeight = 1280
+      async decode() {}
+    })
+    const drawImage = vi.fn()
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage } as any)
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/jpeg;base64,/9j/')
+    const store = useVisualSummaryStore()
+    const api = window.db.documentSummary
+    let report: Awaited<ReturnType<typeof api.get>> = null
+    vi.mocked(api.get).mockImplementation(async (_kind, _id, slot) => slot === 'report' ? report : null)
+    vi.mocked(api.save).mockImplementation(async row => {
+      const saved = { ...row, updatedAt: 1 }
+      if (row.slot === 'report') report = saved
+      return saved
+    })
+    vi.mocked(api.saveAsset).mockImplementationOnce(async () => whole).mockImplementationOnce(async () => {
+      expect(store.states['paper:p'].progress).toBe('正在裁剪引用图表…')
+      return firstCrop
+    }).mockResolvedValueOnce(whole).mockResolvedValueOnce(secondCrop)
+    vi.mocked(requestParsedSummary).mockResolvedValueOnce({
+      ...modelResult,
+      content: `![图](crop://p1?box=80,120,920,480)
+
+![外图](asset:${unknown})
+
+![表](crop:`,
+      truncated: true,
+    }).mockResolvedValueOnce({ ...modelResult, content: '//p1?box=10,20,300,400)', truncated: false })
+
+    const first = await store.generatePaper('p', profile)
+    expect(first.content).toContain(`![图](asset:${firstCrop})`)
+    expect(first.content).toContain('[图片不可用：外图]')
+    expect(first.truncated).toBe(true)
+    expect(store.states['paper:p'].report).toMatchObject({ cropAssets: [{ assetId: firstCrop }] })
+    expect(drawImage).toHaveBeenCalledWith(expect.anything(), 38, 128, 564, 512, 0, 0, 564, 512)
+
+    setActivePinia(createPinia())
+    const reloaded = useVisualSummaryStore()
+    const continued = await reloaded.generatePaper('p', profile, false, first.content)
+    expect(continued.content).toBe(`![图](asset:${firstCrop})
+
+[图片不可用：外图]
+
+![表](asset:${secondCrop})`)
+    expect(reloaded.states['paper:p'].progress).toBe('摘要已完成')
+    expect(api.save).toHaveBeenCalledWith(expect.objectContaining({
+      slot: 'report', payload: expect.stringContaining(`asset:${secondCrop}`),
+    }))
+  })
+
   it('refuses the retired web path without touching document summary persistence', async () => {
     const store = useVisualSummaryStore()
     const webInput = { ...input, kind: 'web' as const, sourceId: 'page-1' }
@@ -104,16 +180,17 @@ describe('parsed material summaries', () => {
     expect(requestParsedSummary).not.toHaveBeenCalled()
   })
   it('cancels parsing without starting a late LLM request', async () => {
-    let resolve!: (value: any) => void
-    vi.mocked(window.db.documentSummary.parse).mockImplementation(() => new Promise(r => { resolve = r }))
+    let resolve!: (value: Awaited<ReturnType<typeof renderSummaryPdf>>) => void
+    vi.mocked(renderSummaryPdf).mockImplementation(() => new Promise(r => { resolve = r }))
     const store = useVisualSummaryStore()
     const run = store.generatePaper('p', profile)
     const failed = expect(run).rejects.toThrow(/取消/)
     await vi.waitFor(() => expect(resolve).toBeTypeOf('function'))
     store.cancel('paper', 'p')
-    resolve(input)
+    resolve([])
     await failed
     expect(requestParsedSummary).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.saveAsset).not.toHaveBeenCalled()
     expect(store.states['paper:p'].generating).toBe(false)
   })
   it('prevents an old response from overwriting a new source version', async () => {

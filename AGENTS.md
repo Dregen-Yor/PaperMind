@@ -13,7 +13,7 @@ application.
 - `src/stores/` contains seven Pinia stores. `document.ts` owns every local
   document and knowledge base; `highlight.ts` owns PDF highlights. `chat.ts`
   is still the main orchestration store for chat, providers, E-k5 retrieval,
-  and `/abstract`.
+  and standalone paper summary state.
 - `src/types/` and selected pure modules under `src/utils/` are shared by the
   renderer, preload, Electron main process, and benchmark. Do not describe all
   of `src/` as renderer-only.

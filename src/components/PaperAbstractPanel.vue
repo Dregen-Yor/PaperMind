@@ -15,14 +15,14 @@
       <header class="abstract-document-header">
         <div>
           <h2>论文摘要</h2>
-          <p>已保存于本机</p>
+          <p>{{ savedDetails }}</p>
         </div>
-        <el-button v-if="!report.truncated" text size="small" :loading="generating" @click="generate(true)">重新生成</el-button>
+        <el-button v-if="!report.truncated || needsRegeneration" text size="small" :loading="generating" @click="generate(true)">重新生成</el-button>
       </header>
       <p v-if="generating && !report.truncated" class="abstract-progress" role="status">{{ progress }} <el-button text size="small" @click="chatStore.stopPaperAbstract(props.documentId)">停止</el-button></p>
       <div v-if="report.truncated" class="abstract-continuation">
-        <span>摘要尚未生成完毕</span>
-        <el-button :loading="generating" @click="generate()">继续生成</el-button>
+        <span>{{ needsRegeneration ? '摘要解析版本已更新，请重新生成' : '摘要尚未生成完毕' }}</span>
+        <el-button v-if="!needsRegeneration" :loading="generating" @click="generate()">继续生成</el-button>
         <p v-if="generating" role="status">{{ progress }} <el-button text size="small" @click="chatStore.stopPaperAbstract(props.documentId)">停止</el-button></p>
       </div>
       <p v-if="error" class="abstract-error" role="alert">{{ error }}</p>
@@ -37,6 +37,7 @@ import { Document } from '@element-plus/icons-vue'
 import MarkdownContent from './MarkdownContent.vue'
 import { useChatStore } from '../stores/chat'
 import { useVisualSummaryStore } from '../stores/visualSummary'
+import { MULTIMODAL_PDF_PARSER_KEY } from '../utils/multimodalPdfSummary'
 import type { SourceRef } from '../utils/sourceRef'
 import type { PaperAbstractReport } from '../utils/paperAbstract'
 
@@ -51,7 +52,25 @@ const state = computed(() => chatStore.paperAbstractStates[props.documentId])
 const report = computed(() => state.value?.report ?? cachedReport.value)
 const loadingCache = computed(() => readingCache.value && !state.value)
 const generating = computed(() => state.value?.generating ?? false)
-const preparing = computed(() => visualStore.states[`paper:${props.documentId}`]?.preparing ?? false)
+const visualState = computed(() => visualStore.states[`paper:${props.documentId}`])
+const preparing = computed(() => visualState.value?.preparing ?? false)
+const matchingVisualReport = computed(() => {
+  const visualReport = visualState.value?.report
+  return visualReport?.content === report.value?.content ? visualReport : null
+})
+const needsRegeneration = computed(() => {
+  const parserKey = matchingVisualReport.value?.parserKey
+  return Boolean(parserKey && parserKey !== MULTIMODAL_PDF_PARSER_KEY)
+})
+const savedDetails = computed(() => {
+  const details = ['已保存于本机']
+  const visualReport = matchingVisualReport.value
+  if (visualReport) {
+    if (visualReport.model) details.push(visualReport.model)
+    if (Number.isFinite(visualReport.elapsedMs)) details.push(`${(visualReport.elapsedMs / 1000).toFixed(1)}s`)
+  }
+  return details.join(' · ')
+})
 const error = computed(() => state.value?.error || visualStore.states[`paper:${props.documentId}`]?.error || cacheError.value)
 const progress = computed(() => visualStore.states[`paper:${props.documentId}`]?.progress || chatStore.abstractProgress[`paper-abstract:${props.documentId}`] || '正在生成摘要…')
 let generation = 0
@@ -63,7 +82,10 @@ watch(() => props.documentId, async documentId => {
   readingCache.value = true
   try {
     const saved = await window.db.paperAbstract.get(documentId)
-    if (current === generation) cachedReport.value = saved
+    if (current === generation) {
+      cachedReport.value = saved
+      if (saved) void visualStore.load('paper', documentId).catch(() => {})
+    }
   } catch (cause) {
     if (current === generation) cacheError.value = cause instanceof Error ? cause.message : '摘要读取失败，请重试'
   } finally {

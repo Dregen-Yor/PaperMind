@@ -67,13 +67,15 @@ PDF、DOCX 和 Markdown 共用一个文档记录、一个受管源文件位置�
 
 ```text
 visualSummary store
-  → documentSummary:parse
+  → document:readPdfSource
+  → PDF.js 提取逐页文本和渲染整页 JPEG
   → document_summary_records / document_summary_assets
   → requestParsedSummary
+  → 本地裁剪图表并校验图片资产引用
   → report cache
 ```
 
-该路径当前只支持 OpenAI-compatible 配置。网页摘要由 `useWebSummary`、`window.preview.prepareSummary` 和 `webSummary` 仓库独立编排；`LiveWebSource` 与候选图片只存在于任务内存，完成后仅保存摘要和被 Markdown 引用的图片。
+该路径需要支持图片输入的 OpenAI-compatible 模型。网页摘要由 `useWebSummary`、`window.preview.prepareSummary` 和 `webSummary` 仓库独立编排；`LiveWebSource` 与候选图片只存在于任务内存，完成后仅保存摘要和被 Markdown 引用的图片。
 
 ### 本地数据
 
@@ -115,7 +117,7 @@ visualSummary store
 
 `config/docling-service.json` 是地址、60 秒时限和 OCR/公式/表格解析能力的唯一项目配置。当前 `https://docling.example.com` 是部署前占位地址，预期在正式服务上线前连接失败；失败会显式返回，不会启动 SSH、本地服务、端口探测或降级解析。
 
-普通用户不维护 Docling 配置或凭据。PDF 和提取出的 OCR、公式、表格材料由主进程发往官方服务；当前网页的渲染 DOM 在主进程内瞬时解析后发送给所选模型服务，不经过 Docling。完整字段和所有权见 [configuration.md](./configuration.md)。
+普通用户不维护 Docling 配置或凭据。通过 Docling 转换接口提交的 PDF 由主进程发往官方服务。独立论文摘要在本地准备 PDF 文本和页图，网页摘要在主进程内瞬时解析渲染 DOM，两条摘要路径将材料发送给所选模型服务。完整字段和所有权见 [configuration.md](./configuration.md)。
 
 ## 7. 已知架构债务
 
