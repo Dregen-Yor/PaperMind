@@ -119,18 +119,6 @@
         </div>
       </section>
 
-      <section class="settings-card" data-test="docling-settings">
-        <h3>官方 Docling 文档解析服务</h3>
-        <p class="card-desc">论文 PDF、OCR、公式和表格解析内容会发送到 PaperMind 官方服务。服务地址、访问认证和解析能力均由项目统一维护。</p>
-        <div class="setting-row">
-          <label>官方服务地址</label>
-          <span>{{ OFFICIAL_DOCLING_CONFIG.baseUrl }}</span>
-        </div>
-        <div class="action-row">
-          <el-button data-test="docling-test" :loading="testingDocling" @click="testDocling">测试连接</el-button>
-        </div>
-      </section>
-
       <!-- ── 数据管理 ── -->
       <section class="settings-card">
         <h3>数据管理</h3>
@@ -329,7 +317,7 @@ import { routerKey } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
 import {
-  useChatStore, PROMPT_TEMPLATES,
+  useChatStore, PROMPT_TEMPLATES, ChatProfileActivationError,
   UNLIMITED_MAX_TOKENS, CAPPED_MAX_TOKENS_DEFAULT,
   type LLMProfile,
 } from '../stores/chat'
@@ -337,7 +325,6 @@ import { storeToRefs } from 'pinia'
 import { useDocumentStore } from '../stores/document'
 import { previewBackup, type BackupPreview } from '../utils/backupPreview'
 import { modelIconUrl } from '../utils/modelIcons'
-import { OFFICIAL_DOCLING_CONFIG } from '../utils/doclingConfig'
 import { DEFAULT_SAG2_DECISION_CONFIG, normalizeSystemOneBaseUrl, type Sag2DecisionConfig } from '../utils/sag2/decisionConfig'
 import { probeSystemOne } from '../utils/sag2/systemOneDecision'
 
@@ -352,7 +339,6 @@ const { profiles, chatProfileId, sag2DecisionConfig } =
 const chatProfileIdLocal = ref(chatProfileId.value)
 const savingChatProfile = ref(false)
 watch(chatProfileId, id => { if (!savingChatProfile.value) chatProfileIdLocal.value = id })
-const testingDocling = ref(false)
 const rebuildingIndexes = ref(false)
 
 const sag2Draft = reactive<Sag2DecisionConfig>({ ...sag2DecisionConfig.value })
@@ -556,12 +542,20 @@ function openEdit(p: LLMProfile) {
 }
 
 async function saveProfile() {
-  if (editingId.value) {
-    await chatStore.updateProfile(editingId.value, { ...form })
-    ElMessage.success('配置已更新')
-  } else {
-    await chatStore.addProfile({ ...form })
-    ElMessage.success('配置已添加')
+  try {
+    if (editingId.value) {
+      await chatStore.updateProfile(editingId.value, { ...form })
+      ElMessage.success('配置已更新')
+    } else {
+      await chatStore.addProfile({ ...form })
+      ElMessage.success('配置已添加')
+    }
+  } catch (error) {
+    if (!(error instanceof ChatProfileActivationError)) {
+      ElMessage.error('配置保存失败，请重试')
+      return
+    }
+    ElMessage.warning(error.message)
   }
   dialogVisible.value = false
 }
@@ -594,13 +588,6 @@ async function saveChatProfileSelection(id: string) {
   }
   finally { savingChatProfile.value = false }
 }
-async function testDocling() {
-  testingDocling.value = true
-  try { ElMessage.success(await window.db.docling.testConnection()) }
-  catch (error) { ElMessage.error(error instanceof Error ? error.message : '连接失败') }
-  finally { testingDocling.value = false }
-}
-
 async function onContextLimitChange(value: number | undefined) {
   if (value === undefined) return
   try { await chatStore.setRetrievalContextChars(value) }
@@ -629,6 +616,10 @@ const exportDialogVisible = ref(false)
 const exportIncludeApiKey = ref(false)
 const exporting = ref(false)
 
+watch(exportDialogVisible, () => {
+  exportIncludeApiKey.value = false
+}, { flush: 'sync' })
+
 async function doExport() {
   exporting.value = true
   try {
@@ -642,6 +633,8 @@ async function doExport() {
   } catch (err) {
     ElMessage.error(`导出失败：${err instanceof Error ? err.message : '未知错误'}`)
   } finally {
+    // 取消保存或导出失败会保留弹窗，重试时须重新勾选明文凭据。
+    exportIncludeApiKey.value = false
     exporting.value = false
   }
 }

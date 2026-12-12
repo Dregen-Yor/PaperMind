@@ -43,7 +43,10 @@ it('does not drag the reader down when streaming while they scroll through histo
 
 describe('web question keyboard', () => {
   it('uses Enter to send but protects Shift+Enter and IME composition', async () => {
-    wrapper = mount(WebQaPanel, { props: { session: null, sessions: [], busy: false, error: '', streamedText: '', canAsk: true, modelName: '' } })
+    wrapper = mount(WebQaPanel, {
+      props: { session: null, sessions: [], busy: false, error: '', streamedText: '', canAsk: true, modelName: '' },
+      global: { plugins: [createPinia()] },
+    })
     const input = wrapper.get('textarea')
     await input.setValue('question')
     await input.trigger('keydown', { key: 'Enter', shiftKey: true })

@@ -52,7 +52,7 @@ export function createSag2Store() {
         }
       }
       const base64 = await window.db.document.readPdfSource(paperId)
-      if (!base64) throw new Error('论文文件缺失，请重新导入 PDF。')
+      if (!base64) throw new Error('PDF 原文件缺失，请在文献库中打开该文档，点击「选择原始文件补回」。')
       const doc = await extractPdfDocument(base64)
       const index = buildSag2Index(paperId, doc)
       const raw = JSON.stringify(index)

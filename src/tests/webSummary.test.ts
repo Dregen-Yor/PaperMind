@@ -1,5 +1,7 @@
+import { mount } from '@vue/test-utils'
 import { effectScope, nextTick, ref } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import WebAbstractPanel from '../components/WebAbstractPanel.vue'
 import { createWebSummaryController } from '../composables/useWebSummary'
 import type { LLMProfile } from '../stores/chat'
 import type { WebSourceMetadata } from '../types/webPreview'
@@ -302,6 +304,68 @@ describe('historical live webpage summaries', () => {
     await nextTick()
     expect(h.controller.sourceMatch.value).toBe('same')
     expect(h.requestSummary).not.toHaveBeenCalled()
+  })
+
+  it('compares the selected history entry with the latest capture after regenerating', async () => {
+    const h = harness()
+    const first = await h.controller.generate()
+    const hash = 'b'.repeat(64)
+    h.preview.prepareSummary.mockResolvedValueOnce({
+      taskId: 'new-capture',
+      source: { ...source(hash), sourceReadAt: 20 },
+      input: parsed('page-1', hash),
+    })
+
+    await h.controller.generate(true)
+    expect(h.controller.sourceMatch.value).toBe('same')
+    h.controller.selectSummary(first.id)
+    expect(h.controller.sourceMatch.value).toBe('changed')
+    h.currentSource.value = null
+    expect(h.controller.sourceMatch.value).toBe('unknown')
+  })
+
+  it.each([
+    { currentPage: 'page-2', readAt: 5 },
+    { currentPage: 'page-1', readAt: 20 },
+  ])('ignores a delayed capture after another read on $currentPage', async ({ currentPage, readAt }) => {
+    const h = harness()
+    const capture = Promise.withResolvers<WebPreparationFixture>()
+    h.preview.prepareSummary.mockReturnValueOnce(capture.promise)
+    const run = h.controller.generate()
+
+    h.selectedPage.value = page(currentPage)
+    const latest = { ...source('c'.repeat(64)), sourceUrl: page(currentPage).lastFinalUrl, sourceReadAt: readAt }
+    h.currentSource.value = latest
+    capture.resolve({ taskId: 'late-capture', source: source(), input: parsed() })
+    await run
+
+    expect(h.currentSource.value).toEqual(latest)
+  })
+
+  it('explains an unavailable comparison before the live page is read and still offers regeneration', async () => {
+    const h = harness()
+    const selected = await h.controller.generate()
+    h.currentSource.value = null
+    const panel = mount(WebAbstractPanel, {
+      props: {
+        page: page(),
+        summaries: [selected],
+        selected,
+        busy: false,
+        loading: false,
+        progress: '',
+        error: '',
+        sourceMatch: h.controller.sourceMatch.value,
+        comparisonError: '',
+      },
+      global: { stubs: { ElButton: { template: '<button><slot /></button>' } } },
+    })
+
+    expect(panel.text()).toContain('暂无法比较原文')
+    expect(panel.text()).toContain('尚未读取当前网页内容')
+    await panel.get('button').trigger('click')
+    expect(panel.emitted('generate')).toEqual([[true]])
+    panel.unmount()
   })
 
   it('resolves persisted web assets only through the web summary repository', async () => {

@@ -5,6 +5,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, reactive } from 'vue'
 import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import DocumentReaderView from '../views/DocumentReaderView.vue'
 import DocumentReaderShell from '../components/document/DocumentReaderShell.vue'
 import ChatPanel from '../components/ChatPanel.vue'
@@ -13,13 +14,14 @@ import NotesPanel from '../components/NotesPanel.vue'
 import PdfViewer from '../components/PdfViewer.vue'
 import { useDocumentStore } from '../stores/document'
 import { useChatStore, type Conversation } from '../stores/chat'
-import type { LocalDocument } from '../types/document'
+import type { Highlight, LocalDocument } from '../types/document'
 import { evidenceHref } from '../utils/sourceRef'
 import ChatView from '../views/ChatView.vue'
 import ChatSources from '../components/ChatSources.vue'
 
 const pdf = {
   loadDocument: vi.fn(async () => {}), dispose: vi.fn(async () => {}), scrollToPage: vi.fn(async () => {}), scrollToEvidence: vi.fn(async () => {}),
+  scrollToHighlight: vi.fn(async () => {}),
   getOutline: vi.fn(async () => []), search: vi.fn(async () => []), getPosition: () => ({ mode: 'page' as const, page: 1 }), getSelection: () => null,
   restorePosition: vi.fn(async () => {}), setZoom: vi.fn(async () => {}), fitToWidth: vi.fn(async () => {}), getPageCount: () => 8,
   pageState: reactive({ page: 1, total: 8, scale: 1 }),
@@ -31,6 +33,10 @@ const documents: LocalDocument[] = ['a', 'b'].map(id => ({
   id, type: 'pdf', title: 'Paper ' + id, creators: ['Author'], description: '', year: 2026, tags: [], status: 'reading', sourceName: id + '.pdf',
   sourceHash: id.repeat(64), sourceSize: 100, addedAt: 0, updatedAt: 0, knowledgeBaseId: 'default',
 }))
+const mark: Highlight = {
+  id: 'highlight-4', documentId: 'a', pageNum: 4, text: 'A selected line', color: '#ffe66a',
+  note: 'saved note', startOffset: 31, endOffset: 46, createdAt: 1,
+}
 let wrapper: VueWrapper | undefined
 beforeEach(() => {
   vi.clearAllMocks()
@@ -50,12 +56,42 @@ async function open(path = '/library/a', configure?: (chats: ReturnType<typeof u
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/library/:documentId', component: DocumentReaderView }, { path: '/library', component: { template: '<div />' } }] })
   await router.push(path)
   wrapper = mount(DocumentReaderView, { attachTo: document.body, global: {
-    plugins: [pinia, router], stubs: { PdfViewer: PdfStub, ChatPanel: ChatStub, PaperAbstractPanel: true, NotesPanel: true, ElButton: { template: '<button><slot /></button>' }, ElIcon: true, ElSelect: true, ElOption: true },
+    plugins: [pinia, router],
+    stubs: {
+      PdfViewer: PdfStub, ChatPanel: ChatStub, PaperAbstractPanel: true,
+      ElButton: { template: '<button><slot /></button>' }, ElIcon: true, ElSelect: true, ElOption: true,
+      ElScrollbar: { template: '<div><slot /></div>' },
+      ElInput: {
+        props: ['modelValue'],
+        emits: ['update:modelValue'],
+        template: '<textarea :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
+      },
+    },
   } })
   await flushPromises()
   return { chats, store, router, pinia }
 }
 describe('unified PDF reader route', () => {
+  it('explains password protection and offers external opening or returning to the library', async () => {
+    pdf.loadDocument.mockRejectedValueOnce({ code: 'PDF_PASSWORD_PROTECTED', message: '/private/source.pdf' })
+    const { router } = await open()
+    await vi.waitFor(() => expect(wrapper!.text()).toContain('受密码保护'))
+    expect(wrapper!.text()).toContain('不支持直接打开加密 PDF')
+    expect(wrapper!.text()).toContain('先解密')
+    expect(wrapper!.text()).not.toMatch(/文档已损坏|重新导入为新文档|private/)
+    expect(wrapper!.findAll('.recovery-actions button').map(button => button.text())).toEqual(['外部打开', '返回文献库'])
+    const error = vi.spyOn(ElMessage, 'error').mockReturnValue({ close: vi.fn() })
+    vi.mocked(window.db.document.openSource).mockRejectedValueOnce(new Error('/private/application'))
+    await wrapper!.get('[data-action="open-external"]').trigger('click')
+    await flushPromises()
+    expect(window.db.document.openSource).toHaveBeenCalledExactlyOnceWith('a')
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('外部打开失败'))
+    expect(wrapper!.text()).toContain('受密码保护')
+    await wrapper!.get('.recovery-actions [data-action="back"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/library')
+  })
+
   it('forwards a clicked ChatView sentence link to the reader query', async () => {
     vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
     const quote = 'The laser performance improved by 12.5%.'
@@ -171,20 +207,43 @@ describe('unified PDF reader route', () => {
     expect(router.currentRoute.value.fullPath).toBe('/library/b?page=5&quote=Other+score')
     expect(pdf.scrollToEvidence).toHaveBeenLastCalledWith(expect.objectContaining({ documentId: 'b', startPage: 4, quote: 'Other score' }))
   })
-  it('mounts unchanged questions, summary, and note panels through shell slots and forwards selected text', async () => {
+  it('forwards a note click through the shell and PDF adapter, then sends selected text to chat', async () => {
+    vi.mocked(window.db.highlight.listByDocument).mockResolvedValueOnce([mark])
     await open()
     expect(wrapper!.findAll('[data-extension]').map(tab => tab.text())).toEqual(['论文问答', '论文摘要', '阅读笔记'])
     await wrapper!.get('[data-extension="summary"]').trigger('click')
     expect(wrapper!.findComponent(PaperAbstractPanel).props('documentId')).toBe('a')
     await wrapper!.get('[data-extension="notes"]').trigger('click')
-    wrapper!.findComponent(NotesPanel).vm.$emit('jump', 4)
     await flushPromises()
-    expect(pdf.scrollToPage).toHaveBeenLastCalledWith(4, 0)
+    await wrapper!.get('.note-jump').trigger('click')
+    await flushPromises()
+    expect(pdf.scrollToHighlight).toHaveBeenCalledExactlyOnceWith(4, mark.id)
     wrapper!.findComponent(PdfViewer).vm.$emit('select-text', 'Selected excerpt')
     await flushPromises()
     expect(addContext).toHaveBeenCalledWith('Selected excerpt')
     expect(wrapper!.get('[data-reader-extensions]').classes()).toContain('mobile-active')
     expect(wrapper!.get('[data-extension="qa"]').attributes('aria-pressed')).toBe('true')
+  })
+  it('retains a failed draft across the summary and QA tabs until a successful retry', async () => {
+    vi.mocked(window.db.highlight.listByDocument).mockResolvedValueOnce([mark]).mockResolvedValueOnce([mark])
+    vi.mocked(window.db.highlight.update).mockRejectedValueOnce(new Error('disk full'))
+    await open()
+    await wrapper!.get('[data-extension="notes"]').trigger('click')
+    await flushPromises()
+    await wrapper!.get('.note-item textarea').setValue('edited note')
+    await wrapper!.get('[data-extension="summary"]').trigger('click')
+    await flushPromises()
+    expect(wrapper!.findComponent(NotesPanel).exists()).toBe(false)
+    expect(window.db.highlight.update).toHaveBeenCalledExactlyOnceWith(mark.id, { note: 'edited note' })
+    await wrapper!.get('[data-extension="qa"]').trigger('click')
+    await wrapper!.get('[data-extension="notes"]').trigger('click')
+    await flushPromises()
+    expect((wrapper!.get('.note-item textarea').element as HTMLTextAreaElement).value).toBe('edited note')
+    expect(wrapper!.get('.note-item [role="alert"]').text()).toContain('保存笔记失败')
+    await wrapper!.get('.note-retry').trigger('click')
+    await flushPromises()
+    expect(window.db.highlight.update).toHaveBeenCalledTimes(2)
+    expect(wrapper!.get('.note-item [role="status"]').text()).toContain('已保存')
   })
   it('restores requested conversations and rejects foreign query conversations', async () => {
     const { router } = await open('/library/a?conversation=recent', chats => {
@@ -218,7 +277,7 @@ describe('unified PDF reader route', () => {
   })
   it('repairs a missing source using the native exact-hash operation without file bytes in the renderer', async () => {
     vi.mocked(window.db.document.sourceUrl).mockResolvedValueOnce(null)
-    vi.mocked(window.db.document.repair).mockResolvedValue({ success: true, document: documents[0] })
+    vi.mocked(window.db.document.repair).mockResolvedValue({ success: true, outcome: 'repaired', document: documents[0] })
     await open()
     expect(wrapper!.text()).toContain('找不到')
     await wrapper!.get('[data-action="repair"]').trigger('click'); await flushPromises()
@@ -233,7 +292,7 @@ describe('unified PDF reader route', () => {
     const { store } = await open()
     await wrapper!.get('[data-action="repair"]').trigger('click')
     store.acceptDocument({ ...documents[0], title: 'Edited while choosing the file', tags: ['keep'], status: 'done' })
-    finish({ success: true, document: documents[0] })
+    finish({ success: true, outcome: 'repaired', document: documents[0] })
     await flushPromises()
     expect(store.getDocument('a')).toMatchObject({ title: 'Edited while choosing the file', tags: ['keep'], status: 'done' })
     expect(wrapper!.get('.reader-title').text()).toBe('Edited while choosing the file')
@@ -249,7 +308,8 @@ describe('unified PDF reader route', () => {
     await wrapper!.get('[data-action="repair"]').trigger('click'); await flushPromises()
     await router.push('/library/b'); await flushPromises()
     vi.mocked(window.db.document.sourceUrl).mockResolvedValue('papermind-document://a/source')
-    finish({ success: true, document: documents[0] }); await flushPromises()
+    finish({ success: true, outcome: 'repaired', document: documents[0] })
+    await flushPromises()
     expect(wrapper!.findComponent(PdfViewer).exists()).toBe(false)
     expect(wrapper!.get('.reader-title').text()).toBe('Paper b')
   })

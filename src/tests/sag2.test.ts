@@ -156,6 +156,14 @@ describe('SAG2 retrieval', () => {
 })
 
 describe('SAG2 store', () => {
+  it('directs missing PDF sources to the reader repair action before indexing', async () => {
+    vi.mocked(window.db.index.get).mockResolvedValueOnce(null)
+    vi.mocked(window.db.document.readPdfSource).mockResolvedValueOnce(null)
+    await expect(createSag2Store().load('missing')).rejects.toThrow(/打开该文档.*「选择原始文件补回」/)
+    expect(extractPdfDocument).not.toHaveBeenCalled()
+    expect(window.db.index.set).not.toHaveBeenCalled()
+  })
+
   it('deduplicates concurrent loads, reuses cached indexes and forces a rebuild without a model', async () => {
     const doc = pdf('Evidence')
     vi.mocked(window.db.document.readPdfSource).mockResolvedValue('pdf')

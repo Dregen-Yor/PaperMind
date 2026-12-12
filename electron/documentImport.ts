@@ -1,7 +1,9 @@
 import fs from 'fs'
 import { randomUUID } from 'crypto'
 import { dirname, extname } from 'path'
-import type { DocumentError, DocumentErrorCode, DocumentImportResult, DocumentResourceDescriptor, LocalDocumentType } from '../src/types/document'
+import type {
+  DocumentError, DocumentErrorCode, DocumentImportResult, DocumentResourceDescriptor, LocalDocument, LocalDocumentType,
+} from '../src/types/document'
 import { validateDocumentId } from '../src/utils/documentValidation'
 import { safeDocumentName, type DocumentRepository } from './db/document'
 import { createDocumentFiles, documentResourcePath, documentSourcePath, fileStat, sourceHash } from './documentFiles'
@@ -16,6 +18,7 @@ const messages: Record<DocumentErrorCode, string> = {
   UNSUPPORTED_FORMAT: '不支持此文档格式；旧版 .doc 请先转换为 .docx 或 PDF',
   INVALID_SIGNATURE: '文件内容与文档格式不匹配',
   CORRUPT_DOCUMENT: '文档内容无效或与原始文件不匹配',
+  PDF_PASSWORD_PROTECTED: '该 PDF 受密码保护，当前不支持直接打开加密 PDF。',
   RESOURCE_MISSING: '文档资源缺失',
   ACCESS_DENIED: '无法访问文档',
   SIZE_LIMIT_EXCEEDED: '文档超过大小限制',
@@ -95,6 +98,21 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
   function failure(path: string, error: unknown): DocumentImportResult {
     return { success: false, sourceName: safeDocumentName(path), error: safeDocumentError(error) }
   }
+  function readVerifiedSource(path: string, document: LocalDocument) {
+    const limit = sourceLimit(document.type)
+    const bytes = readSelected(path, limit)
+    validateBytes(bytes, document.type, limit)
+    if (bytes.length !== document.sourceSize || sourceHash(bytes) !== document.sourceHash) throw new BoundaryError('CORRUPT_DOCUMENT')
+    return bytes
+  }
+  function repairSource(document: LocalDocument, bytes: Buffer, verifySelection?: () => void): DocumentImportResult {
+    // Only the missing source is published. Metadata and registered resources stay intact.
+    files.repairSource(document, bytes, staged => {
+      readVerifiedSource(staged, document)
+      verifySelection?.()
+    })
+    return { success: true, outcome: 'repaired', document }
+  }
   async function importSelected(paths: string[], knowledgeBaseId: string): Promise<DocumentImportResult[]> {
     try { repository.requireKnowledgeBase(knowledgeBaseId) }
     catch (error) { throw new Error(safeDocumentError(error).message) }
@@ -112,6 +130,19 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
         validateBytes(bytes, type, limit)
         // Refuse an unsafe package before any row or managed file exists.
         if (type === 'docx') await preflightDocx(bytes)
+        // Keep the lookup and publication synchronous after DOCX preflight.
+        const hash = sourceHash(bytes)
+        const matches = repository.listBySource(knowledgeBaseId, type, hash, bytes.length)
+        if (matches.length) {
+          files.recover()
+          markdownSource?.verify()
+          // Historical duplicates may coexist. Prefer the oldest missing original.
+          const missing = matches.find(row => !files.path(row.id))
+          if (missing) return repairSource(missing, bytes, markdownSource?.verify)
+          const document = matches[0]
+          readVerifiedSource(documentSourcePath(root, document), document)
+          return { success: true, outcome: 'existing', document }
+        }
         const id = deps.generateId?.() ?? randomUUID()
         if (typeof id !== 'string') throw new BoundaryError('ACCESS_DENIED')
         validateDocumentId(id)
@@ -120,7 +151,7 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
         const sourceName = safeDocumentName(path)
         const now = Date.now()
         const document = { id, knowledgeBaseId, type, title: sourceName.replace(/\.[^.]+$/, ''), creators: [],
-          description: '', year: 0, tags: [], status: 'unread' as const, sourceName, sourceHash: sourceHash(bytes),
+          description: '', year: 0, tags: [], status: 'unread' as const, sourceName, sourceHash: hash,
           sourceSize: bytes.length, addedAt: now, updatedAt: now }
         const inspected = markdownSource ? inspectMarkdownSource(markdownSource) : undefined
         const resources = (inspected?.resources ?? []).map(resource => ({ ...resource, documentId: id,
@@ -134,9 +165,7 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
           markdownSource?.verify()
         }, staged => {
           markdownSource?.verify()
-          const saved = readSelected(staged[0].path, limit)
-          validateBytes(saved, type, limit)
-          if (saved.length !== document.sourceSize || sourceHash(saved) !== document.sourceHash) throw new BoundaryError('CORRUPT_DOCUMENT')
+          readVerifiedSource(staged[0].path, document)
           for (const resource of resources) {
             const resourcePath = documentResourcePath(dirname(dirname(staged[0].path)), id, resource.id, resource.mime)
             const data = readSelected(resourcePath, 12 * 1024 * 1024)
@@ -144,7 +173,7 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
           }
           markdownSource?.verify()
         })
-        return { success: true, document, ...(inspected?.warnings.length ? { warnings: inspected.warnings } : {}) }
+        return { success: true, outcome: 'created', document, ...(inspected?.warnings.length ? { warnings: inspected.warnings } : {}) }
       } catch (error) { return failure(path, error) }
     }
   }
@@ -193,18 +222,7 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
         if (!current) throw new BoundaryError('DOCUMENT_NOT_FOUND')
         if (current.type !== document.type || current.sourceHash !== document.sourceHash || current.sourceSize !== document.sourceSize) throw new BoundaryError('CORRUPT_DOCUMENT')
         if (sourceType(selected) !== document.type) throw new BoundaryError('INVALID_SIGNATURE')
-        const limit = sourceLimit(document.type)
-        const bytes = readSelected(selected, limit)
-        validateBytes(bytes, document.type, limit)
-        if (sourceHash(bytes) !== document.sourceHash || bytes.length !== document.sourceSize) throw new BoundaryError('CORRUPT_DOCUMENT')
-        // Repair changes no SQL metadata. The file journal owns staging and
-        // exclusive publication; existing resources stay intact.
-        files.repairSource(document, bytes, staged => {
-          const saved = readSelected(staged, limit)
-          validateBytes(saved, document.type, limit)
-          if (saved.length !== document.sourceSize || sourceHash(saved) !== document.sourceHash) throw new BoundaryError('CORRUPT_DOCUMENT')
-        })
-        return { success: true, document }
+        return repairSource(current, readVerifiedSource(selected, current))
       } catch (error) { return failure(name, error) }
     },
     async openSource(id: string) {

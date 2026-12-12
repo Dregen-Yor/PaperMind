@@ -22,7 +22,10 @@ const paper = (id: string, kb = 'default'): LocalDocument => ({
 })
 let wrappers: VueWrapper[] = []
 const nativeRows = new Map<string, LocalDocument>()
-function imported(document: LocalDocument): DocumentImportResult { nativeRows.set(document.id, document); return { success: true, document } }
+function imported(document: LocalDocument, outcome: 'created' | 'existing' = 'created'): DocumentImportResult {
+  nativeRows.set(document.id, document)
+  return { success: true, outcome, document }
+}
 beforeEach(() => {
   vi.clearAllMocks(); vi.useFakeTimers(); nativeRows.clear()
   vi.mocked(window.db.document.get).mockImplementation(async id => nativeRows.get(id) ?? null)
@@ -242,7 +245,7 @@ it('does not let a detached duplicate confirmation change later navigation', asy
   wrappers.push(shallowMount({ template: '<div />' }, { global: { plugins: [router] } }))
   const confirmation = deferred<Awaited<ReturnType<typeof ElMessageBox.confirm>>>()
   vi.mocked(window.db.document.sourceUrl).mockResolvedValue('papermind-document://a/source')
-  vi.mocked(window.db.document.selectAndImport).mockResolvedValueOnce([imported(paper('a'))])
+  vi.mocked(window.db.document.selectAndImport).mockResolvedValueOnce([imported(paper('a'), 'existing')])
   vi.mocked(ElMessageBox.confirm).mockReturnValueOnce(confirmation.promise)
   const pending = vm.triggerUpload()
   await flushPromises()

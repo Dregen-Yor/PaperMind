@@ -1,6 +1,7 @@
 import type { LLMProfile } from '../stores/chat'
 import { ASSET_ID_PATTERN, IMAGE_DATA_PATTERN, type DocumentItem, type ParsedDocument, type SourceRegion } from './doclingDocument'
 import { MULTIMODAL_PDF_PARSER_KEY } from './multimodalPdfSummary'
+import { llmProfileError } from './llmProfile'
 import { readBoundedJson, validateServiceUrl } from './serviceSecurity'
 import { hashVisualSource, replaceSummaryAssets, type VisualReport } from './visualSummary'
 
@@ -122,16 +123,34 @@ function prepareMessages(input: ParsedSummaryInput, profile: LLMProfile, previou
   return { messages, allowedAssets }
 }
 
+/** Only expose the destination host, never a URL path, query string or credential. */
+export function summaryModelLabel(profile: LLMProfile): string {
+  const provider = { openai: 'OpenAI 兼容', anthropic: 'Anthropic', ollama: 'Ollama' }[profile.provider]
+  let host = ''
+  try {
+    host = new URL(validateServiceUrl(profile.baseUrl)).host
+  } catch {
+    // The separate configuration error explains how to fix the address.
+  }
+  return [profile.model?.trim() || '未选择模型', provider, host].filter(Boolean).join(' · ')
+}
+
+/** Local checks only. Actual image support depends on the configured service. */
+export function parsedSummaryProfileError(profile: LLMProfile): string {
+  if (profile.provider !== 'openai') return '摘要需要 OpenAI 兼容 API，请在模型设置中切换配置'
+  return llmProfileError(profile)
+}
+
+export function requireParsedSummaryProfile(profile: LLMProfile) {
+  const error = parsedSummaryProfileError(profile)
+  if (error) throw new Error(error)
+}
+
 /** One completion for all supplied materials; on continuation content is only the new delta. */
 export async function requestParsedSummary(input: ParsedSummaryInput, profile: LLMProfile,
   previous = '', signal?: AbortSignal): Promise<Pick<VisualReport, 'content' | 'truncated' | 'usage' | 'elapsedMs'>> {
   signal?.throwIfAborted()
-  if (profile.provider !== 'openai') throw new Error('解析材料摘要目前需要 OpenAI 兼容 API 配置')
-  if (!profile.model.trim() || !profile.baseUrl.trim()) throw new Error('请先配置摘要模型与 API 地址')
-  if (!profile.apiKey.trim()) throw new Error('请先为摘要模型配置 API Key')
-  validateServiceUrl(profile.baseUrl)
-  const url = new URL(profile.baseUrl)
-  if (url.search || url.hash) throw new Error('摘要 API 地址不能包含查询参数或片段，请将凭据放入 API Key 字段')
+  requireParsedSummaryProfile(profile)
   const { messages, allowedAssets } = prepareMessages(input, profile, previous)
   const controller = new AbortController()
   const abort = () => controller.abort(signal?.reason)

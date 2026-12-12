@@ -8,6 +8,7 @@ import { requestParsedSummary, type ParsedSummaryInput } from '../utils/parsedSu
 
 type SummaryResult = Awaited<ReturnType<typeof requestParsedSummary>>
 type WebSummaryRepository = DbApi['webSummary']
+export type WebSummarySourceMatch = 'same' | 'changed' | 'unknown'
 
 interface WebSummaryDependencies {
   repository: WebSummaryRepository
@@ -84,7 +85,7 @@ export function createWebSummaryController(
       ? selectedSummary.value.error : ''))
   const progress = computed(() => busy.value ? '正在读取当前网页并生成摘要…'
     : selectedSummary.value?.status === 'completed' ? '摘要已完成' : '')
-  const sourceMatch = computed<'same' | 'changed' | 'unknown'>(() => {
+  const sourceMatch = computed<WebSummarySourceMatch>(() => {
     if (!selectedSummary.value || !currentSource.value) return 'unknown'
     return selectedSummary.value.sourceHash === currentSource.value.sourceHash ? 'same' : 'changed'
   })
@@ -176,6 +177,11 @@ export function createWebSummaryController(
       if (preparation.input.kind !== 'web' || preparation.input.sourceId !== page.id
         || preparation.input.sourceHash !== preparation.source.sourceHash) {
         throw new Error('网页摘要材料与当前网页不匹配')
+      }
+      // Regeneration may capture a newer DOM than the initial history comparison.
+      if (!job.controller.signal.aborted && ownsSelection(job)
+        && (!currentSource.value || preparation.source.sourceReadAt >= currentSource.value.sourceReadAt)) {
+        currentSource.value = preparation.source
       }
       const createdAt = now()
       await deps.repository.start({

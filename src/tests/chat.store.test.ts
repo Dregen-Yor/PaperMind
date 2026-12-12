@@ -100,10 +100,13 @@ describe('useChatStore', () => {
     await store.init()
     const conv = await store.newConversation('新对话', [])
     await store.addMessage(conv.id, 'user', 'DeepSeek R1 的推理能力有什么特点？')
-    await store.addMessage(conv.id, 'assistant', '它通过强化学习提升了复杂推理表现。')
+    const link = `[p2](${evidenceHref('paper-1', 1, undefined, '论文证据'.repeat(200))})`
+    await store.addMessage(conv.id, 'assistant', `它通过强化学习${link}提升了复杂推理表现。`)
 
     await store.autoTitleConversation(conv.id)
 
+    const body = JSON.parse(vi.mocked(fetch).mock.calls.at(-1)![1]!.body as string)
+    expect(body.messages[1].content).toContain('它通过强化学习[p2]提升了复杂推理表现。')
     expect(conv.title).toBe('DeepSeek-R1 推理能力分析')
     expect((globalThis as any).mockDb.chat.updateConversation).toHaveBeenCalledWith(
       conv.id,
@@ -333,12 +336,40 @@ describe('useChatStore', () => {
     const target = conv.messages.at(-1)!
     expect(target.truncated).toBe(true)
     continuing = true
+    requests.mockClear()
     await store.continueMessage(conv.id, target.id)
+    const prompts = requests.mock.calls.map(([, init]) => JSON.parse(init.body as string).messages)
+    expect(prompts[0][0].content).toContain('assistant: Result [p2].')
+    expect(prompts.at(-1).at(-2)).toEqual({ role: 'assistant', content: 'Result [p2].' })
     expect(target.content.trimEnd()).toBe(`Result ${firstLink}.\n\nMethod ${nextLink}.`)
     expect(target.sources?.map(ref => [ref.documentId, ref.startPage])).toEqual([['paper-1', 1], ['paper-1', 0]])
     expect(window.db.chat.updateMessage).toHaveBeenLastCalledWith(target.id, expect.objectContaining({
       content: target.content, sources: target.sources, truncated: false, runStatus: 'completed',
     }))
+  })
+
+  it('shortens only assistant citations for both query rewriting and answer generation', async () => {
+    const requests = vi.fn(async (_url: string, init: RequestInit) => JSON.parse(init.body as string).stream
+      ? sse(['Answer'])
+      : { ok: true, json: async () => ({ choices: [{ message: { content: 'rewritten' } }] }) })
+    global.fetch = requests as unknown as typeof fetch
+    const store = useChatStore()
+    const conv = await store.newConversation('test', [])
+    const link = `[p3](${evidenceHref('paper-1', 2, undefined, '带有(括号)的原句'.repeat(160))})`
+    const question = '请解释 [用户示例](paper-source:user:0)'
+    const answer = `结论${link}[1](paper-source:old:1:-:a(b(c)d)e)。[官网](https://example.org)`
+    await store.addMessage(conv.id, 'user', question)
+    await store.addMessage(conv.id, 'assistant', answer)
+    await store.sendMessage(conv.id, '追问')
+
+    const [rewrite, generation] = requests.mock.calls.map(([, init]) => JSON.parse(init.body as string).messages)
+    const short = '结论[p3][1]。[官网](https://example.org)'
+    expect(rewrite[0].content).toContain(`user: ${question}\nassistant: ${short}`)
+    expect(generation.slice(1, -1)).toEqual([
+      { role: 'user', content: question },
+      { role: 'assistant', content: short },
+    ])
+    expect(conv.messages[1].content).toBe(answer)
   })
 
   it('sendMessage rejects with a readable error when the LLM returns non-200', async () => {

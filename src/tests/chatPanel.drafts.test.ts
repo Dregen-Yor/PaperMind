@@ -205,18 +205,31 @@ describe('conversation-owned composer drafts', () => {
     expect(wrapper.find('.context-chips').exists()).toBe(false)
   })
 
-  it('captures the send target before the first asynchronous scroll', async () => {
+  it('keeps the submitted model for both the reply and its title across a profile switch', async () => {
     const store = useChatStore(pinia)
     store.conversations = [conversation('a'), conversation('b')]
     const [a, b] = store.conversations
+    const original = { ...store.chatProfile, apiKey: 'first-key' }
+    store.profiles = [
+      original,
+      { ...original, id: 'other', model: 'other-model', baseUrl: 'https://other.example.com', apiKey: 'other-key' },
+    ]
     const wrapper = await panel(a)
     await wrapper.get('textarea').setValue('属于 A')
     const click = wrapper.get('.send-btn').trigger('click')
+    await store.setChatProfileId('other')
     await wrapper.setProps({ conversation: b })
     await click
     await flushPromises()
     expect(a.messages[0]?.content).toBe('属于 A')
     expect(b.messages).toEqual([])
+    expect(a.title).toBe('生成的标题')
+    expect(fetch).toHaveBeenCalledTimes(2)
+    for (const [url, init] of vi.mocked(fetch).mock.calls) {
+      expect(url).toBe(original.baseUrl + '/chat/completions')
+      expect(init?.headers).toMatchObject({ Authorization: 'Bearer first-key' })
+      expect(JSON.parse(String(init?.body)).model).toBe(original.model)
+    }
   })
 
   it('consumes a saved submission after unmount without losing the next draft', async () => {

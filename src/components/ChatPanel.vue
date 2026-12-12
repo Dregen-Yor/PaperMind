@@ -23,33 +23,38 @@
           <MarkdownContent v-if="msg.content" class="msg-content" :class="{ 'is-streaming': msg.streaming }" :content="msg.content" @open-source="emit('open-source', $event)" />
           <div v-if="msg.error" class="msg-error" role="alert">
             <div class="msg-error-text">{{ msg.error }}</div>
-            <div class="msg-error-actions">
+            <div v-if="!legacyAbstracts[index]" class="msg-error-actions">
               <el-button size="small" :loading="retrying === msg.id" @click="retry(msg)">重试</el-button>
               <el-button v-if="msg.content" size="small" text :loading="continuing === msg.id" aria-label="继续部分回答" @click="continueMsg(msg)">继续</el-button>
               <el-button size="small" text @click="router.push('/settings')">打开设置</el-button>
             </div>
           </div>
-          <div v-if="msg.runStatus === 'cancelled' || msg.runStatus === 'interrupted'" class="msg-run-status" role="status">
+          <div v-if="legacyAbstracts[index]" class="msg-run-status" role="status">
+            {{ LEGACY_ABSTRACT_NOTICE }}
+          </div>
+          <div v-else-if="msg.runStatus === 'cancelled' || msg.runStatus === 'interrupted'" class="msg-run-status" role="status">
             <span>{{ msg.runStatus === 'cancelled' ? '已停止' : '上次运行已中断' }}{{ msg.content ? '，已保存部分回答' : '' }}</span>
             <el-button v-if="msg.content" size="small" text :loading="continuing === msg.id" aria-label="继续部分回答" @click="continueMsg(msg)">继续</el-button>
             <el-button size="small" text :loading="retrying === msg.id" @click="retry(msg)">重试</el-button>
           </div>
-          <div v-if="msg.truncated && !msg.error" class="msg-truncated">
+          <div v-else-if="msg.truncated && !msg.error" class="msg-truncated">
             <span>回答已达长度上限</span>
             <el-button size="small" text :loading="continuing === msg.id" @click="continueMsg(msg)">继续</el-button>
           </div>
           <div v-if="msg.sources?.length" class="msg-sources">
             <span class="sources-label"><el-icon aria-hidden="true"><Link /></el-icon> 参考来源</span>
             <span
-              v-for="(s, i) in dedupeSourceRefs(msg.sources)"
+              v-for="({ source, label, title }, i) in sourceChips[index]"
               :key="i"
               class="source-chip"
-              :class="{ 'is-jumpable': isJumpable(s) }"
-              :role="isJumpable(s) ? 'button' : undefined"
-              :tabindex="isJumpable(s) ? 0 : undefined"
-              @click="isJumpable(s) && emit('open-source', s)"
-              @keydown.enter="isJumpable(s) && emit('open-source', s)"
-            >{{ s.label }}</span>
+              :title="title"
+              :aria-label="title"
+              :class="{ 'is-jumpable': isJumpable(source) }"
+              :role="isJumpable(source) ? 'button' : undefined"
+              :tabindex="isJumpable(source) ? 0 : undefined"
+              @click="isJumpable(source) && emit('open-source', source)"
+              @keydown.enter="isJumpable(source) && emit('open-source', source)"
+            >{{ label }}</span>
           </div>
         </div>
       </div>
@@ -105,9 +110,11 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Link, Document, Close, Top, ArrowRight } from '@element-plus/icons-vue'
 import { useChatStore, type Conversation } from '../stores/chat'
+import { useDocumentStore } from '../stores/document'
 import MarkdownContent from './MarkdownContent.vue'
 import ChatProfileSelect from './ChatProfileSelect.vue'
 import { useChatDraftStore } from '../stores/chatDrafts'
+import { isLegacyAbstractContext, LEGACY_ABSTRACT_NOTICE } from '../utils/chatContext'
 import { dedupeSourceRefs, isJumpable, type SourceRef } from '../utils/sourceRef'
 
 const paperMindMark = new URL('../../assets/brand/papermind-mark.svg', import.meta.url).href
@@ -116,9 +123,50 @@ const paperMindMarkLight = new URL('../../assets/brand/papermind-mark-light.svg'
 const props = defineProps<{ conversation: Conversation | null }>()
 const emit = defineEmits<{ (e: 'create'): void; (e: 'open-source', ref: SourceRef): void }>()
 const chatStore = useChatStore()
+const documentStore = useDocumentStore()
 const router = useRouter()
 const retrying = ref('')
 const continuing = ref('')
+
+const legacyAbstracts = computed(() => {
+  let legacyQuestion = false
+  return (props.conversation?.messages ?? []).map(message => {
+    if (message.role === 'user') {
+      legacyQuestion = isLegacyAbstractContext(message.context)
+      return false
+    }
+    return legacyQuestion || isLegacyAbstractContext(message.context)
+  })
+})
+
+const sourceChips = computed(() => {
+  const messages = props.conversation?.messages ?? []
+  // 选中的论文会变化，历史回答引用过的论文也参与区分。
+  const ids = new Set(props.conversation?.documentIds)
+  for (const message of messages) {
+    for (const source of message.sources ?? []) {
+      if (source.documentId) ids.add(source.documentId)
+    }
+  }
+  const papers = new Map<string, { full: string, short: string }>()
+  if (ids.size > 1) {
+    for (const id of ids) {
+      const paper = documentStore.getDocument(id)
+      // 即使标题相同或截断后重名，也可按会话内的论文序号区分。
+      const full = `${papers.size + 1}. ${paper?.title.trim() || paper?.sourceName || id}`
+      const chars = Array.from(full)
+      papers.set(id, { full, short: chars.length > 24 ? chars.slice(0, 24).join('') + '…' : full })
+    }
+  }
+  return messages.map(message => dedupeSourceRefs(message.sources ?? []).map(source => {
+    const paper = source.documentId && papers.get(source.documentId)
+    return {
+      source,
+      label: paper ? `${paper.short} · ${source.label}` : source.label,
+      title: paper ? `${paper.full} · ${source.label}` : undefined,
+    }
+  }))
+})
 
 const draftStore = useChatDraftStore()
 const input = computed({
@@ -174,13 +222,15 @@ function handleEnter(event: KeyboardEvent) {
   send()
 }
 
-async function retry(msg: { id: string }) {
+async function retry(msg: { id: string, error?: string }) {
   if (retrying.value || !props.conversation) return
   retrying.value = msg.id
   try {
     await chatStore.retryMessage(props.conversation.id, msg.id)
-  } catch {
-    // 失败已由 store 就地改写失败卡（msg.error）；这里只负责收尾
+  } catch (error) {
+    // 启动前的校验失败保留原回答，只有未在失败卡显示的错误需要提示。
+    const message = error instanceof Error ? error.message : '重试失败，请稍后再试'
+    if (msg.error !== message) ElMessage.error(message)
   } finally {
     retrying.value = ''
   }
@@ -211,13 +261,12 @@ async function send() {
   const message = submitted.input.trim()
   const previousMessages = new Set(conversation.messages.map(item => item.id))
   draftStore.setSending(conversation.id, true)
-  await scrollToBottom(true)
+  void scrollToBottom(true)
 
   try {
     await chatStore.sendMessage(conversation.id, message, context || undefined, () => {
       draftStore.consume(conversation.id, submitted)
     })
-    void chatStore.autoTitleConversation(conversation.id)
   } catch (error) {
     // A failure card for this request is the feedback; persistence failures need a toast.
     const recorded = conversation.messages.some(m => !previousMessages.has(m.id) && m.role === 'assistant' && m.error)

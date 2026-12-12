@@ -20,7 +20,9 @@ vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({
     container: HTMLElement
     constructor({ container }: { container: HTMLElement }) { this.container = container }
     async render() {
-      for (const [index, text] of ['First line of text', 'Second line of text'].entries()) {
+      const page = Number(this.container.parentElement?.dataset.page)
+      const runs = textRunsByPage[page - 1] ?? textRunsByPage[0]
+      for (const [index, text] of runs.entries()) {
         const span = document.createElement('span')
         span.dataset.line = String(index)
         span.textContent = text
@@ -36,6 +38,7 @@ const first: Highlight = {
 }
 const adjacent: Highlight = { ...first, id: 'h2', text: 'of text', startOffset: 10, endOffset: 18, createdAt: 2 }
 let wrapper: VueWrapper | undefined
+let textRunsByPage: string[][]
 let stored: Highlight[]
 let pinia: ReturnType<typeof createPinia>
 const db = (globalThis as any).mockDb.highlight
@@ -43,6 +46,7 @@ const db = (globalThis as any).mockDb.highlight
 beforeEach(() => {
   vi.useFakeTimers()
   pinia = createPinia()
+  textRunsByPage = [['First line of text', 'Second line of text']]
   stored = [{ ...first }, { ...adjacent }]
   db.listByDocument.mockImplementation(async (documentId: string) => stored.filter(h => h.documentId === documentId).map(h => ({ ...h })))
   db.remove.mockReset().mockImplementation(async (id: string) => { stored = stored.filter(h => h.id !== id) })
@@ -65,7 +69,7 @@ beforeEach(() => {
     configurable: true, value() { return this.getClientRects()[0] },
   })
   getDocument.mockReset().mockImplementation(() => ({ promise: Promise.resolve({
-    numPages: 1,
+    numPages: textRunsByPage.length,
     getPage: async () => ({
       getViewport: () => ({ width: 600, height: 800, scale: 1 }),
       render: () => ({ promise: Promise.resolve() }),
@@ -87,7 +91,7 @@ afterEach(() => {
 })
 
 async function openViewer() {
-  wrapper = mount(PdfViewer, {
+  const viewer = mount(PdfViewer, {
     props: { src: '/fixture.pdf', documentId: 'p1' },
     attachTo: document.body,
     global: {
@@ -98,8 +102,26 @@ async function openViewer() {
       },
     },
   })
+  wrapper = viewer
   await flushPromises()
-  return wrapper
+  return viewer
+}
+
+async function openManagedViewer() {
+  const source = {
+    id: 'p1', type: 'pdf' as const, title: 'Paper', sourceName: 'paper.pdf',
+    sourceHash: 'a'.repeat(64), sourceSize: 1, sourceUrl: 'papermind-document://p1/source',
+  }
+  const renderer = mount(PdfDocumentRenderer, {
+    props: { source },
+    attachTo: document.body,
+    global: { plugins: [pinia], stubs: { ElButton: true, ElIcon: true } },
+  })
+  wrapper = renderer
+  const adapter = renderer.vm as unknown as DocumentRendererExpose
+  await adapter.load(source, 1, { signal: new AbortController().signal, isCurrent: () => true })
+  await flushPromises()
+  return { renderer, adapter }
 }
 
 async function clickMark(x = 55, y = 110) {
@@ -115,18 +137,151 @@ function button(label: string) {
   return match!
 }
 
+describe('PDF highlight excerpts and note navigation', () => {
+  it('saves page-local text and offsets across three pages, trimming only the outside of each uncovered range', async () => {
+    textRunsByPage = [
+      ['skip ', 'first ', 'page '],
+      ['  before ', 'marked', ' after  '],
+      ['last page', ' skip'],
+    ]
+    const existing = { ...first, pageNum: 2, text: 'marked', startOffset: 9, endOffset: 15, note: 'keep' }
+    stored = [existing]
+    const viewer = await openViewer()
+    await viewer.vm.scrollToPage(2)
+    await flushPromises()
+    const range = document.createRange()
+    range.setStart(viewer.get('[data-page="1"] .text-layer span').element.firstChild!, 4)
+    range.setEnd(viewer.get('[data-page="3"] .text-layer span').element.firstChild!, 4)
+    document.getSelection()!.addRange(range)
+    await viewer.get('[data-page="3"] .text-layer').trigger('mouseup', { button: 0 })
+    await button('高亮').trigger('click')
+    await flushPromises()
+    expect(stored[0]).toEqual(existing)
+    expect(stored.slice(1).map(({ pageNum, text, startOffset, endOffset }) => ({
+      pageNum, text, startOffset, endOffset,
+    }))).toEqual([
+      { pageNum: 1, text: 'first page', startOffset: 5, endOffset: 15 },
+      { pageNum: 2, text: 'before', startOffset: 2, endOffset: 8 },
+      { pageNum: 2, text: 'after', startOffset: 16, endOffset: 21 },
+      { pageNum: 3, text: 'last', startOffset: 0, endOffset: 4 },
+    ])
+  })
+
+  it('preserves PDF line breaks in excerpts without counting them in page offsets', async () => {
+    stored = []
+    textRunsByPage = [['start here', 'and here'], ['next page']]
+    const viewer = await openViewer()
+    const layer = viewer.get('[data-page="1"] .text-layer')
+    const firstRun = layer.get('span').element
+    firstRun.after(document.createElement('br'))
+    const range = document.createRange()
+    range.setStart(firstRun.firstChild!, 6)
+    range.setEnd(viewer.get('[data-page="2"] .text-layer span').element.firstChild!, 4)
+    document.getSelection()!.addRange(range)
+    await layer.trigger('mouseup', { button: 0 })
+    await button('高亮').trigger('click')
+    await flushPromises()
+    expect(stored).toMatchObject([
+      { pageNum: 1, text: 'here\nand here', startOffset: 6, endOffset: 18 },
+      { pageNum: 2, text: 'next', startOffset: 0, endOffset: 4 },
+    ])
+  })
+
+  it('remeasures a page initially hidden by the notes pane and keeps its geometry on autosave', async () => {
+    const measure = Range.prototype.getClientRects
+    Object.defineProperty(Range.prototype, 'getClientRects', { configurable: true, value: () => [] })
+    const viewer = await openViewer()
+    expect(viewer.find('.pdf-highlight-overlay').exists()).toBe(false)
+    Object.defineProperty(Range.prototype, 'getClientRects', { configurable: true, value: measure })
+    await viewer.vm.navigate({ position: { mode: 'page', page: 1 }, highlightId: first.id })
+    const overlay = viewer.get('.pdf-highlight-overlay').element
+    const focus = viewer.get('.pdf-note-focus').element
+    useHighlightStore(pinia).editNote(first, 'autosaved')
+    await vi.advanceTimersByTimeAsync(600)
+    expect(db.update).toHaveBeenCalledWith(first.id, { note: 'autosaved' })
+    expect(viewer.get('.pdf-highlight-overlay').element).toBe(overlay)
+    expect(viewer.get('.pdf-note-focus').element).toBe(focus)
+  })
+
+  it('centers the exact saved mark even with duplicate text and keeps its temporary outline during scrolling', async () => {
+    textRunsByPage = [['same', 'same']]
+    stored = [
+      { ...first, text: 'same', endOffset: 4 },
+      { ...adjacent, text: 'same', startOffset: 4, endOffset: 8 },
+    ]
+    const { renderer, adapter } = await openManagedViewer()
+    await adapter.navigate({ position: { mode: 'page', page: 1 }, highlightId: adjacent.id })
+    await renderer.get('.pdf-scroll').trigger('scroll')
+    const focus = renderer.get('.pdf-note-focus').element as HTMLElement
+    expect(focus.style.top).toBe('125.5px')
+    expect(focus.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' })
+    expect(vi.mocked(focus.scrollIntoView).mock.contexts.at(-1)).toBe(focus)
+    expect(renderer.find('.selection-popup').exists()).toBe(false)
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(renderer.find('.pdf-note-focus').exists()).toBe(false)
+    expect(renderer.findAll('.pdf-highlight-overlay')).toHaveLength(2)
+  })
+
+  it('only uses unambiguous text for legacy notes with no offsets and clears the focus on the next jump', async () => {
+    stored = [
+      { ...first, endOffset: 0 },
+      { ...adjacent, startOffset: 0, endOffset: 0 },
+    ]
+    const viewer = await openViewer()
+    const position = { mode: 'page' as const, page: 1 }
+    await viewer.vm.navigate({ position, highlightId: first.id })
+    expect(viewer.find('.pdf-note-focus').exists()).toBe(true)
+    await viewer.vm.navigate({ position, highlightId: adjacent.id })
+    expect(viewer.find('.pdf-note-focus').exists()).toBe(false)
+    expect(viewer.get('[role="status"]').text()).toContain('未能定位高亮')
+    await viewer.vm.scrollToPage(1)
+    expect(viewer.find('[role="status"]').exists()).toBe(false)
+  })
+
+  it('waits for a distant page and discards the pending focus when a newer navigation wins', async () => {
+    textRunsByPage = Array.from({ length: 6 }, () => ['First line'])
+    stored = [{ ...first, pageNum: 6 }]
+    const viewer = await openViewer()
+    const location = { position: { mode: 'page' as const, page: 6 }, highlightId: first.id }
+    expect(viewer.find('[data-page="6"] canvas').exists()).toBe(false)
+    const pending = viewer.vm.navigate(location)
+    await viewer.vm.scrollToPage(1)
+    await vi.advanceTimersByTimeAsync(100)
+    await pending
+    expect(viewer.find('.pdf-note-focus').exists()).toBe(false)
+    expect(HTMLElement.prototype.scrollIntoView).not.toHaveBeenCalled()
+
+    await viewer.vm.navigate(location)
+    expect(viewer.find('[data-page="6"] .pdf-note-focus').exists()).toBe(true)
+    await useHighlightStore(pinia).removeHighlight(first.id)
+    await flushPromises()
+    expect(viewer.find('.pdf-note-focus').exists()).toBe(false)
+  })
+})
+
 describe('PDF highlight cancellation', () => {
   it('restores highlights and selected-text locations through the managed adapter', async () => {
-    const source = { id: 'p1', type: 'pdf' as const, title: 'Paper', sourceName: 'paper.pdf', sourceHash: 'a'.repeat(64), sourceSize: 1, sourceUrl: 'papermind-document://p1/source' }
-    wrapper = mount(PdfDocumentRenderer, { props: { source }, attachTo: document.body, global: { plugins: [pinia], stubs: { ElButton: true, ElIcon: true } } })
-    const adapter = wrapper.vm as unknown as DocumentRendererExpose
-    await adapter.load(source, 1, { signal: new AbortController().signal, isCurrent: () => true })
-    await flushPromises()
-    expect(wrapper.findAll('.pdf-highlight-overlay')).toHaveLength(1)
+    const { renderer } = await openManagedViewer()
+    expect(renderer.findAll('.pdf-highlight-overlay')).toHaveLength(1)
     await clickMark()
     await button('发送到对话').trigger('click')
-    expect(wrapper.emitted('select')).toEqual([[{ text: 'First line', location: { position: { mode: 'page', page: 1 } } }]])
-    expect(wrapper.find('.pdf-toolbar').exists()).toBe(false)
+    expect(renderer.emitted('select')).toEqual([[{ text: 'First line', location: { position: { mode: 'page', page: 1 } } }]])
+    expect(renderer.find('.pdf-toolbar').exists()).toBe(false)
+  })
+
+  it('restores the latest failed note when undoing cancellation in the PDF', async () => {
+    await openViewer()
+    const store = useHighlightStore(pinia)
+    db.update.mockRejectedValueOnce(new Error('disk failure'))
+    store.editNote(first, 'recent edit')
+    await store.saveNote(first.id)
+    await clickMark()
+    await button('取消高亮').trigger('click')
+    await flushPromises()
+    expect(store.noteDrafts.has(first.id)).toBe(false)
+    await button('撤销').trigger('click')
+    await flushPromises()
+    expect(stored.find(h => h.id === first.id)?.note).toBe('recent edit')
   })
 
   it('removes PDF geometry and the active target when NotesPanel deletes the mark', async () => {
@@ -277,6 +432,71 @@ describe('PDF highlight cancellation', () => {
     expect(frame.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' })
   })
 
+  it('paints only the quoted percentage when an earlier line contains the same digits', async () => {
+    stored = []
+    textRunsByPage = [['12.3% accuracy.', '1.23% accuracy.']]
+    const viewer = await openViewer()
+    await viewer.vm.scrollToEvidence({ label: 'p1', documentId: 'p1', startPage: 0, quote: '1.23% accuracy.' })
+    const frame = viewer.get('.pdf-evidence-outline').element as HTMLElement
+    expect(frame.style.top).toBe('125.5px')
+    expect(viewer.find('[role="status"]').exists()).toBe(false)
+  })
+
+  it('reports repeated quotes without guessing and uses a region to resolve the ambiguity', async () => {
+    const viewer = await openViewer()
+    const source = { label: 'p1', documentId: 'p1', startPage: 0, quote: 'line of text' }
+    await viewer.vm.scrollToEvidence(source)
+    expect(viewer.find('.pdf-evidence-outline').exists()).toBe(false)
+    expect(viewer.get('[role="status"]').text()).toContain('第 1 页，未能唯一定位原句')
+    await viewer.vm.scrollToEvidence({ ...source, region: { x: 0, y: 0.16, width: 0.8, height: 0.02 } })
+    const frame = viewer.get('.pdf-evidence-outline').element as HTMLElement
+    expect(frame.style.top).toBe('125.5px')
+    expect(frame.style.width).toBe('120px')
+    expect(viewer.find('[role="status"]').exists()).toBe(false)
+  })
+
+  it('tries punctuation variants inside the cited region when a literal match is outside', async () => {
+    stored = []
+    textRunsByPage = [['Dataset +5%', 'Data-set +5%']]
+    const viewer = await openViewer()
+    await viewer.vm.scrollToEvidence({
+      label: 'p1', documentId: 'p1', startPage: 0, quote: 'Dataset +5%',
+      region: { x: 0, y: 0.16, width: 0.8, height: 0.02 },
+    })
+    const frame = viewer.get('.pdf-evidence-outline').element as HTMLElement
+    expect(frame.style.width).toBe('120px')
+    expect(viewer.find('[role="status"]').exists()).toBe(false)
+  })
+
+  it('reports an unavailable evidence layer only for the current navigation', async () => {
+    getDocument.mockImplementationOnce(() => ({ promise: Promise.resolve({
+      numPages: 1,
+      getPage: async () => ({
+        getViewport: () => ({ width: 600, height: 800, scale: 1 }),
+        render: () => ({ promise: Promise.resolve() }),
+        getTextContent: () => new Promise(() => {}),
+      }),
+    }) }))
+    const viewer = await openViewer()
+    const source = {
+      label: 'p1', documentId: 'p1', startPage: 0,
+      region: { x: 0.2, y: 0.5, width: 0.6, height: 0.2 },
+    }
+    const pending = viewer.vm.scrollToEvidence(source)
+    await flushPromises()
+    await viewer.vm.scrollToPage(1)
+    await vi.advanceTimersByTimeAsync(6000)
+    await pending
+    expect(viewer.find('[role="status"]').exists()).toBe(false)
+
+    const retry = viewer.vm.scrollToEvidence(source)
+    await vi.advanceTimersByTimeAsync(6000)
+    await retry
+    expect(viewer.get('[role="status"]').text()).toContain('第 1 页，未能定位引用内容')
+    await viewer.get('[aria-label="关闭引用提示"]').trigger('click')
+    expect(viewer.find('[role="status"]').exists()).toBe(false)
+  })
+
   it('frames the table region when an exact value cannot be found in the text layer', async () => {
     await openViewer()
     await (wrapper!.vm as any).scrollToEvidence({ label: 'p1', documentId: 'p1', startPage: 0, endPage: 0,
@@ -285,6 +505,7 @@ describe('PDF highlight cancellation', () => {
     expect(frame.style.left).toBe('120px')
     expect(frame.style.top).toBe('400px')
     expect(frame.style.width).toBe('360px')
+    expect(wrapper!.get('[role="status"]').text()).toContain('第 1 页，未能精确匹配原句')
   })
   it('keeps the evidence frame after a zoom redraw and clears it for an old page-only source', async () => {
     await openViewer()
@@ -294,6 +515,7 @@ describe('PDF highlight cancellation', () => {
     await wrapper!.get('[aria-label="放大论文"]').trigger('click')
     await flushPromises()
     expect(wrapper!.findAll('.pdf-evidence-outline')).toHaveLength(1)
+    expect(wrapper!.find('[role="status"]').exists()).toBe(false)
     await (wrapper!.vm as any).scrollToEvidence({ label: 'p1', documentId: 'p1', startPage: 0 })
     expect(wrapper!.findAll('.pdf-evidence-outline')).toHaveLength(0)
   })
@@ -608,6 +830,24 @@ describe('PDF reading position and direct page entry', () => {
         getTextContent: async () => ({}),
       }),
     }) }))
+  })
+  it('lands on the cited page when the quote is missing and clears feedback and marks on plain jumps', async () => {
+    const viewer = await openViewer()
+    const source = { label: 'p2', documentId: 'p1', startPage: 1 }
+    await viewer.vm.scrollToEvidence({ ...source, quote: 'Absent from the PDF text layer' })
+    expect((viewer.get('.pdf-scroll').element as HTMLElement).scrollTop).toBe(846)
+    expect(viewer.find('.pdf-evidence-outline').exists()).toBe(false)
+    expect(viewer.get('[role="status"]').text()).toContain('第 2 页，未能精确匹配原句')
+
+    await viewer.vm.scrollToPage(1)
+    expect(viewer.find('[role="status"]').exists()).toBe(false)
+    await viewer.vm.scrollToEvidence({ ...source, quote: 'Second line' })
+    expect(viewer.find('.pdf-evidence-outline').exists()).toBe(true)
+    await viewer.vm.scrollToPage(1)
+    expect(viewer.find('.pdf-evidence-outline').exists()).toBe(false)
+    await viewer.vm.setZoom(1.2)
+    await flushPromises()
+    expect(viewer.find('.pdf-evidence-outline').exists()).toBe(false)
   })
   it('restores the same paper page and relative page offset after reopening, while isolating another paper', async () => {
     await openViewer()

@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3'
+import { createWebQaRepository } from '../../electron/db/webQa'
 import { createWebSummaryRepository } from '../../electron/db/webSummary'
 import { LIVE_WEB_SCHEMA } from '../../electron/db/schema'
 import { useChatStore } from '../stores/chat'
@@ -8,7 +9,7 @@ vi.mock('../utils/parsedSummary', async importOriginal => ({
   ...await importOriginal<typeof import('../utils/parsedSummary')>(),
   requestParsedSummary: vi.fn(),
 }))
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -69,6 +70,46 @@ function storedSummaries() {
   return { db, repo }
 }
 
+const nextUrl = 'https://example.org/next#results'
+
+async function openConversation() {
+  const { db } = storedSummaries()
+  onTestFinished(() => {
+    db.close()
+  })
+  const repo = createWebQaRepository(db)
+  repo.createSession({
+    sessionId: savedSession.id, pageId: page.id, questionId: 'q', assistantId: 'a',
+    question: '历史问题', modelId: 'm', createdAt: 1,
+    source: { sourceUrl: page.lastFinalUrl, sourceTitle: page.title, sourceHash: savedSourceHash, sourceReadAt: 1 },
+  })
+  repo.updateMessage('a', { content: '历史回答', status: 'completed' })
+  const api = window.db.webQa
+  vi.mocked(api.listPages).mockImplementation(async () => repo.listPages())
+  vi.mocked(api.upsertPage).mockImplementation(async input => repo.upsertPage(input))
+  vi.mocked(api.listSessions).mockImplementation(async id => repo.listSessions(id))
+  vi.mocked(api.getSession).mockImplementation(async id => repo.getSession(id))
+  vi.mocked(api.createSession).mockImplementation(async input => repo.createSession(input))
+  vi.mocked(api.appendTurn).mockImplementation(async input => repo.appendTurn(input))
+  vi.mocked(api.updateMessage).mockImplementation(async (id, patch) => repo.updateMessage(id, patch))
+  vi.mocked(preview.readCurrentSource).mockImplementation(async navigation => ({
+    ...liveSource(), ...navigation,
+  }))
+  const chat = useChatStore()
+  chat.profiles = [{ ...chat.chatProfile, apiKey: 'test', model: 'test' }]
+  const model = vi.spyOn(chat, 'requestCompletion').mockResolvedValue({ content: '新回答', truncated: false })
+  const view = await mountView('/web-preview?page=' + page.id + '&session=' + savedSession.id)
+  pushState?.({ ...emptyState, visible: true, url: page.lastFinalUrl })
+  await flushPromises()
+  return { view, repo, model, input: view.get('textarea') }
+}
+
+async function navigate(url = nextUrl, navigationGeneration = 2) {
+  pushState?.({ ...emptyState, visible: true, url, navigationGeneration, loading: true })
+  pushState?.({ ...emptyState, visible: true, url, navigationGeneration })
+  await flushPromises()
+}
+
 async function mountView(routePath = '/web-preview') {
   const routeRouter = createRouter({
     history: createMemoryHistory(),
@@ -86,6 +127,9 @@ beforeEach(() => {
   vi.mocked(window.db.webQa.listPages).mockResolvedValue([])
   vi.mocked(window.db.webQa.listSessions).mockResolvedValue([])
   vi.mocked(window.db.webQa.getSession).mockResolvedValue(null)
+  vi.mocked(window.db.webQa.createSession).mockRejectedValue(new Error('未配置网页会话测试结果'))
+  vi.mocked(window.db.webQa.appendTurn).mockRejectedValue(new Error('未配置网页追加测试结果'))
+  vi.mocked(window.db.webQa.updateMessage).mockResolvedValue(undefined)
   vi.mocked(window.db.webQa.upsertPage).mockImplementation(async input => ({
     ...page,
     entryUrl: input.entryUrl,
@@ -129,6 +173,72 @@ afterEach(() => {
 })
 
 describe('live web preview page', () => {
+  it('sends CSS slot coordinates with the current viewport on open and visual viewport resize', async () => {
+    const viewport = new EventTarget()
+    vi.stubGlobal('visualViewport', viewport)
+    vi.stubGlobal('innerWidth', 1200)
+    vi.stubGlobal('innerHeight', 800)
+    vi.stubGlobal('devicePixelRatio', 1.5)
+    const view = await mountView()
+    await view.get('[aria-label="网页地址"]').setValue(page.entryUrl)
+    await view.get('[aria-label="网页地址"]').trigger('keydown.enter')
+    await flushPromises()
+    expect(preview.open).toHaveBeenCalledWith(page.entryUrl, {
+      x: 72, y: 64, width: 900, height: 700, viewportWidth: 1200, viewportHeight: 800,
+    })
+
+    pushState?.({ ...emptyState, visible: true, url: page.lastFinalUrl })
+    await view.vm.$nextTick()
+    vi.stubGlobal('innerWidth', 900)
+    vi.stubGlobal('innerHeight', 600)
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockReturnValue(new DOMRect(84, 108.5, 480, 470))
+    viewport.dispatchEvent(new Event('resize'))
+    expect(preview.setBounds).toHaveBeenLastCalledWith({
+      x: 84, y: 108.5, width: 480, height: 470, viewportWidth: 900, viewportHeight: 600,
+    })
+    view.unmount()
+    wrapper = undefined
+    vi.mocked(preview.setBounds).mockClear()
+    viewport.dispatchEvent(new Event('resize'))
+    expect(preview.setBounds).not.toHaveBeenCalled()
+  })
+
+  it('remeasures position after local notices render and a sibling sidebar transition finishes', async () => {
+    const view = await mountView()
+    const sidebar = document.createElement('aside')
+    sidebar.className = 'sidebar'
+    document.body.append(sidebar)
+    onTestFinished(() => sidebar.remove())
+    let x = 84
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(() =>
+      new DOMRect(x, view.find('.toolbar-notice').exists() ? 142 : 108, 480, 420))
+    pushState?.({ ...emptyState, visible: true, url: page.lastFinalUrl })
+    await view.vm.$nextTick()
+    const address = view.get('[aria-label="网页地址"]')
+    await address.setValue('http://example.org/')
+    await address.trigger('keydown.enter')
+    expect(view.find('.toolbar-notice').exists()).toBe(true)
+    expect(preview.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ x: 84, y: 142 }))
+    await address.trigger('keydown.esc')
+    expect(preview.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ x: 84, y: 108 }))
+    x = 76
+    sidebar.dispatchEvent(new Event('transitionend', { bubbles: true }))
+    expect(preview.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ x: 76, y: 108 }))
+  })
+
+  it('keeps the native preview hidden while the narrow QA pane is active', async () => {
+    vi.stubGlobal('matchMedia', () => ({ matches: true }))
+    const view = await mountView()
+    pushState?.({ ...emptyState, visible: true, url: page.lastFinalUrl })
+    await view.get('[aria-label="显示问答面板"]').trigger('click')
+    window.dispatchEvent(new Event('resize'))
+    expect(preview.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ width: 0, height: 0 }))
+    await view.get('[aria-label="显示网页面板"]').trigger('click')
+    expect(preview.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({
+      width: 900, height: 700, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
+    }))
+  })
+
   it('persists a page only after an explicit open and does not render cache controls', async () => {
     const view = await mountView()
     await view.get('[aria-label="网页地址"]').setValue('example.org/article')
@@ -198,7 +308,198 @@ describe('live web preview page', () => {
     expect(qa.selectPage).toHaveBeenCalledWith(resolved.id, resolved.entryUrl)
   })
 
-  it.each(['same', 'changed', 'failed'])('omits %s source comparison feedback from both panels', async outcome => {
+  it('identifies the new target before sending, without saving a visit or borrowing the previous conversation', async () => {
+    const { view, repo, input } = await openConversation()
+    await input.setValue('第一页草稿')
+    await navigate()
+
+    const panel = view.get('.web-qa-panel')
+    const target = panel.get('.qa-target[role="status"]')
+    expect(target.text()).toContain(nextUrl)
+    expect(target.text()).toContain('新对话')
+    expect(panel.text()).not.toContain('历史回答')
+    expect(panel.get('#web-qa-history').text()).not.toContain('历史问题')
+    expect(input.element.value).toBe('')
+    await input.setValue('第二页草稿')
+    await navigate(page.lastFinalUrl, 3)
+    expect(panel.text()).toContain('历史回答')
+    expect(input.element.value).toBe('第一页草稿')
+    await navigate(nextUrl, 4)
+    expect(input.element.value).toBe('第二页草稿')
+    expect(repo.listPages()).toHaveLength(1)
+  })
+
+  it('does not submit the old input between a navigation event and the next render', async () => {
+    const { input, model, repo } = await openConversation()
+    await input.setValue('只能发给 A 的问题')
+    pushState?.({ ...emptyState, visible: true, url: nextUrl, navigationGeneration: 2 })
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(model).not.toHaveBeenCalled()
+    expect(repo.listPages()).toHaveLength(1)
+    expect(input.element.value).toBe('')
+    await navigate(page.lastFinalUrl, 3)
+    expect(input.element.value).toBe('只能发给 A 的问题')
+  })
+
+  it('does not flash the previous page’s conversation when reloading a new target', async () => {
+    const { view, input } = await openConversation()
+    await navigate()
+    await input.setValue('B 的问题')
+    pushState?.({ ...emptyState, visible: true, url: nextUrl, loading: true, navigationGeneration: 3 })
+    await view.vm.$nextTick()
+    expect(input.element.disabled).toBe(true)
+    expect(input.element.value).toBe('B 的问题')
+    expect(view.text()).not.toContain('历史回答')
+  })
+
+  it.each(['解析', '读取', '保存', '模型'])('keeps the exact draft after a %s failure on a newly navigated page', async step => {
+    const { view, repo, input, model } = await openConversation()
+    await navigate()
+    const error = new Error(step + '失败')
+    if (step === '解析') vi.mocked(window.db.webQa.upsertPage).mockRejectedValueOnce(error)
+    if (step === '读取') vi.mocked(preview.readCurrentSource).mockRejectedValueOnce(error)
+    if (step === '保存') vi.mocked(window.db.webQa.createSession).mockRejectedValueOnce(error)
+    if (step === '模型') model.mockRejectedValueOnce(error)
+
+    const text = '  B 页问题\n第二行  '
+    await input.setValue(text)
+    await view.get('[data-action="send-question"]').trigger('click')
+    await flushPromises()
+    expect(view.text()).toContain(error.message)
+    expect(input.element.value).toBe(text)
+    expect(input.element.disabled).toBe(false)
+    expect(view.text()).not.toContain('历史回答')
+    expect(repo.getSession(savedSession.id)?.messages).toHaveLength(2)
+
+    if (step === '模型') {
+      await view.get('[data-action="retry-question"]').trigger('click')
+    } else {
+      await view.get('[data-action="send-question"]').trigger('click')
+    }
+    await flushPromises()
+    expect(view.text()).toContain('新回答')
+    expect(input.element.value).toBe('')
+    const target = repo.listPages().find(item => item.entryUrl === nextUrl)!
+    const [session] = repo.listSessions(target.id)
+    expect(repo.getSession(session.id)?.messages.at(-2)).toMatchObject({
+      content: text.trim(), sourceUrl: nextUrl,
+    })
+    await view.get('[data-action="new-session"]').trigger('click')
+    expect(input.element.value).toBe('')
+  })
+
+  it('keeps the new conversation draft when a different conversation finishes in the background', async () => {
+    const { view, input, model } = await openConversation()
+    let finish!: () => void
+    model.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ content: '历史会话的新回答', truncated: false })
+    }))
+    await input.setValue('历史会话追问')
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    await view.get('[data-action="new-session"]').trigger('click')
+    await input.setValue('新对话草稿')
+    finish()
+    await flushPromises()
+    expect(input.element.value).toBe('新对话草稿')
+    await view.get('#web-qa-history').setValue(savedSession.id)
+    await flushPromises()
+    expect(view.text()).toContain('历史会话的新回答')
+    expect(input.element.value).toBe('')
+  })
+
+  it('attaches a first question to its saved session even if the user switched before capture finished', async () => {
+    const { view, input, model, repo } = await openConversation()
+    const capture = Promise.withResolvers<ReturnType<typeof liveSource>>()
+    vi.mocked(preview.readCurrentSource).mockReturnValueOnce(capture.promise)
+    model.mockRejectedValueOnce(new Error('模型暂不可用'))
+    await view.get('[data-action="new-session"]').trigger('click')
+    await input.setValue('后台提问')
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    await view.get('#web-qa-history').setValue(savedSession.id)
+    await flushPromises()
+    await input.setValue('原会话草稿')
+    capture.resolve(liveSource())
+    await flushPromises()
+
+    expect(input.element.value).toBe('原会话草稿')
+    const history = view.get('#web-qa-history')
+    expect(history.text()).toContain('后台提问')
+    const [created] = repo.listSessions(page.id)
+    await history.setValue(created.id)
+    await flushPromises()
+    expect(input.element.value).toBe('后台提问')
+    expect(view.text()).toContain('模型暂不可用')
+    await input.setValue('留给下一问')
+    await view.get('[data-action="retry-question"]').trigger('click')
+    await flushPromises()
+    expect(view.text()).toContain('新回答')
+    expect(input.element.value).toBe('留给下一问')
+    await view.get('[data-action="new-session"]').trigger('click')
+    expect(input.element.value).toBe('')
+  })
+
+  it.each(['before', 'after'])('restores an answer completed %s returning to the original live page', async when => {
+    const { view, input, model } = await openConversation()
+    const response = Promise.withResolvers<{ content: string, truncated: boolean }>()
+    model.mockReturnValueOnce(response.promise)
+    await input.setValue('第一页追问')
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    await navigate()
+    await input.setValue('第二页草稿')
+    if (when === 'after') await navigate(page.lastFinalUrl, 3)
+    response.resolve({ content: '第一页新回答', truncated: false })
+    await flushPromises()
+    if (when === 'before') {
+      expect(view.get('.web-qa-panel').text()).not.toContain('第一页新回答')
+      expect(input.element.value).toBe('第二页草稿')
+      await navigate(page.lastFinalUrl, 3)
+    }
+    expect(view.get('.web-qa-panel').text()).toContain('第一页新回答')
+    expect(input.element.value).toBe('')
+    await navigate(nextUrl, 4)
+    expect(input.element.value).toBe('第二页草稿')
+  })
+
+  it('keeps the current address and composer available while an older source comparison is pending', async () => {
+    const read = Promise.withResolvers<ReturnType<typeof liveSource>>()
+    vi.mocked(preview.readCurrentSource).mockReturnValueOnce(read.promise)
+    const view = await mountView()
+    const address = view.get<HTMLInputElement>('[aria-label="网页地址"]')
+    await address.setValue(page.entryUrl)
+    await address.trigger('keydown.enter')
+    await flushPromises()
+    await navigate()
+    expect.soft(view.get('textarea').element.disabled).toBe(false)
+    read.resolve(liveSource())
+    await flushPromises()
+    expect(address.element.value).toBe(nextUrl)
+    expect(view.get('.web-qa-panel').text()).toContain(nextUrl)
+  })
+
+  it('does not let a delayed page resolution replace the conversation after going back', async () => {
+    const { view, input, model } = await openConversation()
+    await input.setValue('A 草稿')
+    await navigate()
+    let release!: (result: LiveWebPageSummary) => void
+    vi.mocked(window.db.webQa.upsertPage).mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+    await input.setValue('B 草稿')
+    await input.trigger('keydown', { key: 'Enter' })
+    await navigate(page.lastFinalUrl, 3)
+    release({ ...page, id: 'page-b', entryUrl: nextUrl, lastFinalUrl: nextUrl })
+    await flushPromises()
+    expect(model).not.toHaveBeenCalled()
+    expect(view.text()).toContain('历史回答')
+    expect(input.element.value).toBe('A 草稿')
+    expect(view.find('[role="alert"]').exists()).toBe(false)
+    await navigate(nextUrl, 4)
+    expect(input.element.value).toBe('B 草稿')
+  })
+
+  it.each(['same', 'changed', 'failed'])('shows %s source comparison feedback only in the historical summary', async outcome => {
     const summary = {
       id: 'summary-1', pageId: page.id, content: '# 已保存摘要', status: 'completed' as const,
       error: '', modelId: 'model', truncated: false, createdAt: 3, updatedAt: 4,
@@ -215,7 +516,7 @@ describe('live web preview page', () => {
     }
     const view = await mountView('/web-preview?page=' + page.id + '&session=' + savedSession.id)
     const qa = view.get('.web-qa-panel')
-    const comparisonText = /与当前网页一致|网页生成后可能已更新|暂不能比较|脚本阻止读取/
+    const comparisonText = /原文一致|原文已变化|暂无法比较|脚本阻止读取/
     expect(qa.get('.msg-source').text()).toContain(savedSourceHash)
     expect(qa.text()).toContain('历史回答')
     expect(qa.text()).toContain('PaperMind 将读取当前网页内容并发送给所选模型服务。网页本身不会保存，问答或摘要结果会保存在本机。')
@@ -228,7 +529,13 @@ describe('live web preview page', () => {
     const readTime = new Date(summary.sourceReadAt).toLocaleString('zh-CN')
     expect(panel.get('.source-note').text()).toBe(`读取于 ${readTime} · ${summary.sourceUrl}`)
     expect(panel.text()).toContain('根据当前网页重新生成摘要')
-    expect(panel.text()).not.toMatch(comparisonText)
+    const status = panel.get('.source-comparison[role="status"]').text()
+    if (outcome === 'failed') {
+      expect(status).toContain('暂无法比较')
+      expect(status).toContain('脚本阻止读取')
+    } else {
+      expect(status).toContain(outcome === 'same' ? '原文一致' : '原文已变化')
+    }
   })
 
   it.each([

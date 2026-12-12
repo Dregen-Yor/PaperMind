@@ -92,11 +92,14 @@ app.whenReady().then(async () => {
     expect(result.note.contentActive).toBe(true)
     expect(result.note.viewportHeight).toBeGreaterThan(100)
     expect(result.note.scrollTop).toBeGreaterThan(500)
+    expect(result.note.frameHeight).toBeGreaterThan(0)
+    expect(Math.abs(result.note.centerOffset)).toBeLessThan(2)
+    expect(result.plain.frameHeight).toBe(0)
     // Existing mobile padding differs by 6px from PdfViewer's logical page top.
-    expect(Math.abs(result.note.pageTop)).toBeLessThan(10)
+    expect(Math.abs(result.plain.pageTop)).toBeLessThan(10)
     expect(result.citation.contentActive).toBe(true)
     expect(result.citation.scrollTop).toBeGreaterThan(500)
-    expect(result.citation.evidenceHeight).toBeGreaterThan(0)
-    expect(Math.abs(result.citation.evidenceCenterOffset)).toBeLessThan(2)
+    expect(result.citation.frameHeight).toBeGreaterThan(0)
+    expect(Math.abs(result.citation.centerOffset)).toBeLessThan(2)
   } finally { await rm(directory, { recursive: true, force: true }) }
 }, 30000)

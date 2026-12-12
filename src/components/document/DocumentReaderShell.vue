@@ -41,7 +41,9 @@
         <div v-if="panel" ref="navigationPane" class="reader-navigation" @keydown.esc.prevent="closePanel">
           <button type="button" class="close-panel" aria-label="关闭阅读面板" @click="closePanel">关闭</button>
           <nav v-if="panel === 'outline'" aria-label="文档目录">
-            <p v-if="!outline.length">此文档没有目录。</p>
+            <p v-if="outlineStatus === 'loading'" role="status">正在加载目录…</p>
+            <p v-else-if="outlineStatus === 'failed'" role="alert">目录加载失败，仍可继续阅读正文。</p>
+            <p v-else-if="!outline.length">此文档没有目录。</p>
             <ul><li v-for="item in outline" :key="item.id"><button type="button" data-outline-item :style="{ paddingLeft: `${Math.min(Math.max(item.level - 1, 0), 5) * 12 + 8}px` }" @click="go(item.location)">{{ item.title }}</button></li></ul>
           </nav>
           <template v-if="panel === 'search'">
@@ -49,7 +51,8 @@
               <label>搜索文档<input ref="searchInput" v-model="query" type="search" aria-label="搜索文档" /></label>
               <button type="submit">查找</button>
             </form>
-            <p role="status" aria-live="polite">{{ searching ? '正在搜索…' : `${results.length} 个结果` }}</p>
+            <p v-if="searchError" role="alert">{{ searchError }}</p>
+            <p v-if="!searchError || results.length" role="status" aria-live="polite">{{ searching ? '正在搜索…' : `${results.length} 个结果` }}</p>
             <ul><li v-for="result in results" :key="result.id"><button type="button" data-search-result @click="go(result.location)">{{ result.text }}</button></li></ul>
           </template>
           <div v-if="panel === 'typography'" class="typography-controls">
@@ -110,7 +113,8 @@ const emit = defineEmits<{
 }>()
 const slots = useSlots()
 const {
-  state, component, activeDocument, capabilities, outline, results, searching, warning, busy, pageState, canFitWidth, fitToWidth,
+  state, component, activeDocument, capabilities, outline, outlineStatus, results, searching, searchError, warning,
+  busy, pageState, canFitWidth, fitToWidth,
   attach, reportError, search, persist, reload, navigate, turnPage, setZoom, setTypography,
 } = useDocumentReader({ document: () => props.document, registry: () => props.registry })
 const shell = ref<HTMLElement>()

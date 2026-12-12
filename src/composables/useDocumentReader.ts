@@ -41,7 +41,7 @@ export interface DocumentRendererExpose {
   fitToWidth?(): Promise<void> | void
   load(source: DocumentDescriptor, generation: number, context: DocumentRendererContext): Promise<void>
   outline(): Promise<DocumentOutlineItem[]>
-  search(query: string): Promise<DocumentSearchResult[]>
+  search(query: string, onIncomplete?: (skippedPages: number) => void): Promise<DocumentSearchResult[]>
   navigate(location: DocumentLocation): Promise<void>
   getPosition(): DocumentPosition
   restorePosition(position: DocumentPosition): Promise<void>
@@ -86,6 +86,10 @@ export const documentErrorPresentation: Record<DocumentErrorCode, { message: str
   UNSUPPORTED_FORMAT: { message: '暂不支持此格式。支持 PDF、DOCX 和 Markdown。', actions: ['back'] },
   INVALID_SIGNATURE: { message: '文件内容与格式不符，请重新导入。', actions: ['reimport', 'back'] },
   CORRUPT_DOCUMENT: { message: '文档已损坏，请重新导入或在外部应用中打开。', actions: ['reimport', 'open-external'] },
+  PDF_PASSWORD_PROTECTED: {
+    message: '该 PDF 受密码保护，当前不支持直接打开加密 PDF。请使用外部应用打开，或先解密再导入。',
+    actions: ['open-external', 'back'],
+  },
   RESOURCE_MISSING: { message: '部分图片或资源缺失，仍可阅读文档正文。', actions: [] },
   ACCESS_DENIED: { message: '无法访问文档，请检查文件权限或在外部应用中打开。', actions: ['open-external', 'back'] },
   SIZE_LIMIT_EXCEEDED: { message: '文档超过大小限制，请导入较小的文件。', actions: ['reimport', 'back'] },
@@ -130,7 +134,9 @@ export function useDocumentReader(options: {
   const capabilities = computed<DocumentCapabilities | null>(() => activeRenderer.value
     ? { ...activeRenderer.value.capabilities } : null)
   const outline = shallowRef<DocumentOutlineItem[]>([])
+  const outlineStatus = shallowRef<'loading' | 'loaded' | 'failed'>('loaded')
   const results = shallowRef<DocumentSearchResult[]>([])
+  const searchError = shallowRef('')
   const warning = shallowRef<DocumentError | null>(null)
   const searching = shallowRef(false)
   let generation = 0
@@ -183,7 +189,9 @@ export function useDocumentReader(options: {
     component.value = null
     activeRenderer.value = null
     outline.value = []
+    outlineStatus.value = 'loaded'
     results.value = []
+    searchError.value = ''
     warning.value = null
     searching.value = false
     activeDocument.value = source ? { ...source } : null
@@ -225,44 +233,49 @@ export function useDocumentReader(options: {
       // Publish capability chrome before any adapter measurement or position restoration.
       await nextTick()
       if (!current(candidate)) return
-      await initializeStep(candidate, () => adapter.load(candidate.source, candidate.generation, { signal: candidate.abort.signal, isCurrent: () => current(candidate) }), undefined)
-      if (!current(candidate)) return
-      await refreshOutline(candidate)
+      await initializeStep(candidate, () => adapter.load(candidate.source, candidate.generation, { signal: candidate.abort.signal, isCurrent: () => current(candidate) }))
       await nextTick()
       if (!current(candidate)) return
       let position: unknown
       try { position = JSON.parse(localStorage.getItem(documentPositionKey(candidate.source.id, candidate.source.sourceHash)) ?? 'null') } catch { /* Ignore invalid or unavailable storage. */ }
       if (validPosition(position)) {
         const savedPosition = position
-        await initializeStep(candidate, () => adapter.restorePosition(savedPosition), undefined)
+        await initializeStep(candidate, () => adapter.restorePosition(savedPosition))
       }
       if (!current(candidate)) return
       candidate.ready = true
       transition({ type: 'READY', generation: candidate.generation })
+      void refreshOutline(candidate)
     } catch (error) {
       reportError(error, candidate.generation)
     }
   }
 
-  async function initializeStep<T>(candidate: ReaderSession, operation: () => Promise<T>, fallback: T): Promise<T> {
+  async function initializeStep(candidate: ReaderSession, operation: () => Promise<void>) {
     try {
-      return await operation()
+      await operation()
     } catch (error) {
       if (safeError(error).code !== 'RESOURCE_MISSING') throw error
       reportError(error, candidate.generation)
-      return fallback
     }
   }
 
   async function refreshOutline(candidate: ReaderSession) {
     if (!current(candidate) || !candidate.adapter || !capabilities.value?.outline) return
     const request = ++outlineGeneration
-    const adapter = candidate.adapter
+    const isCurrent = () => current(candidate) && request === outlineGeneration && capabilities.value?.outline
+    outlineStatus.value = 'loading'
     try {
-      const items = await initializeStep(candidate, () => adapter.outline(), [])
-      if (current(candidate) && request === outlineGeneration && capabilities.value?.outline) outline.value = items
+      const items = await candidate.adapter.outline()
+      if (!isCurrent()) return
+      outline.value = items
+      outlineStatus.value = 'loaded'
     } catch (error) {
-      if (request === outlineGeneration) reportError(error, candidate.generation)
+      if (!isCurrent()) return
+      outline.value = []
+      outlineStatus.value = 'failed'
+      const safe = safeError(error)
+      if (safe.code === 'RESOURCE_MISSING') warning.value = safe
     }
   }
 
@@ -270,12 +283,14 @@ export function useDocumentReader(options: {
     if (!enabled) {
       searchGeneration++
       results.value = []
+      searchError.value = ''
       searching.value = false
     }
   }, { flush: 'sync' })
   watch(() => capabilities.value?.outline, enabled => {
     outlineGeneration++
     outline.value = []
+    outlineStatus.value = 'loaded'
     if (enabled && session?.ready) void refreshOutline(session)
   }, { flush: 'sync' })
 
@@ -297,18 +312,22 @@ export function useDocumentReader(options: {
     const candidate = session
     const request = ++searchGeneration
     results.value = []
+    searchError.value = ''
     if (!candidate?.ready || !current(candidate) || !candidate.adapter || !capabilities.value?.search || !query.trim()) {
       searching.value = false
       return
     }
     searching.value = true
+    const isCurrent = () => current(candidate) && request === searchGeneration && capabilities.value?.search
     try {
-      const found = await candidate.adapter.search(query)
-      if (current(candidate) && request === searchGeneration && capabilities.value?.search) results.value = found
-    } catch (error) {
-      if (request === searchGeneration) reportError(error, candidate.generation)
+      const found = await candidate.adapter.search(query, skippedPages => {
+        if (isCurrent()) searchError.value = `有 ${skippedPages} 页文字提取失败，搜索结果可能不完整。请重试。`
+      })
+      if (isCurrent()) results.value = found
+    } catch {
+      if (isCurrent()) searchError.value = '搜索失败，请重试。'
     } finally {
-      if (current(candidate) && request === searchGeneration) searching.value = false
+      if (isCurrent()) searching.value = false
     }
   }
 
@@ -350,7 +369,7 @@ export function useDocumentReader(options: {
   })
 
   return {
-    state, component, activeDocument, capabilities, outline, results, searching, warning,
+    state, component, activeDocument, capabilities, outline, outlineStatus, results, searching, searchError, warning,
     pageState: computed(() => activeRenderer.value?.pageState),
     canFitWidth: computed(() => !!activeRenderer.value?.fitToWidth),
     fitToWidth: () => run(adapter => adapter.fitToWidth?.(), 'zoom'),

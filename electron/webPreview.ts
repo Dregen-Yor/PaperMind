@@ -36,15 +36,34 @@ function loadErrorMessage(description: string): string {
   return '网页暂时无法打开，请重试或在系统浏览器中打开。'
 }
 
+function positiveSize(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+}
+
+function viewportSize(value: number | undefined) {
+  return positiveSize(value) && value >= 1 ? value : undefined
+}
+
+function mapAxis(start: number, size: number, viewport: number | undefined, extent: number, zoom: number) {
+  if (!positiveSize(extent)) return [0, 0] as const
+  // The measured ratio already includes page zoom. Round the two edges together so
+  // adjacent regions share a boundary even at fractional scales.
+  const scale = viewport ? extent / viewport : zoom
+  const edge = (value: number) => Math.min(extent, Math.max(0, Math.round(value * scale)))
+  const offset = edge(start)
+  return [offset, edge(start + size) - offset] as const
+}
+
 export class PreviewController {
   private view: WebContentsView | null = null
   private attached = false
+  private stopTrackingBounds?: () => void
   private pendingRead: Promise<unknown> = Promise.resolve()
   private targetUrl = ''
   private generation = 0
   private explicitOpenRequest = 0
   private pendingOpen?: { request: number, expectedUrl: string, committed: boolean, ready: PromiseWithResolvers<number> }
-  private bounds: PreviewBounds = { x: 0, y: 0, width: 0, height: 0 }
+  private cssBounds: PreviewBounds = { x: 0, y: 0, width: 0, height: 0 }
   private state: PreviewState = {
     navigationGeneration: 0, url: '', loading: false, canGoBack: false, canGoForward: false,
     error: '', notice: '', visible: false,
@@ -75,12 +94,27 @@ export class PreviewController {
 
   private attach() {
     if (!this.view || this.attached) return
-    this.win.contentView.addChildView(this.view)
+    const { contentView, webContents } = this.win
+    contentView.addChildView(this.view)
     this.attached = true
+    const track = (method: 'on' | 'off') => {
+      this.win[method]('resize', this.applyBounds)
+      this.win[method]('maximize', this.applyBounds)
+      this.win[method]('unmaximize', this.applyBounds)
+      this.win[method]('enter-full-screen', this.applyBounds)
+      this.win[method]('leave-full-screen', this.applyBounds)
+      contentView[method]('bounds-changed', this.applyBounds)
+      webContents[method]('zoom-changed', this.applyBounds)
+    }
+    track('on')
+    this.stopTrackingBounds = () => track('off')
+    this.applyBounds()
   }
 
   private detach() {
     if (!this.view || !this.attached) return
+    this.stopTrackingBounds?.()
+    this.stopTrackingBounds = undefined
     if (!this.win.isDestroyed()) this.win.contentView.removeChildView(this.view)
     this.attached = false
   }
@@ -147,7 +181,7 @@ export class PreviewController {
     contents.setWindowOpenHandler(({ url }) => {
       if (isAllowedPreviewUrl(url)) {
         queueMicrotask(() => {
-          if (this.view === view) void this.open(url, this.bounds).catch(() => {})
+          if (this.view === view) void this.open(url, this.cssBounds).catch(() => {})
         })
       } else {
         this.publish({ notice: '该链接无法在预览页打开，仅支持 HTTPS 网页。' })
@@ -209,18 +243,34 @@ export class PreviewController {
       this.detach()
       this.publish({ url: failedUrl, loading: false, error: loadErrorMessage(description), visible: false })
     })
-    this.attach()
     return view
   }
 
   setBounds(bounds: PreviewBounds) {
-    const { width: outerWidth, height: outerHeight } = this.win.getContentBounds()
-    const x = Math.min(outerWidth, Math.max(0, Math.floor(Number.isFinite(bounds.x) ? bounds.x : 0)))
-    const y = Math.min(outerHeight, Math.max(0, Math.floor(Number.isFinite(bounds.y) ? bounds.y : 0)))
-    const width = Math.max(0, Math.min(outerWidth - x, Math.floor(Number.isFinite(bounds.width) ? bounds.width : 0)))
-    const height = Math.max(0, Math.min(outerHeight - y, Math.floor(Number.isFinite(bounds.height) ? bounds.height : 0)))
-    this.bounds = { x, y, width, height }
-    this.view?.setBounds(this.bounds)
+    // Only cache CSS values. Reload, popup navigation and resize reuse this request.
+    this.cssBounds = {
+      x: Number.isFinite(bounds.x) ? bounds.x : 0,
+      y: Number.isFinite(bounds.y) ? bounds.y : 0,
+      width: positiveSize(bounds.width) ? bounds.width : 0,
+      height: positiveSize(bounds.height) ? bounds.height : 0,
+      viewportWidth: viewportSize(bounds.viewportWidth),
+      viewportHeight: viewportSize(bounds.viewportHeight),
+    }
+    this.applyBounds()
+  }
+
+  private applyBounds = () => {
+    if (!this.view || !this.attached || this.win.isDestroyed() || this.win.webContents.isDestroyed()) return
+    // Child bounds are local to contentView. Neither screen coordinates nor the
+    // parent view's offset below the menu are part of the child's origin.
+    const parent = this.win.contentView.getBounds()
+    const area = positiveSize(parent.width) && positiveSize(parent.height) ? parent : this.win.getContentBounds()
+    const css = this.cssBounds
+    const factor = css.viewportWidth && css.viewportHeight ? 1 : this.win.webContents.getZoomFactor()
+    const zoom = positiveSize(factor) ? factor : 1
+    const [x, width] = mapAxis(css.x, css.width, css.viewportWidth, area.width, zoom)
+    const [y, height] = mapAxis(css.y, css.height, css.viewportHeight, area.height, zoom)
+    this.view.setBounds({ x, y, width, height })
   }
 
   async open(url: string, bounds: PreviewBounds): Promise<WebOpenResult> {
@@ -284,7 +334,7 @@ export class PreviewController {
   }
 
   reload() {
-    if (this.state.error && this.state.url) return this.open(this.state.url, this.bounds)
+    if (this.state.error && this.state.url) return this.open(this.state.url, this.cssBounds)
     if (this.view && this.state.url) {
       this.nextOpenRequest()
       this.advanceGeneration(this.view.webContents)

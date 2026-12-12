@@ -2,7 +2,7 @@
 
 # src/stores/ — Pinia State and Product Orchestration
 
-The current application has seven stores:
+The current application has eight stores.
 
 | Store | Responsibility |
 |---|---|
@@ -10,6 +10,7 @@ The current application has seven stores:
 | `highlight.ts` | PDF highlights and notes cached per document |
 | `chat.ts` | Profiles, providers, conversations, run lifecycle, E-k5, paper summary state |
 | `chatDrafts.ts` | Conversation-keyed drafts and selected external context |
+| `webQaDrafts.ts` | In-memory drafts per web entry URL and session, including a new conversation for each page |
 | `libraryImport.ts` | Batch-owned import queue and progress |
 | `libraryWorkspace.ts` | Library selection, search, sort, move/delete UI state |
 | `visualSummary.ts` | PDF summary preparation, generation, cache, and cancel |
@@ -104,7 +105,7 @@ through `window.db.webSummary`.
 
 ## State Ownership Rules
 
-- Drafts and selected context are keyed by conversation ID.
+- Chat drafts and selected context are keyed by conversation ID. Web QA drafts move from the page's new conversation to the created session and are consumed only after the answer succeeds.
 - Import batches capture their target knowledge base and file list.
 - Highlight state has one store-owned copy per document.
 - Conversations reference `documentIds`; only PDF documents may be attached.

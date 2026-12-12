@@ -24,7 +24,10 @@ beforeEach(() => {
   repaired = false
   vi.mocked(window.db.document.sourceUrl).mockImplementation(async () => repaired ? 'papermind-document://a/source' : null)
   vi.mocked(window.db.document.get).mockImplementation(async id => ({ ...savedDocument, id }))
-  vi.mocked(window.db.document.selectAndImport).mockImplementation(async () => { repaired = true; return [{ success: true, document: savedDocument }] })
+  vi.mocked(window.db.document.selectAndImport).mockImplementation(async () => {
+    repaired = true
+    return [{ success: true, outcome: 'repaired', document: savedDocument }]
+  })
 })
 afterEach(() => { wrapper?.unmount(); wrapper = undefined })
 
@@ -61,6 +64,7 @@ describe('missing PDF repair entry points', () => {
 
   it('keeps the regular duplicate open-or-skip choice when the PDF is available', async () => {
     await mountView(LibraryView)
+    vi.mocked(window.db.document.selectAndImport).mockResolvedValueOnce([{ success: true, outcome: 'existing', document: savedDocument }])
     vi.mocked(window.db.document.sourceUrl).mockResolvedValue('papermind-document://a/source')
     vi.mocked(ElMessageBox.confirm).mockRejectedValueOnce('cancel')
     await (wrapper!.vm as any).triggerUpload(); await flushPromises()

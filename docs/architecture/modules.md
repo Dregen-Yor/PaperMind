@@ -13,7 +13,7 @@
 | `DocumentReaderView.vue` | `/library/:documentId` | 文档加载/补回、共享阅读壳、三个格式适配器的注册、PDF 批注/问答/摘要扩展 |
 | `WebPreviewView.vue` | `/web-preview` | 隔离实时网页预览、页面记录、问答和历史摘要 |
 | `ChatView.vue` | `/chat` | 通用对话与外部上下文 |
-| `SettingsView.vue` | `/settings` | provider、SAG2 决策配置与连接测试、只读的官方 Docling 服务状态和数据设置 |
+| `SettingsView.vue` | `/settings` | provider、SAG2 决策配置与连接测试和数据设置 |
 
 `/` 重定向到 `/library`，不存在单独的 Home 页面。路由使用 hash
 history；`LibraryView` 静态导入，其余页面懒加载。
@@ -54,6 +54,7 @@ DOCX 与 Markdown 适配器声明目录、搜索、选区和阅读样式四项�
 | `highlight.ts` | 按文档缓存的 PDF 高亮与笔记，读写前复查文档类型 |
 | `chat.ts` | profile/provider（含连通性探测与模型列表拉取）、会话 run 与决策配置快照、SAG2、生成和独立论文摘要状态 |
 | `chatDrafts.ts` | 按会话保存草稿和外部上下文 |
+| `webQaDrafts.ts` | 按网页入口 URL 和会话隔离问答草稿，每个网页单独保留新对话草稿 |
 | `libraryImport.ts` | 批量导入队列和进度 |
 | `libraryWorkspace.ts` | Library 页面选择、搜索、排序和移动/删除状态 |
 | `visualSummary.ts` | PDF 摘要材料、生成、缓存和取消 |

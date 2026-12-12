@@ -113,8 +113,16 @@ export function createWebQaController(deps: WebQaDependencies) {
       return
     }
     const version = selectionVersion
-    const rows = await deps.repository.listSessions(pageId)
-    if (version === selectionVersion && selectedPageId.value === pageId) sessions.value = rows
+    const session = currentSession.value
+    const [rows, detail] = await Promise.all([
+      deps.repository.listSessions(pageId),
+      session && !busy.value ? deps.repository.getSession(session.id).catch(() => null) : null,
+    ])
+    if (version !== selectionVersion || selectedPageId.value !== pageId) return
+    sessions.value = rows
+    if (detail?.pageId === pageId && currentSession.value === session && !busy.value) {
+      currentSession.value = detail
+    }
   }
 
   async function refreshVisibleSession(run: QaRun, sessionId: string) {
@@ -161,7 +169,12 @@ export function createWebQaController(deps: WebQaDependencies) {
     currentSession.value = null
   }
 
-  async function send(question: string, navigation = deps.getNavigation(), profile = cloneProfile(deps.getProfile())): Promise<boolean> {
+  async function send(
+    question: string,
+    navigation = deps.getNavigation(),
+    profile = cloneProfile(deps.getProfile()),
+    onSessionCreated?: (id: string) => void,
+  ): Promise<boolean> {
     const content = question.trim()
     if (busy.value || !content) return false
     const pageId = selectedPageId.value
@@ -202,6 +215,7 @@ export function createWebQaController(deps: WebQaDependencies) {
         ? await deps.repository.appendTurn(input)
         : await deps.repository.createSession(input)
       assistantPersisted = true
+      if (!existing) onSessionCreated?.(saved.id)
       if (isVisible(run)) currentSession.value = saved
       await refreshVisibleList(run)
       if (run.controller.signal.aborted) throw new Error('已停止生成')

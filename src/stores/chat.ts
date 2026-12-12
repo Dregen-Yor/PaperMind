@@ -1,5 +1,6 @@
 import { requirePdfDocument, useDocumentStore } from './document'
 import { validateServiceUrl, readBoundedJson } from '../utils/serviceSecurity'
+import { llmProfileError, snapshotLlmProfile } from '../utils/llmProfile'
 import { readProviderStream } from '../utils/providerStreams'
 import {
   DEFAULT_SAG2_DECISION_CONFIG, SAG2_DECISION_CONFIG_KEY, isSystemOneKeyMissing, validateSag2DecisionConfig,
@@ -13,7 +14,7 @@ import { useChatDraftStore } from './chatDrafts'
 import { ref, computed } from 'vue'
 import { extractPages, type IndexNode } from '../utils/pageIndex'
 import { generateRagAnswer, retrieveRagContext, buildAnswerMessages, type IndexedPaper, type RagRetrievalStage, type SemanticPaperIndex } from '../utils/ragPipeline'
-import { materializeSentenceCitations, type SentenceCitation } from '../utils/sag2/citations'
+import { renderAnswer, type SentenceCitation } from '../utils/sag2/citations'
 import { buildEvidenceBlocks, hasExactPagePartition, DEFAULT_EVIDENCE_OPTIONS } from '../utils/evidenceBlock'
 import {
   buildSemanticTree,
@@ -27,10 +28,12 @@ import {
   type SemanticTreeBuildConfig,
 } from '../utils/semanticTree'
 import type { PaperTreeRecord } from '../types/db'
-import { dedupeSourceRefs, type SourceRef } from '../utils/sourceRef'
+import { compactSourceLinks, dedupeSourceRefs, type SourceRef } from '../utils/sourceRef'
+import { isLegacyAbstractContext, LEGACY_ABSTRACT_NOTICE, paperQaContext, replayDocumentIds } from '../utils/chatContext'
 import type { ChatRunStatus } from '../types/chatRun'
 import type { Message, Conversation } from '../types/chat'
 import type { PaperAbstractReport, PaperAbstractState } from '../utils/paperAbstract'
+import { parsedSummaryProfileError, summaryModelLabel } from '../utils/parsedSummary'
 import { useVisualSummaryStore } from './visualSummary'
 import { hashVisualSource } from '../utils/visualSummary'
 import {
@@ -51,6 +54,8 @@ export interface LLMProfile {
   systemPrompt: string
 }
 
+export class ChatProfileActivationError extends Error {}
+
 /** 「连通性测试 / 获取模型列表」共用的探测结果（配置弹窗直接渲染 message）。 */
 export interface LlmProbeResult {
   /** 服务器可达且认证通过 */
@@ -68,6 +73,8 @@ export type { Message, Conversation } from '../types/chat'
 interface ActiveChatRun {
   id: string
   conversationId: string
+  readonly documentIds: readonly string[]
+  readonly profile: Readonly<LLMProfile>
   assistant: Message
   controller: AbortController
   requestedStop: boolean
@@ -319,6 +326,7 @@ export const useChatStore = defineStore('chat', () => {
   const paperAbstractControllers = new Map<string, AbortController>()
   const activeChatRuns = new Map<string, ActiveChatRun>()
   const startingChatRuns = new Set<string>()
+  const titlingConversations = new Set<string>()
   /**
    * 轻量语义树总开关；默认关闭（方案 §6.3：语义树退出默认检索路径）。
    * 仅保留旧数据维护 API，不参与产品检索，设置页不再提供开关。
@@ -460,10 +468,38 @@ export const useChatStore = defineStore('chat', () => {
 
   // ---------- Profile CRUD ----------
 
+  async function saveProfile(profile: LLMProfile, index = profiles.value.length) {
+    const previous = profiles.value[index]
+    profiles.value[index] = profile
+    const candidate = profiles.value[index]
+    try {
+      await persistProfiles()
+    } catch (error) {
+      // 只回滚本次写入，保留等待期间更新或删除的配置。
+      const position = profiles.value.indexOf(candidate)
+      if (position !== -1) {
+        if (previous) profiles.value[position] = previous
+        else profiles.value.splice(position, 1)
+      }
+      throw error
+    }
+
+    // 配置写盘期间用户可能已切换模型，只接替仍未配置凭据的出厂项。
+    const current = chatProfile.value
+    if (current.id !== DEFAULT_PROFILE.id || current.id !== chatProfileId.value
+      || current.provider === 'ollama' || current.apiKey?.trim()) return
+    if (candidate.id === current.id || !profiles.value.includes(candidate) || llmProfileError(candidate)) return
+    try {
+      await setChatProfileId(candidate.id)
+    } catch {
+      if (chatProfileId.value === candidate.id) chatProfileId.value = current.id
+      throw new ChatProfileActivationError('配置已保存，但自动切换失败，请在默认对话模型中手动选择')
+    }
+  }
+
   async function addProfile(profile: Omit<LLMProfile, 'id'>): Promise<LLMProfile> {
     const newProfile: LLMProfile = { ...profile, id: crypto.randomUUID() }
-    profiles.value.push(newProfile)
-    await persistProfiles()
+    await saveProfile(newProfile)
     return newProfile
   }
 
@@ -476,8 +512,7 @@ export const useChatStore = defineStore('chat', () => {
   async function updateProfile(id: string, patch: Partial<Omit<LLMProfile, 'id'>>) {
     const idx = profiles.value.findIndex(p => p.id === id)
     if (idx === -1) return
-    profiles.value[idx] = { ...profiles.value[idx], ...patch }
-    await persistProfiles()
+    await saveProfile({ ...profiles.value[idx], ...patch }, idx)
     // 仅刷新旧语义树维护状态；SAG2 索引与聊天 LLM 配置无关。
     if (id === indexProfileId.value && TREE_CONFIG_PATCH_KEYS.some(key => key in patch)) {
       await refreshTreeReadyPapers()
@@ -990,12 +1025,13 @@ export const useChatStore = defineStore('chat', () => {
     if (!conv) return
     if (role === 'assistant' && !content.trim() && !extra?.error && extra?.runStatus !== 'preparing') throw new Error('拒绝写入空回答')
     const msg: Message = { id: crypto.randomUUID(), role, content, sources, timestamp: Date.now(), ...extra }
+    if (role === 'assistant' && !sources?.length) msg.context ??= paperQaContext(conv.documentIds)
     conv.messages.push(msg)
     try {
       await window.db.chat.addMessage({
         id: msg.id, conversationId: convId, role, content,
         sources: sources ?? [], timestamp: msg.timestamp,
-        error: extra?.error, truncated: extra?.truncated, context: extra?.context,
+        error: extra?.error, truncated: extra?.truncated, context: msg.context,
         runId: extra?.runId, runStatus: extra?.runStatus,
       })
     } catch (error) {
@@ -1047,27 +1083,37 @@ export const useChatStore = defineStore('chat', () => {
     }, 350)
   }
 
-  async function beginChatRun(conv: Conversation, context?: string, existing?: Message): Promise<ActiveChatRun> {
-    if (!context && conv.documentIds.length) await loadSag2DecisionSetting()
-    if (activeChatRuns.has(conv.id)) throw new Error('这段对话正在生成回答，请先停止当前任务')
+  async function beginChatRun(
+    conversationId: string,
+    documentIds: readonly string[],
+    profile: Readonly<LLMProfile>,
+    context?: string,
+    existing?: Message,
+  ): Promise<ActiveChatRun> {
+    if (!context && documentIds.length) await loadSag2DecisionSetting()
+    if (activeChatRuns.has(conversationId)) throw new Error('这段对话正在生成回答，请先停止当前任务')
     const id = crypto.randomUUID()
     const sag2Decision = { config: { ...sag2DecisionConfig.value }, status: sag2DecisionStatus.value }
-    const assistant = existing ?? await addMessage(conv.id, 'assistant', '', undefined, { runId: id, runStatus: 'preparing' })
+    const scope = paperQaContext(documentIds)
+    const assistant = existing ?? await addMessage(conversationId, 'assistant', '', undefined, {
+      runId: id, runStatus: 'preparing', context: scope,
+    })
     if (!assistant) throw new Error('无法创建回答')
     const run: ActiveChatRun = {
-      id, conversationId: conv.id, assistant, controller: new AbortController(), requestedStop: false, sag2Decision,
+      id, conversationId, documentIds, profile, assistant, controller: new AbortController(), requestedStop: false, sag2Decision,
       lastSavedContent: assistant.content, writes: Promise.resolve(),
     }
-    activeChatRuns.set(conv.id, run)
+    activeChatRuns.set(conversationId, run)
     if (existing) {
       const previous = {
         runId: assistant.runId, runStatus: assistant.runStatus,
-        error: assistant.error, truncated: assistant.truncated,
+        error: assistant.error, truncated: assistant.truncated, context: assistant.context,
       }
-      try { await queueRunPatch(run, { runId: id, runStatus: 'preparing', error: '', truncated: false }) }
-      catch (error) {
+      try {
+        await queueRunPatch(run, { runId: id, runStatus: 'preparing', error: '', truncated: false, context: scope })
+      } catch (error) {
         Object.assign(assistant, previous)
-        activeChatRuns.delete(conv.id)
+        activeChatRuns.delete(conversationId)
         throw error
       }
     }
@@ -1113,7 +1159,9 @@ export const useChatStore = defineStore('chat', () => {
     await window.db.chat.updateConversation(convId, { documentIds })
   }
 
-  async function autoTitleConversation(convId: string): Promise<void> {
+  async function autoTitleConversation(convId: string, profile = snapshotLlmProfile(chatProfile.value)): Promise<void> {
+    // 返回问答页时会尝试补全标题，不能抢在首轮回答或其标题请求前改用新模型。
+    if (startingChatRuns.has(convId) || activeChatRuns.has(convId) || titlingConversations.has(convId)) return
     const conversation = conversations.value.find(c => c.id === convId)
     if (!conversation || !isUntitledConversation(conversation.title)) return
 
@@ -1121,6 +1169,7 @@ export const useChatStore = defineStore('chat', () => {
     const firstAssistantMessage = conversation.messages.find(message => message.role === 'assistant')
     if (!firstUserMessage || !firstAssistantMessage) return
 
+    titlingConversations.add(convId)
     try {
       const generatedTitle = normalizeConversationTitle(await callLLM([
         {
@@ -1129,9 +1178,9 @@ export const useChatStore = defineStore('chat', () => {
         },
         {
           role: 'user',
-          content: `用户提问：${firstUserMessage.content.slice(0, 800)}\n\n助手回答：${firstAssistantMessage.content.slice(0, 1200)}`,
+          content: `用户提问：${firstUserMessage.content.slice(0, 800)}\n\n助手回答：${compactSourceLinks(firstAssistantMessage.content).slice(0, 1200)}`,
         },
-      ]))
+      ], profile))
       const latestConversation = conversations.value.find(c => c.id === convId)
       if (!generatedTitle || !latestConversation || !isUntitledConversation(latestConversation.title)) return
 
@@ -1139,13 +1188,13 @@ export const useChatStore = defineStore('chat', () => {
       await window.db.chat.updateConversation(convId, { title: generatedTitle })
     } catch {
       // 标题只是辅助信息，模型不可用时保留“新对话”即可。
+    } finally {
+      titlingConversations.delete(convId)
     }
   }
 
-  async function readPaperAbstractCache(documentId: string): Promise<PaperAbstractReport | null> {
-    await requirePdfDocument(documentId)
-    const saved = await window.db.paperAbstract.get(documentId)
-    if (!saved) return null
+  async function verifyPaperAbstractCache(saved: PaperAbstractReport): Promise<PaperAbstractReport | null> {
+    const { documentId } = saved
     const native = await window.db.documentSummary.get('paper', documentId, 'report')
     // Historical Docling reports have no native version record and remain readable.
     if (!native) return saved
@@ -1163,30 +1212,37 @@ export const useChatStore = defineStore('chat', () => {
   async function generatePaperAbstract(documentId: string, force = false): Promise<PaperAbstractReport> {
     const ongoing = paperAbstractJobs.get(documentId)
     if (ongoing) return ongoing
+    const profile = snapshotLlmProfile(chatProfile.value)
     const controller = new AbortController()
     paperAbstractControllers.set(documentId, controller)
     const signal = controller.signal
     const progressKey = `paper-abstract:${documentId}`
     paperAbstractStates.value[documentId] = {
       generating: true,
+      target: summaryModelLabel(profile),
       report: paperAbstractStates.value[documentId]?.report ?? null,
       error: '',
     }
     const state = paperAbstractStates.value[documentId]
     const task = (async () => {
       try {
-        await awaitOrCancel(requirePdfDocument(documentId), signal)
-        const saved = await awaitOrCancel(readPaperAbstractCache(documentId), signal)
+        const paper = await awaitOrCancel(requirePdfDocument(documentId), signal)
+        const saved = await awaitOrCancel(window.db.paperAbstract.get(documentId), signal)
         throwIfCancelled(signal)
         state.report = saved ?? state.report
-        if (saved && !saved.truncated && !force) return saved
-        const profile = { ...chatProfile.value }
-        if (!profile.model.trim()) throw new Error('请先配置当前对话模型')
-        const previous = saved?.truncated && !force ? saved.content : ''
-        const paper = await awaitOrCancel(window.db.document.get(documentId), signal)
-        throwIfCancelled(signal)
-        const title = paper?.title || documentId
-        if (!signal.aborted) abstractProgress.value[progressKey] = '准备正文、图表与公式'
+        const profileError = parsedSummaryProfileError(profile)
+        // 完整缓存可离线阅读。重新生成或续写时先检查模型，避免无效请求读取 PDF。
+        let previous = ''
+        if (saved && !force && (!saved.truncated || !profileError)) {
+          const cached = await awaitOrCancel(verifyPaperAbstractCache(saved), signal)
+          throwIfCancelled(signal)
+          state.report = cached
+          if (cached && !cached.truncated) return cached
+          previous = cached?.content ?? ''
+        }
+        if (profileError) throw new Error(profileError)
+        const title = paper.title || documentId
+        abstractProgress.value[progressKey] = '准备正文、图表与公式'
         const visual = await awaitOrCancel(useVisualSummaryStore().generatePaper(documentId, profile, force, previous), signal)
         throwIfCancelled(signal)
         const sources = [...new Map([...(previous ? saved?.sources ?? [] : []), { label: title, documentId }]
@@ -1224,8 +1280,8 @@ export const useChatStore = defineStore('chat', () => {
 
   // ---------- Send Message (RAG 3-call pipeline) ----------
 
-  async function collectIndexedPapers(conv: Conversation, signal?: AbortSignal): Promise<{ papers: IndexedPaper[]; documentIds: string[] }> {
-    const documentIds = [...conv.documentIds]
+  async function collectIndexedPapers(scope: { documentIds: readonly string[] }, signal?: AbortSignal): Promise<{ papers: IndexedPaper[]; documentIds: string[] }> {
+    const documentIds = [...scope.documentIds]
     const validation = Promise.all(documentIds.map(requirePdfDocument))
     if (signal) await awaitOrCancel(validation, signal)
     else await validation
@@ -1283,37 +1339,36 @@ export const useChatStore = defineStore('chat', () => {
     run.assistant.streaming = true
     await queueRunPatch(run, { runStatus: 'streaming' })
     let raw = ''
-    return requestCompletion(messages, undefined, {
+    return requestCompletion(messages, run.profile, {
       signal,
       onToken: token => {
         if (signal.aborted) return
         raw += token
-        run.assistant.content = citations ? materializeSentenceCitations(raw, citations, previous) : previous + raw
+        run.assistant.content = renderAnswer(raw, citations, 'streaming', previous)
         scheduleRunContentSave(run)
       },
     })
   }
 
   async function retrieveChatContext(
-    conv: Conversation,
     run: ActiveChatRun,
     query: string,
     history: ChatTurn[],
     context?: string,
   ) {
     const signal = run.controller.signal
-    const needsPaperRetrieval = !context && conv.documentIds.length > 0
+    const needsPaperRetrieval = !context && run.documentIds.length > 0
     const { config, status } = run.sag2Decision
     if (needsPaperRetrieval && status === 'invalid') throw new Error('JEV 决策配置损坏，请在论文检索设置中重新保存。')
     if (needsPaperRetrieval && status === 'missing-key') throw new Error('请在论文检索设置中填写 JEV API Key。')
     const systemOne = needsPaperRetrieval && config.mode === 'jev' ? createSystemOneDecision(config, { signal }) : undefined
-    if (!needsPaperRetrieval) await awaitOrCancel(Promise.all(conv.documentIds.map(requirePdfDocument)), signal)
-    const papers = needsPaperRetrieval ? (await collectIndexedPapers(conv, signal)).papers : []
+    if (!needsPaperRetrieval) await awaitOrCancel(Promise.all(run.documentIds.map(requirePdfDocument)), signal)
+    const papers = needsPaperRetrieval ? (await collectIndexedPapers(run, signal)).papers : []
     const retrieval = await awaitOrCancel(retrieveRagContext(
       papers,
       query,
       history,
-      prompt => callLLM([{ role: 'user', content: prompt }], undefined, signal),
+      prompt => callLLM([{ role: 'user', content: prompt }], run.profile, signal),
       { externalContext: context, retrievalMode: 'sag2', maxContextChars: retrievalContextChars.value },
       { systemOne },
     ), signal)
@@ -1321,29 +1376,25 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function generateReply(
-    conv: Conversation,
-    userMessage: string,
     run: ActiveChatRun,
-    context?: string,
-    historyEnd?: number,
+    question: Message,
+    history: ChatTurn[],
   ): Promise<{ answer: string; sources: SourceRef[]; truncated: boolean }> {
     const signal = run.controller.signal
-    // 历史不含当前提问：默认排除最后两条消息，重试时由调用方提供 historyEnd。
-    const history = conv.messages.slice(0, historyEnd ?? -2).map(m => ({ role: m.role, content: m.content }))
-    const { retrieval, papers } = await retrieveChatContext(conv, run, userMessage, history, context)
+    const { retrieval, papers } = await retrieveChatContext(run, question.content, history, question.context)
     let truncated = false
-    const { answer } = await awaitOrCancel(generateRagAnswer(retrieval, userMessage, history, async messages => {
+    const { answer } = await awaitOrCancel(generateRagAnswer(retrieval, question.content, history, async messages => {
       const outcome = await streamReply(run, messages, retrieval.sentenceCitations)
       truncated = outcome.truncated
       return outcome.content
-    }, chatProfile.value.systemPrompt), signal)
+    }, run.profile.systemPrompt), signal)
     throwIfCancelled(signal)
     return { answer, sources: retrievalSourceRefs(retrieval.retrievals, papers), truncated }
   }
 
   async function settleChatRun(
     run: ActiveChatRun,
-    work: () => Promise<{ answer: string; sources?: SourceRef[]; truncated: boolean; context?: string }>,
+    work: () => Promise<{ answer: string; sources?: SourceRef[]; truncated: boolean }>,
   ): Promise<string> {
     try {
       const result = await work()
@@ -1354,7 +1405,6 @@ export const useChatStore = defineStore('chat', () => {
         sources: result.sources?.length ? result.sources : undefined,
         error: '',
         truncated: result.truncated,
-        ...(result.context !== undefined ? { context: result.context } : {}),
         runStatus: 'completed',
       })
       return result.answer
@@ -1370,78 +1420,92 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  async function runChatReply(
-    conv: Conversation,
-    userMessage: string,
-    context?: string,
-    historyEnd?: number,
-    existing?: Message,
-  ): Promise<string> {
-    const run = await beginChatRun(conv, context, existing)
-    return settleChatRun(run, () => generateReply(conv, userMessage, run, context, historyEnd))
-  }
-
   async function sendMessage(convId: string, userMessage: string, context?: string, onUserMessageSaved?: () => void): Promise<string> {
     const conv = conversations.value.find(c => c.id === convId)
     if (!conv) throw new Error('Conversation not found')
     if (activeChatRuns.has(convId) || startingChatRuns.has(convId)) throw new Error('这段对话正在生成回答，请先停止当前任务')
+    if (isLegacyAbstractContext(context)) throw new Error(LEGACY_ABSTRACT_NOTICE)
 
+    const profile = snapshotLlmProfile(chatProfile.value)
     const documentIds = [...conv.documentIds]
+    const history = conv.messages.slice()
+    let answer: string
     startingChatRuns.add(convId)
     try {
       await Promise.all(documentIds.map(requirePdfDocument))
       const saved = await addMessage(convId, 'user', userMessage, undefined, context ? { context } : undefined)
-      if (saved) onUserMessageSaved?.()
-      return await runChatReply(conv, userMessage, context)
+      if (!saved) throw new Error('无法保存提问')
+      onUserMessageSaved?.()
+      const run = await beginChatRun(convId, documentIds, profile, context)
+      answer = await settleChatRun(run, () => generateReply(run, saved, history))
     } finally { startingChatRuns.delete(convId) }
+    if (conv.messages.at(-1)?.runStatus === 'completed') void autoTitleConversation(convId, profile)
+    return answer
+  }
+
+  async function beginReplay(convId: string, messageId: string) {
+    const conv = conversations.value.find(c => c.id === convId)
+    if (!conv) return
+    const index = conv.messages.findIndex(m => m.id === messageId && m.role === 'assistant')
+    if (index === -1) return
+    const questionIndex = conv.messages.findLastIndex((m, i) => i < index && m.role === 'user')
+    const question = conv.messages[questionIndex]
+    const target = conv.messages[index]
+    if (!question) return
+    if (activeChatRuns.has(convId) || startingChatRuns.has(convId)) throw new Error('这段对话正在生成回答，请先停止当前任务')
+
+    const documentIds = replayDocumentIds(question, target, conv.documentIds.length > 0)
+    const profile = snapshotLlmProfile(chatProfile.value)
+    const history = conv.messages.slice(0, questionIndex)
+    startingChatRuns.add(convId)
+    try {
+      // 先检查原范围的每一篇论文，失败时保留原回答、错误和截断标记。
+      await Promise.all(documentIds.map(async id => {
+        try {
+          await requirePdfDocument(id)
+        } catch (cause) {
+          throw new Error(`原问题关联的论文（${id}）已被删除或无法读取，请重新选择论文后提问。`, { cause })
+        }
+      }))
+      const run = await beginChatRun(convId, documentIds, profile, question.context, target)
+      return { run, question, history }
+    } finally {
+      startingChatRuns.delete(convId)
+    }
   }
 
   async function retryMessage(convId: string, messageId: string): Promise<void> {
-    const conv = conversations.value.find(c => c.id === convId)
-    const index = conv ? conv.messages.findIndex(m => m.id === messageId) : -1
-    if (!conv || index === -1) return
-    const target = conv.messages[index]
-    const userMessage = [...conv.messages.slice(0, index)].reverse().find(m => m.role === 'user')
-    if (!target || !userMessage) return
-
-    await runChatReply(conv, userMessage.content, userMessage.context || undefined, index - 1, target)
+    const replay = await beginReplay(convId, messageId)
+    if (!replay) return
+    const { run, question, history } = replay
+    await settleChatRun(run, () => generateReply(run, question, history))
   }
 
   /** 「继续」：对截断的回答就地续写（#3）。检索按原问题重跑，生成时把已输出部分作为上文。 */
   async function continueMessage(convId: string, messageId: string): Promise<void> {
-    const conv = conversations.value.find(c => c.id === convId)
-    const index = conv ? conv.messages.findIndex(m => m.id === messageId) : -1
-    if (!conv || index === -1) return
-    const target = conv.messages[index]
-    const userMessage = [...conv.messages.slice(0, index)].reverse().find(m => m.role === 'user')
-    if (!userMessage) return
-
-    // 划选提问的原文已随用户消息持久化：与重试同构，直接重放该上下文并跳过
-    // 论文收集/改写/评分——否则续写会换一个问题继续写，与首答语义分叉（#2）
-    const run = await beginChatRun(conv, userMessage.context, target)
+    const replay = await beginReplay(convId, messageId)
+    if (!replay) return
+    const { run, question, history } = replay
     await settleChatRun(run, async () => {
       const signal = run.controller.signal
+      const target = run.assistant
       const previous = target.content
-      const history = conv.messages.slice(0, index).map(m => ({ role: m.role, content: m.content }))
-      // Keep the saved partial answer in the prompt so continuation starts at its end.
-      const priorTurns = [...history, { role: 'assistant' as const, content: previous }]
-      const { retrieval, papers } = await retrieveChatContext(
-        conv, run, userMessage.content, priorTurns, userMessage.context || undefined,
-      )
+      // 模型输入只保留引用标签，流式渲染和最终落库始终接在完整的原回答之后。
+      const priorTurns = [...history, question, target]
+      const { retrieval, papers } = await retrieveChatContext(run, question.content, priorTurns, question.context)
       throwIfCancelled(signal)
       const messages = buildAnswerMessages(
         retrieval.context,
         '请接着上一条回答继续输出，从中断处直接续写，不要重复已经输出过的内容。',
         priorTurns,
-        chatProfile.value.systemPrompt,
+        run.profile.systemPrompt,
         { sentenceCitations: !!retrieval.sentenceCitations?.size },
       )
       const { sentenceCitations } = retrieval
       const outcome = await streamReply(run, messages, sentenceCitations, previous)
       const sources = dedupeSourceRefs([...(target.sources ?? []), ...retrievalSourceRefs(retrieval.retrievals, papers)])
       return {
-        answer: sentenceCitations
-          ? materializeSentenceCitations(outcome.content, sentenceCitations, previous) : previous + outcome.content,
+        answer: renderAnswer(outcome.content, sentenceCitations, 'final', previous),
         sources,
         truncated: outcome.truncated,
       }

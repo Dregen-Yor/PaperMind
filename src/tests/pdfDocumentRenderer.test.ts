@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import PdfDocumentRenderer from '../components/document/PdfDocumentRenderer.vue'
-import type { DocumentRendererExpose } from '../composables/useDocumentReader'
+import DocumentReaderShell from '../components/document/DocumentReaderShell.vue'
+import { createDocumentRendererRegistry, type DocumentRendererExpose } from '../composables/useDocumentReader'
 import type { DocumentDescriptor } from '../types/document'
 
 const { getDocument, destroy } = vi.hoisted(() => ({ getDocument: vi.fn(), destroy: vi.fn() }))
@@ -17,13 +18,16 @@ vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({
 const source: DocumentDescriptor = { id: 'pdf-a', type: 'pdf', title: 'Paper', sourceName: 'a.pdf', sourceHash: 'a'.repeat(64), sourceSize: 100, sourceUrl: 'papermind-document://pdf-a/source' }
 let wrapper: VueWrapper | undefined
 let aborted: AbortController
-function pdf() {
+function pdf(unreadablePages = new Set<number>()) {
   return {
     numPages: 8,
-    getPage: async () => ({
+    getPage: async (page: number) => ({
       getViewport: ({ scale }: { scale: number }) => ({ width: 600 * scale, height: 800 * scale, scale }),
       render: () => ({ promise: Promise.resolve(), cancel: vi.fn() }),
-      getTextContent: async () => ({ items: [{ str: 'Measured score improves accuracy' }] }),
+      getTextContent: async () => {
+        if (unreadablePages.has(page)) throw new Error('/private/page')
+        return { items: [{ str: 'Measured score improves accuracy' }] }
+      },
     }),
     getOutline: async () => [{ title: 'Results', dest: [{ num: 7 }], items: [{ title: 'Detail', dest: 'detail', items: [] }] }],
     getDestination: async () => [3],
@@ -48,6 +52,57 @@ async function open(hash = source.sourceHash) {
   return adapter
 }
 describe('PDF document adapter', () => {
+  it.each([
+    ['PasswordException', 'PDF_PASSWORD_PROTECTED'],
+    ['InvalidPDFException', 'CORRUPT_DOCUMENT'],
+  ])('maps PDF.js %s to a safe code', async (name, code) => {
+    getDocument.mockImplementationOnce(() => ({
+      promise: Promise.reject(Object.assign(new Error('/private/source.pdf'), { name, code: 1 })),
+      destroy,
+    }))
+    await expect(open()).rejects.toEqual({ code })
+  })
+
+  it('keeps the canvas and scroll position when outline and page text extraction fail, then retries search', async () => {
+    const unreadable = new Set([2])
+    const document = pdf(unreadable)
+    vi.spyOn(document, 'getOutline').mockRejectedValue(new Error('/private/outline'))
+    getDocument.mockImplementationOnce(() => ({ promise: Promise.resolve(document), destroy }))
+    const registry = createDocumentRendererRegistry([{ type: 'pdf', load: async () => PdfDocumentRenderer }])
+    const position = { mode: 'page', page: 2, y: 0.25 }
+    const key = `document-position:${source.id}:${source.sourceHash}`
+    localStorage.setItem(key, JSON.stringify(position))
+    wrapper = mount(DocumentReaderShell, { props: { document: source, registry }, global: { plugins: [createPinia()] } })
+    await flushPromises()
+    expect(wrapper.attributes('data-state')).toBe('ready')
+    const scroll = wrapper.get('.pdf-scroll')
+    const canvas = wrapper.get('[data-page="2"] canvas').element
+    expect(scroll.element.scrollTop).toBe(1046)
+    await scroll.trigger('scroll')
+    await wrapper.get('[data-action="outline"]').trigger('click')
+    expect(wrapper.get('nav').text()).toContain('目录加载失败')
+    await wrapper.get('[data-action="search"]').trigger('click')
+    await wrapper.get('input[type="search"]').setValue('score')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('.reader-navigation [role="alert"]').text()).toContain('1 页文字提取失败')
+    expect(wrapper.text()).not.toMatch(/private|目录加载失败/)
+    expect(wrapper.findAll('[data-search-result]')).toHaveLength(7)
+    expect(wrapper.attributes('data-state')).toBe('ready')
+    expect(wrapper.findAll('[data-page="2"] canvas')).toHaveLength(1)
+    expect(wrapper.get('[data-page="2"] canvas').element).toBe(canvas)
+    expect(wrapper.get('.pdf-scroll').element.scrollTop).toBe(1046)
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual(position)
+    unreadable.clear()
+    await wrapper.get('input[type="search"]').setValue('accuracy')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-search-result]')).toHaveLength(8)
+    expect(getDocument).toHaveBeenCalledOnce()
+    expect(destroy).not.toHaveBeenCalled()
+  })
+
   it('loads only a protocol URL and translates page position into the existing PDF viewport', async () => {
     const adapter = await open()
     await adapter.navigate({ position: { mode: 'page', page: 6, y: 0.25 } })

@@ -24,7 +24,13 @@ export function useWebPageHistory(
   const currentSource = ref<WebSourceMetadata | null>(null)
   const comparisonError = ref('')
   let selectionVersion = 0
+  let navigationVersion = 0
   let comparisonVersion = 0
+
+  function selectedForUrl(url: string) {
+    const page = selectedPage.value
+    return page && (url === page.entryUrl || url === page.lastFinalUrl) ? page : null
+  }
 
   async function refreshPages() {
     const rows = await repository.listPages()
@@ -50,18 +56,22 @@ export function useWebPageHistory(
   }
 
   async function compareCurrent(page: LiveWebPageSummary, navigation: LiveWebNavigation, version = selectionVersion) {
+    if (version !== selectionVersion) return null
     const comparison = ++comparisonVersion
+    const previous = currentSource.value
     comparisonError.value = ''
     try {
       const source = await preview.readCurrentSource({ pageId: page.id, entryUrl: page.entryUrl, ...navigation })
       if (comparison !== comparisonVersion || version !== selectionVersion || selectedPage.value?.id !== page.id) return null
       const metadata = sourceMetadataFromLive(source)
+      if (currentSource.value && currentSource.value.sourceReadAt > metadata.sourceReadAt) return currentSource.value
       currentSource.value = metadata
       return metadata
     } catch (cause) {
-      if (comparison === comparisonVersion && version === selectionVersion && selectedPage.value?.id === page.id) {
+      if (comparison === comparisonVersion && version === selectionVersion
+        && selectedPage.value?.id === page.id && currentSource.value === previous) {
         currentSource.value = null
-        comparisonError.value = `暂不能比较：${messageOf(cause, '当前网页读取失败')}`
+        comparisonError.value = messageOf(cause, '当前网页读取失败')
       }
       return null
     }
@@ -82,7 +92,7 @@ export function useWebPageHistory(
     await selectStored(page, version, opened)
     await refreshPages().catch(() => {})
     if (version !== selectionVersion) throw new Error('网页选择已变化')
-    await compareCurrent(page, opened, version)
+    void compareCurrent(page, opened, version)
     return page
   }
 
@@ -105,7 +115,7 @@ export function useWebPageHistory(
     if (version !== selectionVersion) return false
     selectRecord(refreshed, opened)
     await refreshPages().catch(() => {})
-    await compareCurrent(refreshed, opened, version)
+    void compareCurrent(refreshed, opened, version)
     return version === selectionVersion
   }
 
@@ -116,16 +126,17 @@ export function useWebPageHistory(
   }
 
   async function resolveNavigated(url: string) {
-    const current = selectedPage.value
-    if (current && (url === current.entryUrl || url === current.lastFinalUrl)) return current
+    const current = selectedForUrl(url)
+    if (current) return current
     const version = ++selectionVersion
+    const navigation = navigationVersion
     const page = await repository.upsertPage({
       entryUrl: url,
       lastFinalUrl: url,
       title: url,
       openedAt: now(),
     })
-    if (version !== selectionVersion) throw new Error('网页选择已变化')
+    if (version !== selectionVersion || navigation !== navigationVersion) throw new Error('网页选择已变化')
     await selectStored(page, version)
     await refreshPages().catch(() => {})
     return page
@@ -154,12 +165,14 @@ export function useWebPageHistory(
   return {
     pages,
     selectedPage,
+    selectedForUrl,
     lastOpenedPage,
     currentSource,
     comparisonError,
     sessions: qa.sessions,
     refreshPages,
     invalidateNavigation() {
+      navigationVersion++
       comparisonVersion++
       currentSource.value = null
       comparisonError.value = ''

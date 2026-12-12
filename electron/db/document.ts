@@ -49,6 +49,13 @@ export function createDocumentRepository(db: Database.Database) {
       const row = db.prepare(`SELECT ${columns} FROM documents WHERE id=?`).get(id) as StoredDocument | undefined
       return row ? decode(row) : null
     },
+    listBySource(knowledgeBaseId: string, type: LocalDocument['type'], hash: string, size: number) {
+      identifier(knowledgeBaseId)
+      const rows = db.prepare(`SELECT ${columns} FROM documents
+        WHERE knowledge_base_id=? AND type=? AND source_hash=? AND source_size=?
+        ORDER BY added_at, rowid`).all(knowledgeBaseId, type, hash, size) as StoredDocument[]
+      return rows.map(decode)
+    },
     getByProtocolHost(host: string) {
       identifier(host)
       // Standard protocol hosts are lowercase; retain the original DB/file ID.

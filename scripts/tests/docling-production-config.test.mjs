@@ -40,8 +40,7 @@ test('production Docling uses only the official service contract', () => {
 
 test('the settings view exposes no user Docling configuration', () => {
   const source = readFileSync('src/views/SettingsView.vue', 'utf8')
-  assert.match(source, /docling-test/)
-  assert.doesNotMatch(source, /docling-api-key|docling-save|docling-base-url|docling-timeout|docling-ocr|docling-formula|docling-table/)
+  assert.doesNotMatch(source, /docling-settings|docling-test|docling-api-key|docling-save|docling-base-url|docling-timeout|docling-ocr|docling-formula|docling-table/)
 })
 
 test('user documentation does not advertise legacy Docling deployment paths', () => {

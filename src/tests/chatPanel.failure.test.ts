@@ -60,6 +60,40 @@ async function submit(text: string) {
 const retryButton = () => wrapper!.findAll('button').find(b => b.text() === '重试')!
 
 describe('ChatPanel 失败卡（#2）', () => {
+  it('保留旧版摘要正文并引导至阅读器，后续普通 /abstract 消息仍可重试和继续', async () => {
+    const conversation = failedConv()
+    const context = JSON.stringify({ kind: 'docling-abstract', paperIds: ['p'], index: 0, previous: '恢复状态' })
+    conversation.messages = [
+      { id: 'u1', role: 'user', content: '/abstract', timestamp: 1, context },
+      { id: 'a1', role: 'assistant', content: '截断的旧摘要', timestamp: 2, truncated: true },
+      { id: 'u2', role: 'user', content: '/abstract', timestamp: 3 },
+      { id: 'a2', role: 'assistant', content: '失败的旧摘要', timestamp: 4, context, error: '生成失败' },
+      { id: 'u3', role: 'user', content: '/abstract', timestamp: 5 },
+      { id: 'a3', role: 'assistant', content: '中断的旧摘要', timestamp: 6, context, runStatus: 'interrupted' },
+      { id: 'u4', role: 'user', content: '/abstract', timestamp: 7, context: '{"kind":"example"}' },
+      { id: 'a4', role: 'assistant', content: '普通回复', timestamp: 8, runStatus: 'cancelled' },
+    ]
+    await mountPanel(conversation)
+    const answers = wrapper!.findAll('.message.assistant')
+    for (const answer of answers.slice(0, 3)) {
+      expect(answer.get('.msg-content').text()).toContain('旧摘要')
+      expect(answer.text()).toMatch(/PDF 阅读器.*论文摘要/)
+      expect(answer.findAll('button')).toHaveLength(0)
+    }
+    expect(answers[3].text()).toContain('继续')
+    expect(answers[3].text()).toContain('重试')
+    expect(wrapper!.text()).not.toContain('恢复状态')
+  })
+
+  it('重试前发现原论文已删除时显示提示', async () => {
+    const { chatStore } = await mountPanel(failedConv())
+    const toast = vi.spyOn(ElMessage, 'error')
+    vi.spyOn(chatStore, 'retryMessage').mockRejectedValue(new Error('原论文已删除'))
+    await retryButton().trigger('click')
+    await flushPromises()
+    expect(toast).toHaveBeenCalledWith('原论文已删除')
+  })
+
   it('shows Stop for a running answer and Continue for a saved partial answer', async () => {
     const conversation = reactive(healthyConv())
     conversation.messages.push({ id: 'm2', role: 'assistant', content: '前半段', timestamp: 2,

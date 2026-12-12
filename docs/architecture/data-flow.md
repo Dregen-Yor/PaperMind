@@ -24,7 +24,13 @@ app startup
 ## 2. Local Document Import, Storage and Reading
 
 `window.db.document` 提供 `list/get/update/selectAndImport/remove/sourceUrl/readPdfSource/resources/repair/openSource/openExternalUrl`。
-主进程原生文件选择器支持 PDF、DOCX、Markdown；逐文件检查扩展名、基础签名/UTF-8、普通文件、大小（PDF 256 MiB、DOCX 64 MiB、Markdown 16 MiB）和哈希，并在插入元数据前重新校验事务暂存字节。批次中的单个失败不会取消其他文件。同名文件使用独立 ID；`.doc` 返回转为 `.docx` 或 PDF 的说明。DTO、错误和协议 URL 不包含原始或受管绝对路径。导入和补回的字节只由主进程从原生选择器读取，renderer 不能提交字节或路径；阅读器通过协议读取源文件。唯一以 Base64 过 IPC 的是 `readPdfSource`，它只给 PDF 的索引与摘要使用，其他类型会被拒绝。
+主进程原生文件选择器支持 PDF、DOCX、Markdown。主进程逐文件检查扩展名、基础签名/UTF-8、普通文件、大小（PDF 256 MiB、DOCX 64 MiB、Markdown 16 MiB）和哈希，并在插入元数据前重新校验事务暂存字节。批次中的单个失败不会取消其他文件。`.doc` 返回转为 `.docx` 或 PDF 的说明。DTO、错误和协议 URL 不包含原始或受管绝对路径。导入和补回的字节只由主进程从原生选择器读取，renderer 不能提交字节或路径。阅读器通过协议读取源文件。唯一以 Base64 过 IPC 的是 `readPdfSource`，它只给 PDF 的索引与摘要使用，其他类型会被拒绝。
+
+`document:selectAndImport` 在目标知识库中按类型、SHA-256 和字节数匹配。每个成功结果的 `outcome` 由主进程确定。
+
+- `created` 表示没有匹配项。跨库导入和同名不同内容的文件会获得新 ID。
+- `repaired` 表示已补回缺失的源文件。若历史上有多条匹配记录，优先补回其中最早添加且缺失原文件的一条。文献库核验后打开原条目，批注、笔记和对话仍关联原 ID。阅读器内的 `document:repair` 成功时也返回此结果。
+- `existing` 表示已有条目的受管源文件通过校验。文献库询问用户是否打开该条目。若受管文件校验失败，导入会报告错误并保留原文件。
 
 `papermind-document://<documentId>/source` 和 `/resources/<resourceId>` 只服务注册到该文档的受管文件。标准协议主机名使用小写，仓库仅在大小写归一化后恰好匹配一条记录时解析到原始文档 ID；未知或有歧义的主机名被拒绝，已有 ID 和资源 ID 不变。协议拒绝路径越界和符号链接，通过已验证的文件描述符分块读取，固定 MIME，支持 GET/HEAD/OPTIONS、单段 Range 和 416 响应。多段 Range 被拒绝。`openSource` 只能打开文档 ID 对应的受管源文件；`openExternalUrl` 只接受无凭据的 HTTPS URL。
 
@@ -82,9 +88,9 @@ Markdown 导入通过共享 Markdown parser 的图片 token 收集引用，保�
 renderer calls document:selectAndImport(knowledgeBaseId)
   → native file picker selects PDF / DOCX / Markdown
   → main process validates source and ownership
-  → stage managed file + write document metadata
-  → return path-free document results
-  → document store accepts the returned documents
+  → create a document, repair a missing source, or verify an existing source
+  → return path-free results with the import outcome
+  → document store reconciles successful results by ID
   → DocumentReaderView requests document:sourceUrl(documentId)
   → DocumentReaderShell resolves the adapter registered for the document type
        pdf      → PdfDocumentRenderer → PdfViewer (range requests)
@@ -95,6 +101,12 @@ renderer calls document:selectAndImport(knowledgeBaseId)
 导入、替换、删除等选定操作使用 `documentFiles.ts` 暂存、回滚和启动恢复。文件按类型保存在 `userData/documents/<id>/source.pdf`（或 `source.docx`、`source.md`）。导入返回不含路径的安全元数据；源文件 URL 由主进程协议服务读取同一受管路径。删除在 SQLite 提交后移除受管目录。SQLite 与文件系统并没有共享事务管理器，因此异常恢复依赖显式状态和补偿逻辑。
 
 批注经 `highlight` API 写入 SQLite，并由 `highlight` store 在阅读组件之间共享。当前阅读页码/位置由共享 reader controller 按 `documentId + sourceHash` 写入 `localStorage`，不会进入数据库或备份；PDF 适配器在成功加载后消费一次旧 ID-only 位置。恢复位置完成后才处理兼容的 `?page=` / 证据参数，页面为 1-based。源文件补回调用原生 `document:repair`，路由代次隔离迟到的文件补回、源 URL 和对话结果。三个显示适配器都不调用 Docling；问答与摘要仍由用户在 PDF 扩展面板中显式触发。
+
+正文加载和阅读位置恢复完成后，阅读器进入 `ready` 并异步加载目录。目录和搜索错误分别在对应面板显示，不卸载正文。PDF 搜索跳过提取失败的页面，提示跳过的页数并保留其他页的命中。PDF.js 打开文件时抛出的 `PasswordException` 映射到 `PDF_PASSWORD_PROTECTED`，提示用户先解密再导入，并提供「外部打开」和「返回文献库」。
+
+PDF 跨页划选按页计算文本层中的字符区间，扣除已高亮的部分后，每条记录只保存自身区间的文字。点击笔记页码时，阅读器把页码与高亮 ID 传给 PDF 适配器。目标页渲染完成后，`PdfViewer` 根据该记录的页内偏移居中显示划线并短暂描边。旧记录缺少可用偏移时，仅在页内能唯一匹配原文时定位。
+
+`highlight` store 按高亮 ID 管理当前会话的笔记草稿和保存状态。停止输入 600 毫秒后自动保存，失焦、切换文档或卸载笔记面板时立即提交待保存的编辑。同一条笔记的写入按顺序执行。保存失败时，切换标签后仍可继续编辑或手动重试。删除高亮成功后清除对应草稿和定时器。
 
 ## 3. Production Paper QA
 
@@ -113,19 +125,31 @@ user question + selected papers
   → persist run/message terminal state
 ```
 
-首答、重试和续写各自在 run 开始时快照决策配置，并把 run 的取消信号传给决策检索和回答请求。划选原文问答及无论文对话跳过 JEV。索引版本过期或校验失败时，索引服务从受管 PDF 重建并通过现有 `index` IPC 写入。
+发送、重试和续写在第一次异步操作前各自冻结当前对话模型配置。问题改写、扩词、对话模型筛选证据、流式回答和发送后自动生成的标题沿用同一份配置。切换或编辑模型只影响之后启动的请求。快照只保留在任务内存中，不随消息写入数据库。
+
+发送时同时复制所选 PDF 的 `documentIds`，包括空列表。助手占位消息的 `context` 保存 `kind` 为 `paper-qa` 的范围记录，用户消息的 `context` 仍保存划选原文。重试和续写沿用原范围并逐篇核验 PDF。若论文已删除，保留原回答并提示重新提问。旧问答没有范围记录时，只从原回答中可确认的来源恢复论文，不使用后来选中的论文。旧版 `docling-abstract` 恢复状态在任一端出现时，聊天面板保留摘要并引导到 PDF 阅读器的「论文摘要」面板重新生成。
+
+问题改写、回答生成和续写只发送历史消息的角色与正文。助手正文中的 `paper-source:` 链接在模型输入中仅保留显示标签，例如 `[p3]`。自动生成标题也先精简引用再截取正文。本地消息和阅读器跳转仍使用完整链接。
+
+每个 run 单独保存检索决策配置，并把取消信号传给决策检索和回答请求。划选原文问答及无论文对话跳过 JEV。索引版本过期或校验失败时，索引服务从受管 PDF 重建并通过现有 `index` IPC 写入。
 
 默认模式在历史轮次足够时改写问题，再扩词和筛选。JEV 模式先对原问题取 BM25 前 12 个候选，零命中、明显跨中英文脚本且未命中高区分度词，或首批评分全部落选时才扩词。一次问答中，各篇论文共用同一次双语扩词结果。首次评分全部落选时，扩词补救仅评审尚未评分的片段。
 
 JEV 把候选编号为 `p_0` 等并一次提交。相关性 `noul >= 0.60` 的候选按分数降序保留，平分沿用 BM25 顺序。首跳最多保留四段，次跳使用每篇八段上限的剩余额度。桥接词从本跳保留段中提取，排除问题、扩词和已用词，过滤中英文停用词、数字和单字符，只保留能命中未审候选的词，按论文内 IDF 取最多四个。有下一跳且存在桥接词时，才提交已保留证据做充分性判断，`noul >= 0.85` 时停跳。末跳无需判断充分性。
 
-JEV 模式的 `llmCalled` 和 `llmCalls` 只统计实际生成式调用，决策请求计入 `systemOneCalls`，并记录扩词和停跳原因。JEV 服务错误或无效响应使当前 run 失败。部分论文缺少证据时可基于其他论文回答，所有论文都无可引用证据时停止生成。
+JEV 模式的 `llmCalled` 和 `llmCalls` 只统计实际生成式调用，决策请求计入 `systemOneCalls`，并记录扩词和停跳原因。JEV 服务错误或无效响应使当前 run 失败。
+
+两种决策模式都在合并各篇论文的证据并为句子编号后检查结果。部分论文缺少证据时可基于其他论文回答。所有候选均落选或最终没有可引用的句子时，当前 run 失败，跳过回答请求。
 
 回答可使用 OpenAI、Anthropic 或 Ollama profile。每个会话同一时间最多有一个 active run，占位消息、分段持久化、取消、失败和 interrupted 状态都归原会话所有。
 
 SAG2 的证据段始终位于单页内。索引记录用提取文本的哈希和页内切片验证原文，`contextGroups` 和来源引用使用同一 0-based 页码。
 
-每次回答单独为所选证据句编号，编号计入上下文预算。点击回答中的页码链接会在对应 PDF 中定位原句，跨文档跳转通过路由 query 传递原句。续写保留前文的链接，并将新检索到的来源与已有来源合并。
+每次回答单独为所选证据句编号，编号计入上下文预算。续写保留前文的链接，并将新检索到的来源与已有来源合并。标签、文档和页区间相同时，去重保留不同原句和区域，带定位信息的来源优先于仅有页码的副本。多篇论文会话的来源芯片显示论文简称，悬停或使用读屏软件可获取完整标题。
+
+点击引用会跳到对应 PDF 页，跨文档跳转通过路由 query 传递原句和区域。阅读器优先匹配原文，再容忍断行和标点差异，两次匹配均保留小数点、正负号和百分号。只有原句在指定区域或页内唯一命中时才高亮原句。未命中或存在歧义时，阅读器提示原因，有有效区域则标出该区域。普通跳页清除引用高亮和提示。
+
+流式输出结束后，应用检查清理无效引用后的新增正文。若只剩空白，消息记为 `failed` 并保存错误提示，用户可原地重试。续写失败时保留原回答及其来源。
 
 ## 4. Structured Summary
 
@@ -133,6 +157,7 @@ SAG2 的证据段始终位于单页内。索引记录用提取文本的哈希和
 
 ```text
 PaperAbstractPanel
+  → chat store 固定模型配置并校验摘要兼容性
   → visualSummary store
   → document:readPdfSource
   → PDF.js 提取每页文本并渲染整页 JPEG
@@ -141,6 +166,8 @@ PaperAbstractPanel
   → 在本地裁剪 crop:// 引用并校验 asset:ID
   → persist task/report cache
 ```
+
+生成、重新生成和续写前，面板显示模型、服务商和接收主机，说明 PDF 文本和全部整页图片将发送给该服务。续写还会发送已有摘要。准备材料前和实际请求前共用同一套本地校验，检查 OpenAI 兼容接口、模型名、服务地址和 API Key。模型是否支持图片输入仍取决于服务端。已保存的完整摘要可离线查看。
 
 摘要材料按 PDF 内容哈希和 `multimodal-pdf-v1` 复用，缓存仅记录图片资产 ID，生成时再加载原图。渲染限制为 120 页及总计 48 MiB 图片。坐标无法用于裁剪但页码有效时，使用对应整页原图。
 
@@ -172,6 +199,12 @@ WebPreviewView
 ```
 
 preview channel 在 `electron/ipc.ts` 注册，控制逻辑委托给 `webPreview.ts`。每次顶层导航都会更新 `navigationGeneration`，包含同地址刷新与页内导航。主进程在读取前后核对点击时的 `finalUrl` 和代次。`webQa` 只保存页面元数据、会话、消息以及每次用户提问的 URL、标题、哈希和读取时间；每次问答重新读取当前网页。外部网页不能直接获得主窗口 preload 能力。
+
+`preview:open` 和 `preview:setBounds` 通过 `PreviewBounds` 传递预览槽的 CSS 像素坐标及同次测量的可选视口尺寸 `viewportWidth`、`viewportHeight`。主进程保留原始 CSS 矩形，按 `contentView` 与视口的宽高比分轴换算为设备无关像素（DIP）。缺少有效视口尺寸时，该轴使用主窗口页面的缩放因子。四条边取整并裁剪到父视图内，原点为父视图左上角。窗口布局或缩放变化时主进程重新换算，渲染层在布局更新后同步最新测量值。
+
+页内导航完成后，问答面板显示实际提问网址。如果网址与当前记录的入口和最终地址均不同，面板隐藏旧会话，提示将在当前网页开启新对话。仅浏览链接不会新建记录，提问或生成摘要时才按当前网址匹配或创建网页记录。
+
+`webQaDrafts` 在应用内存中按入口 URL 和会话 ID 保存草稿。每个网页有独立的新对话草稿，首次提问写入会话后，草稿随之移入该会话。回答成功保存后只清除本次提交的版本，失败或取消时仍可编辑。历史摘要将所选记录的原文哈希与当前网页的读取结果比较，显示一致、已变化或暂无法比较及其原因。
 
 ## 6. IPC Validation Flow
 

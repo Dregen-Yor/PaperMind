@@ -35,6 +35,10 @@
 
 Docling 不接受用户凭据或其他运行时配置。`docling:testConnection` 无参数，只测试发布版本内固定的官方服务；启动和备份导入会丢弃旧版 `docling_config`。
 
+### 默认对话模型
+
+新增或编辑配置写盘后，若当前仍选中缺少 API Key 的非 Ollama 出厂项 `default`，应用会将本次保存的可用配置设为默认对话模型，并写入 `llm_profile_chat`。可用配置需要模型名和有效服务地址，OpenAI 兼容接口及 Anthropic 还需要 API Key。用户选择的其他配置和索引配置保持不变。
+
 ### SAG2 决策模型
 
 “论文检索”默认使用当前对话模型。旧库缺少设置键时使用该默认值，启动时无需补写。可在设置页保存 JEV 模式，预填 OpenRouter 根地址 `https://openrouter.ai/api/v1` 和模型 `typesafe/jev-1.14`。同一 System One 协议也可配置 TypeSafe 的 `https://api.typesafe.ai/v1` 或支持该协议的 Ollama `http://localhost:11434/v1`，模型 ID 由服务决定。[OpenRouter System One API](https://openrouter.ai/docs/api/api-reference/systemone/submit-a-system-one-request) · [Ollama System One 示例](https://ollama.com/library/tev1)
