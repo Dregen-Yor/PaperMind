@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import PdfViewer from '../components/PdfViewer.vue'
@@ -247,6 +248,22 @@ describe('PDF highlight cancellation', () => {
     expect(frame.style.left).toBe('20px')
     expect(frame.style.width).toBe('180px')
     expect(wrapper!.findAll('.pdf-evidence-outline')).toHaveLength(1)
+  })
+
+  it('paints citation evidence with a softer multiply highlight below selectable text', () => {
+    const viewer = readFileSync('src/components/PdfViewer.vue', 'utf8')
+    const layer = /:deep\(\.pdf-evidence-layer\)\s*\{([^}]+)\}/.exec(viewer)?.[1]
+    const highlight = /:deep\(\.pdf-evidence-outline\)\s*\{([^}]+)\}/.exec(viewer)?.[1]
+    const savedHighlightLayer = /:deep\(\.pdf-highlight-layer\)\s*\{([^}]+)\}/.exec(viewer)?.[1]
+    const textLayer = /:deep\(\.text-layer\)\s*\{([^}]+)\}/.exec(viewer)?.[1]
+
+    expect(layer).toMatch(/mix-blend-mode:\s*multiply;/)
+    expect(layer).toMatch(/pointer-events:\s*none;/)
+    expect(layer).toMatch(/z-index:\s*1;/)
+    expect(savedHighlightLayer).toMatch(/z-index:\s*1;/)
+    expect(textLayer).toMatch(/z-index:\s*2;/)
+    expect(highlight).toMatch(/background:\s*#fff3b8;/)
+    expect(highlight).not.toMatch(/\b(?:border(?:-[\w-]+)?|box-shadow)\s*:/)
   })
 
   it('scrolls to and highlights a quote-only link after route encoding', async () => {

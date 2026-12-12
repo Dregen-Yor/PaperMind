@@ -41,7 +41,7 @@
           <div v-if="msg.sources?.length" class="msg-sources">
             <span class="sources-label"><el-icon aria-hidden="true"><Link /></el-icon> 参考来源</span>
             <span
-              v-for="(s, i) in msg.sources"
+              v-for="(s, i) in dedupeSourceRefs(msg.sources)"
               :key="i"
               class="source-chip"
               :class="{ 'is-jumpable': isJumpable(s) }"
@@ -108,7 +108,7 @@ import { useChatStore, type Conversation } from '../stores/chat'
 import MarkdownContent from './MarkdownContent.vue'
 import ChatProfileSelect from './ChatProfileSelect.vue'
 import { useChatDraftStore } from '../stores/chatDrafts'
-import { isJumpable, type SourceRef } from '../utils/sourceRef'
+import { dedupeSourceRefs, isJumpable, type SourceRef } from '../utils/sourceRef'
 
 const paperMindMark = new URL('../../assets/brand/papermind-mark.svg', import.meta.url).href
 const paperMindMarkLight = new URL('../../assets/brand/papermind-mark-light.svg', import.meta.url).href

@@ -5,6 +5,8 @@ import { setActivePinia, createPinia } from 'pinia'
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({ default: {}, GlobalWorkerOptions: { workerSrc: '' } }))
 
 import { useChatStore } from '../stores/chat'
+import { extractPdfDocument } from '../utils/pdfDocument'
+import { buildSag2Index } from '../utils/sag2/index'
 
 const mockDb = () => (globalThis as any).mockDb
 const llm = (content: string) => ({
@@ -65,5 +67,31 @@ describe('来源芯片与跳转一致性（#1）', () => {
     const conv = await store.newConversation('t', []) // 未选论文 → 无来源
     await store.sendMessage(conv.id, '问题')
     expect(conv.messages.find(m => m.role === 'assistant')!.sources).toBeUndefined()
+  })
+
+  it('stores one source when several retrieved passages share a section and page', async () => {
+    const pdf = {
+      pages: [`Abstract\n${'The abstract reports the laser results. '.repeat(32)}`],
+      layoutLines: [],
+      outline: [{ id: 'abstract', title: 'Abstract', page: 0, children: [] }],
+    }
+    const { passages } = buildSag2Index('p1', pdf)
+    expect(passages).toHaveLength(2)
+    vi.mocked(extractPdfDocument).mockResolvedValueOnce(pdf)
+    global.fetch = vi.fn()
+      .mockResolvedValueOnce(llm('["laser","results","激光"]'))
+      .mockResolvedValueOnce(llm(JSON.stringify({
+        selectedIds: passages.map(passage => passage.id), sufficient: true, bridgeTerms: [],
+      })))
+      .mockResolvedValueOnce(sse('答案'))
+    const store = useChatStore()
+    await store.init()
+    const conv = await store.newConversation('t', ['p1'])
+    await store.sendMessage(conv.id, '问题')
+
+    const assistant = conv.messages.at(-1)!
+    const sources = [{ label: 'Abstract · 第 1 页', documentId: 'p1', startPage: 0, endPage: 0 }]
+    expect(assistant.sources).toEqual(sources)
+    expect(window.db.chat.updateMessage).toHaveBeenLastCalledWith(assistant.id, expect.objectContaining({ sources }))
   })
 })

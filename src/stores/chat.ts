@@ -27,7 +27,7 @@ import {
   type SemanticTreeBuildConfig,
 } from '../utils/semanticTree'
 import type { PaperTreeRecord } from '../types/db'
-import type { SourceRef } from '../utils/sourceRef'
+import { dedupeSourceRefs, type SourceRef } from '../utils/sourceRef'
 import type { ChatRunStatus } from '../types/chatRun'
 import type { Message, Conversation } from '../types/chat'
 import type { PaperAbstractReport, PaperAbstractState } from '../utils/paperAbstract'
@@ -1262,13 +1262,14 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function retrievalSourceRefs(retrievals: RagRetrievalStage['retrievals'], papers: IndexedPaper[]): SourceRef[] {
-    return retrievals.flatMap((retrieval, i) => retrieval.sources.map((label, j) => {
+    const refs = retrievals.flatMap((retrieval, i) => retrieval.sources.map((label, j) => {
       const node = retrieval.selected[j]
       const documentId = papers[i]?.documentId
       return node && documentId
         ? { label, documentId, startPage: node.startPage, endPage: node.endPage }
         : { label }
     }))
+    return dedupeSourceRefs(refs)
   }
 
   async function streamReply(
@@ -1437,15 +1438,11 @@ export const useChatStore = defineStore('chat', () => {
       )
       const { sentenceCitations } = retrieval
       const outcome = await streamReply(run, messages, sentenceCitations, previous)
-      const sources = [...(target.sources ?? []), ...retrievalSourceRefs(retrieval.retrievals, papers)]
-      const uniqueSources = new Map(sources.map(source => [
-        JSON.stringify([source.documentId, source.startPage, source.endPage, source.label, source.quote, source.region]),
-        source,
-      ]))
+      const sources = dedupeSourceRefs([...(target.sources ?? []), ...retrievalSourceRefs(retrieval.retrievals, papers)])
       return {
         answer: sentenceCitations
           ? materializeSentenceCitations(outcome.content, sentenceCitations, previous) : previous + outcome.content,
-        sources: [...uniqueSources.values()],
+        sources,
         truncated: outcome.truncated,
       }
     })

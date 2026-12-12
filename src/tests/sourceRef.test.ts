@@ -1,5 +1,31 @@
 import { describe, expect, it } from 'vitest'
-import { normalizeSourceList, isJumpable, sourceRouteQuery, sourceFromRouteQuery } from '../utils/sourceRef'
+import { dedupeSourceRefs, normalizeSourceList, isJumpable, sourceRouteQuery, sourceFromRouteQuery } from '../utils/sourceRef'
+
+describe('dedupeSourceRefs', () => {
+  const abstract = { label: 'Abstract · 第 1 页', documentId: 'p1', startPage: 0, endPage: 0 }
+
+  it('preserves the first source and keeps distinct documents and page ranges in order', () => {
+    const otherDocument = { ...abstract, documentId: 'p2' }
+    const otherPage = { ...abstract, startPage: 1, endPage: 1 }
+    const otherRange = { ...abstract, endPage: 2 }
+    const duplicate = { ...abstract, label: '  ＡＢＳＴＲＡＣＴ\t· 第 1 页 ', quote: 'Another passage' }
+    expect(dedupeSourceRefs([abstract, otherDocument, otherPage, duplicate, otherRange]))
+      .toEqual([abstract, otherDocument, otherPage, otherRange])
+  })
+
+  it('uses the jumpable source at the position of a matching incomplete source', () => {
+    const legacy = { label: abstract.label, documentId: abstract.documentId }
+    const intro = { label: 'Introduction · 第 2 页', documentId: 'p1', startPage: 1, endPage: 1 }
+    const jumpable = { ...abstract, quote: 'The abstract' }
+    expect(dedupeSourceRefs([legacy, intro, jumpable, { label: abstract.label }])).toEqual([jumpable, intro])
+  })
+
+  it('keeps an incomplete source when there is more than one compatible destination', () => {
+    const legacy = { label: abstract.label }
+    const otherDocument = { ...abstract, documentId: 'p2' }
+    expect(dedupeSourceRefs([legacy, abstract, otherDocument, legacy])).toEqual([legacy, abstract, otherDocument])
+  })
+})
 
 describe('来源归一（#1）', () => {
   it('跨论文跳转保留句子与区域定位，并拒绝无效坐标', () => {
@@ -34,6 +60,20 @@ describe('来源归一（#1）', () => {
     ])
     expect(refs.map(isJumpable)).toEqual([true, true, false])
     expect(JSON.stringify(refs)).not.toContain('paperId')
+  })
+  it('deduplicates saved strings and structured references after normalization', () => {
+    const abstract = { label: 'Abstract', documentId: 'p1', startPage: 0, endPage: 0, quote: 'The abstract' }
+    const otherPage = { ...abstract, startPage: 1, endPage: 1 }
+    const otherDocument = { ...abstract, documentId: 'p2' }
+    expect(normalizeSourceList([
+      { label: 'abstract', paperId: 'p1', endPage: 0 },
+      'Introduction',
+      '  Introduction  ',
+      abstract,
+      { label: 'Abstract', paperId: 'p1', startPage: 0, endPage: 0 },
+      otherPage,
+      otherDocument,
+    ])).toEqual([abstract, { label: 'Introduction' }, otherPage, otherDocument])
   })
   it('脏输入被丢弃或降级，不崩溃', () => {
     expect(normalizeSourceList(null)).toEqual([])

@@ -1028,16 +1028,13 @@ defineExpose({ loadDocument, dispose, scrollToPage, scrollToEvidence, search, ge
 :deep(.pdf-evidence-layer) {
   position: absolute;
   inset: 0;
-  z-index: 4;
+  z-index: 1;
   pointer-events: none;
+  mix-blend-mode: multiply;
 }
 :deep(.pdf-evidence-outline) {
   position: absolute;
-  box-sizing: border-box;
-  border: 2px solid #d4a42e;
-  border-radius: 3px;
-  background: rgb(245 205 105 / 19%);
-  box-shadow: 0 0 0 2px rgb(255 247 220 / 80%);
+  background: #fff3b8;
 }
 :deep(.pdf-highlight-focus) {
   position: absolute;

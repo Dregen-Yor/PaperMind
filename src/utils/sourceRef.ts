@@ -92,12 +92,41 @@ export function normalizeSourceList(raw: unknown): SourceRef[] {
       })
     }
   }
-  return refs
+  return dedupeSourceRefs(refs)
 }
 
 /** 芯片是否可跳页。 */
 export function isJumpable(ref: SourceRef): boolean {
   return typeof ref.documentId === 'string' && typeof ref.startPage === 'number'
+}
+
+export function dedupeSourceRefs(refs: readonly SourceRef[]): SourceRef[] {
+  const unique = new Map<string, { label: string, ref: SourceRef }>()
+  const jumpableByLabel = new Map<string, { key: string, ref: SourceRef }[]>()
+  for (const ref of refs) {
+    const label = ref.label.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
+    const key = JSON.stringify([label, ref.documentId, String(ref.startPage), String(ref.endPage)])
+    if (unique.has(key)) continue
+    unique.set(key, { label, ref })
+    if (isJumpable(ref)) {
+      const matches = jumpableByLabel.get(label) ?? []
+      matches.push({ key, ref })
+      jumpableByLabel.set(label, matches)
+    }
+  }
+
+  const deduped = new Map<string, SourceRef>()
+  for (const [key, { label, ref }] of unique) {
+    // An older source with missing location fields can use a uniquely matching destination.
+    const matches = isJumpable(ref) ? [] : jumpableByLabel.get(label)?.filter(({ ref: candidate }) => (
+      (ref.documentId === undefined || ref.documentId === candidate.documentId)
+      && (ref.startPage === undefined || ref.startPage === candidate.startPage)
+      && (ref.endPage === undefined || ref.endPage === candidate.endPage)
+    ))
+    const match = matches?.length === 1 ? matches[0] : undefined
+    deduped.set(match?.key ?? key, match?.ref ?? ref)
+  }
+  return [...deduped.values()]
 }
 
 /** Normalize structured legacy references without editing free-form text or unrelated keys. */
