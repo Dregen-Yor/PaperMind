@@ -1,11 +1,20 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { reactive, ref } from 'vue'
 import type { Highlight } from '../types/document'
 import { requirePdfDocument, useDocumentStore } from './document'
+
+interface NoteDraft {
+  documentId: string
+  text?: string
+  status: 'pending' | 'saving' | 'saved' | 'failed'
+}
 
 /** Highlights and notes on PDF pages, cached per document. */
 export const useHighlightStore = defineStore('highlight', () => {
   const highlightsByDocument = ref<Record<string, Highlight[]>>(Object.create(null))
+  const noteDrafts = reactive(new Map<string, NoteDraft>())
+  const noteTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const saving = new Set<NoteDraft>()
   const loads = new Map<string, Promise<Highlight[]>>()
   const revisions = new Map<string, number>()
 
@@ -52,9 +61,71 @@ export const useHighlightStore = defineStore('highlight', () => {
 
   async function updateHighlight(id: string, patch: Partial<Pick<Highlight, 'note'>>, documentId = owner(id)) {
     if (documentId === undefined) throw new Error('请先打开 PDF 并加载批注后重试')
+    // Deleting and undoing a mark can reuse its ID while an old write is in flight.
+    const draft = noteDrafts.get(id)
     await requirePdfDocument(documentId)
+    if (draft && draft !== noteDrafts.get(id)) return
     await window.db.highlight.update(id, patch)
+    if (draft && draft !== noteDrafts.get(id)) return
     publish(documentId, (highlightsByDocument.value[documentId] ?? []).map(highlight => highlight.id === id ? { ...highlight, ...patch } : highlight))
+  }
+
+  function cancelAutosave(id: string) {
+    clearTimeout(noteTimers.get(id))
+    noteTimers.delete(id)
+  }
+
+  function editNote({ id, documentId }: Highlight, text: string) {
+    const current = highlightsByDocument.value[documentId]?.find(h => h.id === id)
+    if (!current) return
+    cancelAutosave(id)
+    const draft = noteDrafts.get(id)
+    if (text === current.note && !(draft && saving.has(draft))) {
+      noteDrafts.delete(id)
+      return
+    }
+    if (draft) {
+      draft.text = text
+      draft.status = 'pending'
+    } else {
+      noteDrafts.set(id, { documentId, text, status: 'pending' })
+    }
+    noteTimers.set(id, setTimeout(() => {
+      noteTimers.delete(id)
+      void saveNote(id)
+    }, 600))
+  }
+
+  async function saveNote(id: string, retry = false) {
+    const draft = noteDrafts.get(id)
+    if (!draft || (draft.status !== 'pending' && !(retry && draft.status === 'failed'))) return
+    cancelAutosave(id)
+    draft.status = 'saving'
+    // A later blur or timer can queue the latest edit while this write is pending.
+    if (saving.has(draft)) return
+    saving.add(draft)
+    try {
+      while (noteDrafts.get(id) === draft && draft.status === 'saving' && draft.text !== undefined) {
+        const note = draft.text
+        try {
+          await updateHighlight(id, { note }, draft.documentId)
+          if (draft.text === note) {
+            draft.text = undefined
+            draft.status = 'saved'
+          }
+        } catch {
+          if (draft.text === note) draft.status = 'failed'
+        }
+      }
+    } finally {
+      saving.delete(draft)
+    }
+  }
+
+  function flushNotes(documentId: string) {
+    for (const [id, draft] of noteDrafts) {
+      if (draft.documentId === documentId && draft.status === 'pending') void saveNote(id)
+    }
   }
 
   async function removeHighlight(id: string, documentId = owner(id)) {
@@ -65,6 +136,8 @@ export const useHighlightStore = defineStore('highlight', () => {
     if (document && document.type !== 'pdf') throw new Error('此功能仅支持 PDF 文档')
     await requirePdfDocument(cached)
     await window.db.highlight.remove(id)
+    cancelAutosave(id)
+    noteDrafts.delete(id)
     publish(cached, (highlightsByDocument.value[cached] ?? []).filter(highlight => highlight.id !== id))
   }
 
@@ -76,5 +149,8 @@ export const useHighlightStore = defineStore('highlight', () => {
       .sort((a, b) => a.createdAt - b.createdAt))
   }
 
-  return { highlightsByDocument, addHighlight, loadHighlights, updateHighlight, removeHighlight, restoreHighlight }
+  return {
+    highlightsByDocument, addHighlight, loadHighlights, updateHighlight, removeHighlight, restoreHighlight,
+    noteDrafts, editNote, saveNote, flushNotes,
+  }
 })

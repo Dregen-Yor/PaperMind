@@ -1,5 +1,5 @@
 <template>
-  <PdfViewer ref="viewer" :src="source.sourceUrl" :document-id="source.id" managed @select-text="select" @position-change="positionChanged" />
+  <PdfViewer ref="viewer" :src="source.sourceUrl" :document-id="source.id" @select-text="select" @position-change="positionChanged" />
 </template>
 
 <script setup lang="ts">
@@ -46,7 +46,9 @@ async function dispose() {
 }
 async function navigate(location: DocumentLocation) {
   if (!current() || !ready || location.position.mode !== 'page') return
-  if (location.region || location.quote) {
+  if (location.highlightId) {
+    await viewer.value?.scrollToHighlight(location.position.page, location.highlightId)
+  } else if (location.region || location.quote) {
     await viewer.value?.scrollToEvidence({ label: `p${location.position.page}`, documentId: props.source.id,
       startPage: location.position.page - 1, quote: location.quote, region: location.region })
   } else await viewer.value?.scrollToPage(location.position.page, location.position.y ?? 0)
@@ -67,9 +69,9 @@ const adapter: DocumentRendererExpose = {
     const items = await viewer.value!.getOutline()
     return current() ? items : []
   },
-  async search(query) {
+  async search(query, onIncomplete) {
     if (!current() || !ready) return []
-    const results = await viewer.value!.search(query)
+    const results = await viewer.value!.search(query, onIncomplete)
     return current() ? results : []
   },
   async restorePosition(position) {

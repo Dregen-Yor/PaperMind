@@ -6,7 +6,6 @@ import { useDocumentStore } from '../stores/document'
 import { useLibraryImportStore } from '../stores/libraryImport'
 import type { DocumentImportResult, LocalDocument, LocalDocumentType } from '../types/document'
 
-vi.mock('../utils/ek5/store', () => ({ createEk5Store: () => ({ load: vi.fn().mockResolvedValue({ index: {}, pages: [] }) }) }))
 vi.mock('element-plus', () => ({ ElMessageBox: { confirm: vi.fn().mockRejectedValue('cancel') } }))
 const document = (id: string, type: LocalDocumentType = 'pdf', knowledgeBaseId = 'default'): LocalDocument => ({
   id, type, knowledgeBaseId, title: id, creators: [], description: '', year: 2026, tags: [],
@@ -16,7 +15,7 @@ const nativeRows = new Map<string, LocalDocument>()
 const imported = (id: string, type: LocalDocumentType = 'pdf', kb = 'default'): DocumentImportResult => {
   const row = document(id, type, kb)
   nativeRows.set(id, row)
-  return { success: true, document: row }
+  return { success: true, outcome: 'created', document: row }
 }
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -45,7 +44,7 @@ describe('native local-document library', () => {
     expect(store.pdfDocuments.map(row => row.id)).toEqual(['PDF-ID'])
     expect(store.knowledgeBases[0].id).toBe('default')
   })
-  it('keeps successful entries when a result fails and never starts remote conversion', async () => {
+  it('keeps successful entries when a result fails without reading PDFs or starting summaries', async () => {
     vi.mocked(window.db.document.selectAndImport).mockResolvedValue([
       imported('PDF-ID'),
       { success: false, sourceName: 'bad.doc', error: { code: 'UNSUPPORTED_FORMAT', message: '请转换为 DOCX', recoverable: true } },
@@ -58,8 +57,8 @@ describe('native local-document library', () => {
     expect(queue.items.map(item => item.status)).toEqual(['done', 'error', 'done', 'done'])
     expect(queue.items[1].error).toContain('DOCX')
     expect(queue.percent).toBe(100)
-    expect(window.db.docling.convert).not.toHaveBeenCalled()
-    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
+    expect(window.db.document.readPdfSource).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.get).not.toHaveBeenCalled()
   })
   it('serializes native batches and retains the accepted knowledge-base destinations', async () => {
     const store = useDocumentStore(); await store.init()
@@ -95,12 +94,16 @@ describe('native local-document library', () => {
     expect(queue.items).toEqual([])
     expect(queue.running).toBe(false)
   })
-  it('recognizes duplicate IDs and preserves the native canonical document', async () => {
-    const store = useDocumentStore(); await store.init()
-    store.documents = [document('Existing-ID', 'markdown')]
-    vi.mocked(window.db.document.selectAndImport).mockResolvedValue([imported('Existing-ID', 'markdown')])
+  it('prompts for a native duplicate even if the renderer had not yet loaded that entry', async () => {
+    const store = useDocumentStore()
+    await store.init()
+    const existing = document('Existing-ID', 'markdown')
+    nativeRows.set(existing.id, existing)
+    vi.mocked(window.db.document.selectAndImport).mockResolvedValue([{ success: true, outcome: 'existing', document: existing }])
     const queue = useLibraryImportStore()
     expect(await queue.enqueueNative('default')).toBe('')
+    expect(ElMessageBox.confirm).toHaveBeenCalledWith('《Existing-ID》已在库中，是否打开现有条目？', '重复导入', expect.any(Object))
+    expect(window.db.document.sourceUrl).not.toHaveBeenCalled()
     expect(queue.items[0].status).toBe('skipped')
     expect(store.documents.map(row => row.id)).toEqual(['Existing-ID'])
     vi.mocked(ElMessageBox.confirm).mockResolvedValueOnce('confirm' as Awaited<ReturnType<typeof ElMessageBox.confirm>>)
@@ -135,8 +138,8 @@ describe('PDF intelligence capability boundary', () => {
     await expect(papers.loadHighlights('Not-PDF')).rejects.toThrow('PDF')
     await expect(papers.addHighlight({ documentId: 'Not-PDF', text: 'Selection', pageNum: 0, color: '', note: '', startOffset: 0, endOffset: 1 })).rejects.toThrow('PDF')
     await expect(papers.updateHighlight('note', { note: 'Text' }, 'Not-PDF')).rejects.toThrow('PDF')
-    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
-    expect(window.db.docling.convert).not.toHaveBeenCalled()
+    expect(window.db.document.readPdfSource).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.save).not.toHaveBeenCalled()
     expect(window.db.chat.createConversation).not.toHaveBeenCalled()
     expect(window.db.highlight.create).not.toHaveBeenCalled()
     expect(window.db.highlight.update).not.toHaveBeenCalled()
@@ -159,13 +162,46 @@ it('derives the PDF list for intelligence features from the one document store w
 })
 
 it('opens an existing entry when native reimport repairs its missing source without metadata loss', async () => {
-  const store = useDocumentStore(); await store.init()
-  store.documents = [document('Existing-ID')]
-  vi.mocked(window.db.document.sourceUrl).mockResolvedValueOnce(null).mockResolvedValue('papermind-document://Existing-ID/source')
-  vi.mocked(window.db.document.selectAndImport).mockResolvedValue([imported('Existing-ID')])
+  const store = useDocumentStore()
+  await store.init()
+  const existing = { ...document('Existing-ID'), title: 'Edited title', tags: ['keep'] }
+  store.documents = [existing, document('unrelated')]
+  vi.mocked(window.db.document.selectAndImport).mockResolvedValue([{ success: true, outcome: 'repaired', document: existing }])
   expect(await useLibraryImportStore().enqueueNative('default')).toBe('Existing-ID')
   expect(ElMessageBox.confirm).not.toHaveBeenCalled()
-  expect(store.documents.map(row => row.id)).toEqual(['Existing-ID'])
+  expect(window.db.document.sourceUrl).not.toHaveBeenCalledWith('unrelated')
+  expect(store.documents).toEqual([existing, document('unrelated')])
+})
+it('offers to open only the duplicate when the same file is selected twice in one batch', async () => {
+  const store = useDocumentStore()
+  await store.init()
+  const row = document('new')
+  nativeRows.set(row.id, row)
+  vi.mocked(window.db.document.selectAndImport).mockResolvedValue([
+    { success: true, outcome: 'created', document: row },
+    { success: true, outcome: 'existing', document: row },
+  ])
+  const queue = useLibraryImportStore()
+  expect(await queue.enqueueNative('default')).toBe('')
+  expect(ElMessageBox.confirm).toHaveBeenCalledOnce()
+  expect(queue.items.map(item => item.status)).toEqual(['done', 'skipped'])
+  expect(store.documents).toEqual([row])
+})
+it('keeps a confirmed duplicate as the open target when the batch also repairs a missing source', async () => {
+  const store = useDocumentStore()
+  await store.init()
+  const existing = document('confirmed')
+  const missing = document('missing')
+  store.documents = [existing, missing]
+  vi.mocked(window.db.document.selectAndImport).mockResolvedValue([
+    { success: true, outcome: 'existing', document: existing },
+    { success: true, outcome: 'repaired', document: missing },
+  ])
+  vi.mocked(ElMessageBox.confirm).mockResolvedValueOnce('confirm' as Awaited<ReturnType<typeof ElMessageBox.confirm>>)
+  const queue = useLibraryImportStore()
+  expect(await queue.enqueueNative('default')).toBe(existing.id)
+  expect(ElMessageBox.confirm).toHaveBeenCalledOnce()
+  expect(queue.items.map(item => item.status)).toEqual(['done', 'done'])
 })
 it('rejects stale non-PDF conversation selections before persisting a message', async () => {
   const { useChatStore } = await import('../stores/chat')
@@ -190,7 +226,10 @@ it('does not resurrect a deleted later duplicate while an earlier confirmation w
     vi.mocked(window.db.document.list).mockResolvedValue([a, b])
     vi.mocked(window.db.document.get).mockImplementation(async id => native.get(id) ?? null)
     vi.mocked(window.db.document.remove).mockImplementation(async id => { native.delete(id) })
-    vi.mocked(window.db.document.selectAndImport).mockResolvedValue([{ success: true, document: a }, { success: true, document: b }])
+    vi.mocked(window.db.document.selectAndImport).mockResolvedValue([
+      { success: true, outcome: 'existing', document: a },
+      { success: true, outcome: 'existing', document: b },
+    ])
     const confirmation = deferred<Awaited<ReturnType<typeof ElMessageBox.confirm>>>()
     vi.mocked(ElMessageBox.confirm).mockReturnValueOnce(confirmation.promise)
     const store = useDocumentStore(); await store.init()
@@ -211,7 +250,7 @@ it('rejects a stale native read completing after document deletion', async () =>
   vi.mocked(window.db.document.list).mockResolvedValue([b])
   const read = deferred<LocalDocument | null>()
   vi.mocked(window.db.document.get).mockReturnValueOnce(read.promise).mockResolvedValue(null)
-  vi.mocked(window.db.document.selectAndImport).mockResolvedValue([{ success: true, document: b }])
+  vi.mocked(window.db.document.selectAndImport).mockResolvedValue([{ success: true, outcome: 'existing', document: b }])
   const store = useDocumentStore(); await store.init()
   const importing = useLibraryImportStore().enqueueNative('default')
   await flushPromises()
@@ -226,7 +265,7 @@ it('rechecks the confirmed duplicate before opening it', async () => {
   let exists = true
   vi.mocked(window.db.document.list).mockResolvedValue([a])
   vi.mocked(window.db.document.get).mockImplementation(async () => exists ? a : null)
-  vi.mocked(window.db.document.selectAndImport).mockResolvedValue([{ success: true, document: a }])
+  vi.mocked(window.db.document.selectAndImport).mockResolvedValue([{ success: true, outcome: 'existing', document: a }])
   const confirmation = deferred<Awaited<ReturnType<typeof ElMessageBox.confirm>>>()
   vi.mocked(ElMessageBox.confirm).mockReturnValueOnce(confirmation.promise)
   const store = useDocumentStore(); await store.init()

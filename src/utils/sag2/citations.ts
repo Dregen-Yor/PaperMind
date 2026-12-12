@@ -121,6 +121,7 @@ markdown.inline.ruler.before('text', 'citation_ranges', (state, silent) => {
 // Keep adjacent citation markers in one group, tolerating fullwidth brackets and Chinese/ASCII separators.
 const CITATION_UNIT = '(?:\\[|【)[ \\t]*[Ss]\\d+(?:[ \\t]*[,，、;；][ \\t]*[Ss]\\d+)*[ \\t]*(?:\\]|】)'
 const CITATION_GROUP = new RegExp(`${CITATION_UNIT}(?:[ \\t]*${CITATION_UNIT})*`, 'g')
+const CITATIONS_ONLY = new RegExp(`^(?:\\s*${CITATION_UNIT})+\\s*$`)
 const BARE_SOURCE = /<paper-source(?::|&#0*58;|&#x0*3a;)[^\s<>]*>|paper-source(?::|&#0*58;|&#x0*3a;)[^\s<>()\[\]`]*/gi
 const SOURCE_REF_DEF = /^[ \t]{0,3}\[[^\]]+\]:[ \t]*<?paper-source(?::|&#0*58;|&#x0*3a;)[^\r\n]*/gim
 
@@ -166,4 +167,22 @@ export function materializeSentenceCitations(
   const result = rewriteMarkdown(text, previous.length, prose => prose.replace(SOURCE_REF_DEF, '').replace(BARE_SOURCE, '').replace(CITATION_GROUP, linkFor))
   // Removing an ID can join text that Markdown then recognizes as a link.
   return rewriteMarkdown(result, previous.length, prose => prose.replace(SOURCE_REF_DEF, '').replace(BARE_SOURCE, ''), trustedLinks)
+}
+
+/** 预览可以暂时为空。流结束时只校验本次生成的内容，续写前的正文不计入。 */
+export function renderAnswer(
+  answer: string,
+  citations: ReadonlyMap<string, SentenceCitation> | undefined,
+  phase: 'streaming' | 'final',
+  previous = '',
+): string {
+  if (citations) {
+    const content = materializeSentenceCitations(answer, citations, previous)
+    if (content.slice(previous.length).trim()) return content
+  } else if (answer.trim() && !CITATIONS_ONLY.test(answer)) {
+    // 没有编号证据时保留普通文本中的字面编号，但孤立的引用编号无法指向任何来源。
+    return previous + answer
+  }
+  if (phase === 'streaming') return previous
+  throw new Error('模型未返回有效回答，请重试。')
 }

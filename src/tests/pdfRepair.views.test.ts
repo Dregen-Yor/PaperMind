@@ -9,10 +9,6 @@ import DocumentReaderView from '../views/DocumentReaderView.vue'
 import LibraryView from '../views/LibraryView.vue'
 import { ElMessageBox } from 'element-plus'
 
-vi.mock('../utils/pdfUtils', () => ({ parsePdfMeta: vi.fn(async () => ({
-  title: 'Imported title', authors: ['New author'], abstract: '', year: 0,
-  fileData: 'JVBERi0xLjcKb3JpZ2luYWw=', fileHash: 'a'.repeat(64),
-})) }))
 vi.mock('element-plus', () => ({ ElMessageBox: { confirm: vi.fn().mockResolvedValue(undefined) }, ElMessage: { success: vi.fn() } }))
 
 const savedDocument: LocalDocument = { id: 'a', knowledgeBaseId: 'default', type: 'pdf', title: 'Edited title', creators: [], description: '', year: 2026, tags: ['keep'], status: 'done', sourceName: 'original.pdf', sourceHash: 'a'.repeat(64), sourceSize: 20, addedAt: 1, updatedAt: 1 }
@@ -24,7 +20,10 @@ beforeEach(() => {
   repaired = false
   vi.mocked(window.db.document.sourceUrl).mockImplementation(async () => repaired ? 'papermind-document://a/source' : null)
   vi.mocked(window.db.document.get).mockImplementation(async id => ({ ...savedDocument, id }))
-  vi.mocked(window.db.document.selectAndImport).mockImplementation(async () => { repaired = true; return [{ success: true, document: savedDocument }] })
+  vi.mocked(window.db.document.selectAndImport).mockImplementation(async () => {
+    repaired = true
+    return [{ success: true, outcome: 'repaired', document: savedDocument }]
+  })
 })
 afterEach(() => { wrapper?.unmount(); wrapper = undefined })
 
@@ -61,6 +60,7 @@ describe('missing PDF repair entry points', () => {
 
   it('keeps the regular duplicate open-or-skip choice when the PDF is available', async () => {
     await mountView(LibraryView)
+    vi.mocked(window.db.document.selectAndImport).mockResolvedValueOnce([{ success: true, outcome: 'existing', document: savedDocument }])
     vi.mocked(window.db.document.sourceUrl).mockResolvedValue('papermind-document://a/source')
     vi.mocked(ElMessageBox.confirm).mockRejectedValueOnce('cancel')
     await (wrapper!.vm as any).triggerUpload(); await flushPromises()

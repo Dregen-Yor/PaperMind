@@ -1,23 +1,9 @@
 <template>
   <div class="pdf-viewer" ref="containerRef">
-    <div v-if="!managed" class="pdf-toolbar">
-      <div class="tb-group">
-        <el-button size="small" text @click="prevPage" :disabled="currentPage <= 1" aria-label="上一页" title="上一页">
-          <el-icon><ArrowUp /></el-icon>
-        </el-button>
-        <span class="page-indicator"><input class="page-current page-input" v-model="pageInput" type="text" inputmode="numeric" aria-label="跳转到页码" :aria-invalid="!!pageInputError" :disabled="!totalPages" @keydown.enter.prevent="submitPage" @blur="resetPageInput" /><span class="page-total"> / {{ totalPages }} 页</span></span>
-        <el-button size="small" text @click="nextPage" :disabled="currentPage >= totalPages" aria-label="下一页" title="下一页">
-          <el-icon><ArrowDown /></el-icon>
-        </el-button>
-      </div>
-      <div class="tb-group">
-        <el-button size="small" text @click="zoomOut" :disabled="scale <= 0.1" aria-label="缩小论文" title="缩小"><el-icon><ZoomOut /></el-icon></el-button>
-        <button type="button" class="zoom-indicator fit-button" @click="fitToWidth" aria-label="适合宽度" title="点击适合宽度">{{ Math.round(scale * 100) }}%</button>
-        <el-button size="small" text @click="zoomIn" aria-label="放大论文" title="放大"><el-icon><ZoomIn /></el-icon></el-button>
-      </div>
+    <div v-if="evidenceNotice" class="evidence-notice" role="status">
+      <span>{{ evidenceNotice }}</span>
+      <button type="button" class="feedback-close" aria-label="关闭引用提示" @click="evidenceNotice = ''">×</button>
     </div>
-
-    <div v-if="pageInputError" class="page-input-error" role="alert">{{ pageInputError }}</div>
 
     <div class="pdf-scroll" ref="scrollRef" tabindex="0" aria-label="可滚动的 PDF 原文">
       <div class="pdf-pages" ref="pagesRef" />
@@ -48,18 +34,19 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, computed, nextTick, watch } from 'vue'
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs'
-import { ArrowUp, ArrowDown, ZoomIn, ZoomOut, ChatLineSquare, EditPen, Delete } from '@element-plus/icons-vue'
+import { ChatLineSquare, EditPen, Delete } from '@element-plus/icons-vue'
 import { useHighlightStore } from '../stores/highlight'
-import type { Highlight } from '../types/document'
+import type { DocumentPosition, DocumentSelection, Highlight } from '../types/document'
 import { mergeSegments, type HighlightSegment } from '../utils/highlightMerge'
 import { getHighlightRects, getTextNodes, type HighlightRect } from '../utils/pdfHighlight'
-import { readReadingPosition, saveReadingPosition, type ReadingPosition } from '../utils/readingPosition'
 import { findEvidenceRanges } from '../utils/pdfEvidence'
 import { validEvidenceRegion, type SourceRef } from '../utils/sourceRef'
-import type { DocumentLocation, DocumentPosition, DocumentSelection } from '../types/document'
 import type { DocumentOutlineItem, DocumentSearchResult } from '../composables/useDocumentReader'
 
-const props = defineProps<{ src: string; documentId: string; managed?: boolean }>()
+const props = defineProps<{
+  src: string
+  documentId: string
+}>()
 const highlightStore = useHighlightStore()
 const emit = defineEmits<{
   'select-text': [text: string]
@@ -73,9 +60,6 @@ const scrollRef = ref<HTMLElement>()
 const pagesRef = ref<HTMLElement>()
 const popupRef = ref<HTMLElement>()
 const currentPage = ref(1)
-const pageInput = ref('1')
-const pageInputError = ref('')
-watch(currentPage, page => { pageInput.value = String(page); pageInputError.value = '' })
 const totalPages = ref(0)
 const scale = ref(1)
 let fitOnNextRender = true
@@ -110,7 +94,6 @@ let loadingTask: any = null
 interface PageLayout { num: number; top: number; height: number; div: HTMLElement }
 let pageLayouts: PageLayout[] = []
 let layoutReady = false
-let loadedDocumentId = ''
 let positionTimer: ReturnType<typeof setTimeout> | undefined
 let navigationVersion = 0
 let pageQueue: number[] = []
@@ -129,11 +112,16 @@ const undoHighlight = ref<Highlight | null>(null)
 const highlightBusy = ref(false)
 const highlightError = ref('')
 const hitRegions = new Map<number, Array<{ id: string; rects: HighlightRect[] }>>()
+let noteFocus: {
+  id: string
+  timer: ReturnType<typeof setTimeout>
+} | undefined
 let undoTimer: ReturnType<typeof setTimeout> | undefined
 let documentGeneration = 0
 let popupGeneration = 0
 let pointerStart: { x: number; y: number; moved: boolean } | null = null
 let activeEvidence: SourceRef | null = null
+const evidenceNotice = ref('')
 
 const highlightSegments = computed<HighlightSegment[]>(() => highlights.value.map(h => ({ page: h.pageNum, start: h.startOffset, end: h.endOffset })))
 
@@ -190,10 +178,34 @@ function repaintHighlights(page: number) {
   if (pageDiv?.querySelector('.text-layer span')) restorePageHighlights(pageDiv, page)
 }
 
-function paintEvidence(pageDiv: HTMLElement, source: SourceRef): HTMLElement | null {
+function clearNoteFocus() {
+  if (!noteFocus) return
+  clearTimeout(noteFocus.timer)
+  noteFocus = undefined
+  pagesRef.value?.querySelectorAll('.pdf-note-focus').forEach(frame => frame.remove())
+}
+
+function clearNavigationMarks() {
+  clearNoteFocus()
+  activeEvidence = null
+  evidenceNotice.value = ''
+  pagesRef.value?.querySelectorAll('.pdf-evidence-layer').forEach(layer => layer.replaceChildren())
+}
+
+function readTextLayer(layer: HTMLElement) {
+  const boundaries: number[] = []
+  let text = ''
+  for (const node of getTextNodes(layer)) {
+    text += node.data
+    boundaries.push(text.length)
+  }
+  return { text, boundaries }
+}
+
+function paintEvidence(pageDiv: HTMLElement, source: SourceRef): 'matched' | 'ambiguous' | 'missing' {
   const layer = pageDiv.querySelector<HTMLElement>('.pdf-evidence-layer')
   const textLayer = pageDiv.querySelector<HTMLElement>('.text-layer')
-  if (!layer) return null
+  if (!layer) return 'missing'
   layer.replaceChildren()
   const width = parseFloat(pageDiv.style.width)
   const height = parseFloat(pageDiv.style.height)
@@ -202,24 +214,34 @@ function paintEvidence(pageDiv: HTMLElement, source: SourceRef): HTMLElement | n
     left: region.x * width, top: region.y * height,
     width: region.width * width, height: region.height * height,
   } : undefined
+  let ambiguous = false
   if (source.quote && textLayer) {
-    const nodes = getTextNodes(textLayer)
-    const boundaries: number[] = []
-    let offset = 0
-    for (const node of nodes) { offset += node.length; boundaries.push(offset) }
-    const text = nodes.map(node => node.data).join('')
-    const matches = findEvidenceRanges(text, source.quote, boundaries)
-      .map(range => getHighlightRects(textLayer, range.start, range.end, pageDiv.getBoundingClientRect()))
-      .filter(rects => rects.length > 0 && (!regionRect || rects.every(rect => {
+    const { text, boundaries } = readTextLayer(textLayer)
+    const pageRect = pageDiv.getBoundingClientRect()
+    const ranges = findEvidenceRanges(text, source.quote, boundaries, regionRect && (({ start, end }) => {
+      const rects = getHighlightRects(textLayer, start, end, pageRect)
+      return rects.length > 0 && rects.every(rect => {
         const centerX = rect.left + rect.width / 2
         const centerY = rect.top + rect.height / 2
         return centerX >= regionRect.left - 8 && centerX <= regionRect.left + regionRect.width + 8
           && centerY >= regionRect.top - 8 && centerY <= regionRect.top + regionRect.height + 8
-      })))
-    if (matches.length === 1 || (!regionRect && matches.length)) drawRects(layer, matches[0], 'pdf-evidence-outline')
+      })
+    }))
+    if (ranges.length === 1) {
+      const { start, end } = ranges[0]
+      const rects = getHighlightRects(textLayer, start, end, pageRect)
+      if (rects.length) {
+        drawRects(layer, rects, 'pdf-evidence-outline')
+        return 'matched'
+      }
+    }
+    ambiguous = ranges.length > 1
   }
-  if (!layer.childElementCount && regionRect) drawRects(layer, [regionRect], 'pdf-evidence-outline')
-  return layer.firstElementChild as HTMLElement | null
+  if (regionRect) {
+    drawRects(layer, [regionRect], 'pdf-evidence-outline')
+    if (!source.quote) return 'matched'
+  }
+  return ambiguous ? 'ambiguous' : 'missing'
 }
 
 async function renderPdf() {
@@ -234,7 +256,6 @@ async function renderPdf() {
   renderingPages.clear()
   if (!pagesRef.value) return
   const anchor = capturePosition()
-  const preservePosition = pageLayouts.length > 0
   layoutReady = false
   pageLayouts = []
   pagesRef.value.innerHTML = ''
@@ -266,14 +287,13 @@ async function renderPdf() {
     pageLayouts.push({ num: n, top, height: viewport.height, div: pageDiv })
     top += viewport.height + PAGE_GAP
     // Start the first visible page while dimensions for later pages load.
-    if (n === 1 && !preservePosition) queuePage(1, true)
+    if (n === 1 && !anchor) queuePage(1, true)
   }
   layoutReady = true
-  const position = preservePosition ? anchor : props.managed ? null : readReadingPosition(loadedDocumentId, totalPages.value)
-  if (position && scrollRef.value) {
-    const layout = pageLayouts[position.page - 1]
+  if (anchor && scrollRef.value) {
+    const layout = pageLayouts[anchor.page - 1]
     if (layout) {
-      scrollRef.value.scrollTop = layout.top + layout.height * position.offset
+      scrollRef.value.scrollTop = layout.top + layout.height * anchor.offset
       currentPage.value = layout.num
     }
   }
@@ -385,14 +405,19 @@ async function renderPage(num: number, generation: number) {
   finally { activeRenderTasks.delete(task) }
   if (generation !== renderGeneration) return
 
-  const textContent = await page.getTextContent()
-  if (generation !== renderGeneration) return
-  const textLayer = new pdfjsLib.TextLayer({
-    textContentSource: textContent,
-    container: textLayerDiv,
-    viewport,
-  })
-  await textLayer.render()
+  try {
+    const textContent = await page.getTextContent()
+    if (generation !== renderGeneration) return
+    const textLayer = new pdfjsLib.TextLayer({
+      textContentSource: textContent,
+      container: textLayerDiv,
+      viewport,
+    })
+    await textLayer.render()
+  } catch {
+    // Keep the rendered canvas usable and avoid adding another one on every scroll.
+    textLayerDiv.replaceChildren()
+  }
   if (generation !== renderGeneration) return
 
   restorePageHighlights(pageDiv, num)
@@ -400,21 +425,17 @@ async function renderPage(num: number, generation: number) {
   if (activeEvidence?.startPage === num - 1) paintEvidence(pageDiv, activeEvidence)
 }
 
-function capturePosition(): ReadingPosition | null {
+function capturePosition() {
   if (!scrollRef.value || !pageLayouts.length) return null
   const top = scrollRef.value.scrollTop
   const layout = [...pageLayouts].reverse().find(page => page.top <= top) ?? pageLayouts[0]!
   return { page: layout.num, offset: Math.max(0, Math.min(1, (top - layout.top) / layout.height)) }
 }
 
-function persistPosition() {
+function notifyPositionChange() {
   if (positionTimer !== undefined) clearTimeout(positionTimer)
   positionTimer = undefined
-  const position = layoutReady ? capturePosition() : null
-  if (loadedDocumentId && position) {
-    if (props.managed) emit('position-change')
-    else saveReadingPosition(loadedDocumentId, position)
-  }
+  if (layoutReady && pageLayouts.length) emit('position-change')
 }
 
 function onScroll() {
@@ -426,25 +447,9 @@ function onScroll() {
     if (page.top <= center) currentPage.value = page.num
   }
   if (positionTimer !== undefined) clearTimeout(positionTimer)
-  positionTimer = setTimeout(persistPosition, 200)
+  positionTimer = setTimeout(notifyPositionChange, 200)
   scheduleNearbyPages()
   trimDistantPages()
-}
-
-function resetPageInput() {
-  pageInput.value = String(currentPage.value)
-  pageInputError.value = ''
-}
-
-function submitPage() {
-  const value = pageInput.value.trim()
-  const page = Number(value)
-  if (!/^\d+$/.test(value) || !Number.isSafeInteger(page) || page < 1 || page > totalPages.value) {
-    pageInputError.value = `请输入 1–${totalPages.value} 之间的整数页码`
-    return
-  }
-  pageInputError.value = ''
-  void scrollToPage(page)
 }
 
 async function scrollToPage(num: number, offset: number | { flash?: boolean; y?: number } = 0) {
@@ -453,6 +458,7 @@ async function scrollToPage(num: number, offset: number | { flash?: boolean; y?:
   const requestedY = typeof offset === 'number' ? offset : offset.y ?? 0
   const y = Number.isFinite(requestedY) ? Math.min(1, Math.max(0, requestedY)) : 0
   if (!Number.isSafeInteger(num) || num < 1) return
+  clearNavigationMarks()
   const generation = documentGeneration
   const navigation = ++navigationVersion
   const flash = opts.flash ?? true
@@ -466,10 +472,9 @@ async function scrollToPage(num: number, offset: number | { flash?: boolean; y?:
   const layout = pageLayouts[num - 1]
   if (!layout || !scrollRef.value) return
   currentPage.value = num
-  pageInput.value = String(num)
   queuePage(num, true)
   scrollRef.value.scrollTop = layout.top + layout.height * y
-  persistPosition()
+  notifyPositionChange()
   scheduleNearbyPages()
   trimDistantPages()
   if (flash) {
@@ -480,47 +485,83 @@ async function scrollToPage(num: number, offset: number | { flash?: boolean; y?:
     }, 1400)
     flashTimers.add(timer)
   }
+  return { page: num, navigation, generation }
+}
+
+async function scrollToRenderedPage(requestedPage: number, targetName: string, focus: (pageDiv: HTMLElement) => void) {
+  const target = await scrollToPage(requestedPage, { flash: false })
+  if (!target) return
+  const { page, generation, navigation } = target
+  const current = () => !disposed && generation === documentGeneration && navigation === navigationVersion
+  const deadline = Date.now() + 5000
+  while (current() && pageLayouts[page - 1]?.div.dataset.rendered !== 'true' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 60))
+  }
+  if (!current()) return
+  const pageDiv = pageLayouts[page - 1]?.div
+  if (pageDiv?.dataset.rendered !== 'true' || page !== requestedPage) {
+    evidenceNotice.value = `已定位到第 ${page} 页，未能定位${targetName}`
+    return
+  }
+  focus(pageDiv)
 }
 
 async function scrollToEvidence(source: SourceRef) {
   if (source.documentId !== props.documentId || source.startPage === undefined) return
-  const generation = documentGeneration
-  const page = Math.min(source.startPage + 1, totalPages.value || source.startPage + 1)
-  activeEvidence = source.region || source.quote ? source : null
-  pagesRef.value?.querySelectorAll('.pdf-evidence-layer').forEach(layer => layer.replaceChildren())
-  if (!activeEvidence) {
+  const page = source.startPage + 1
+  if (!source.region && !source.quote) {
     await scrollToPage(page)
     return
   }
-  await scrollToPage(page, { flash: false })
-  if (generation !== documentGeneration || disposed) return
-  const navigation = navigationVersion
-  const deadline = Date.now() + 5000
-  let pageDiv = pagesRef.value?.querySelector<HTMLElement>(`[data-page="${page}"][data-rendered="true"]`)
-  while (!pageDiv && Date.now() < deadline) {
-    if (generation !== documentGeneration || navigation !== navigationVersion || disposed) return
-    await new Promise(resolve => setTimeout(resolve, 60))
-    pageDiv = pagesRef.value?.querySelector<HTMLElement>(`[data-page="${page}"][data-rendered="true"]`)
-  }
-  if (!pageDiv || activeEvidence !== source || generation !== documentGeneration || navigation !== navigationVersion || disposed) return
-  paintEvidence(pageDiv, source)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  await scrollToRenderedPage(page, '引用内容', pageDiv => {
+    const result = paintEvidence(pageDiv, source)
+    const frame = pageDiv.querySelector<HTMLElement>('.pdf-evidence-outline')
+    if (frame) {
+      activeEvidence = source
+      frame.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+    if (result !== 'matched') {
+      const reason = result === 'ambiguous' ? '未能唯一定位原句' : source.quote ? '未能精确匹配原句' : '未能定位引用区域'
+      evidenceNotice.value = `已定位到第 ${page} 页，${reason}`
+    }
+  })
 }
 
-function prevPage() { if (currentPage.value > 1) scrollToPage(--currentPage.value) }
-function nextPage() { if (currentPage.value < totalPages.value) scrollToPage(++currentPage.value) }
+function scrollToHighlight(page: number, id: string) {
+  return scrollToRenderedPage(page, '高亮', pageDiv => {
+    const mark = highlights.value.find(h => h.id === id && h.pageNum === page)
+    if (!mark) return
+    // A hidden mobile content pane can yield empty rectangles until it is shown again.
+    const savedRects = () => hitRegions.get(page)?.find(region => region.id === id)?.rects
+    let rects = savedRects()
+    if (!rects?.length) {
+      restorePageHighlights(pageDiv, page)
+      rects = savedRects()
+    }
+    if (!rects?.length && mark.text) {
+      // Older libraries can contain notes without offsets. Never guess between repeated quotes.
+      const layer = pageDiv.querySelector<HTMLElement>('.text-layer')!
+      const { text, boundaries } = readTextLayer(layer)
+      const matches = findEvidenceRanges(text, mark.text, boundaries)
+      if (matches.length === 1) {
+        rects = getHighlightRects(layer, matches[0].start, matches[0].end, pageDiv.getBoundingClientRect())
+      }
+    }
+    if (!rects?.length) {
+      evidenceNotice.value = `已定位到第 ${page} 页，未能定位高亮`
+      return
+    }
+    // Scrolling closes the selection popup, so the navigation outline has its own lifetime.
+    drawRects(pageDiv, rects, 'pdf-note-focus')
+    noteFocus = { id, timer: setTimeout(clearNoteFocus, 2000) }
+    pageDiv.querySelector<HTMLElement>('.pdf-note-focus')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  })
+}
+
 async function fitToWidth() {
   fitMode = true
   fitOnNextRender = true
   await renderPdf()
-}
-
-function zoomIn() { fitMode = false; scale.value = Math.min(scale.value + 0.2, 3); renderPdf() }
-function zoomOut() {
-  const nextScale = Math.max(scale.value - 0.2, 0.1)
-  if (nextScale >= scale.value) return
-  fitMode = false
-  scale.value = nextScale
-  renderPdf()
 }
 
 function closePopup() {
@@ -627,7 +668,9 @@ function dismissFeedback() {
 
 async function cancelHighlight() {
   if (!activeHighlight.value || highlightBusy.value) return
-  const snapshot = { ...activeHighlight.value }
+  const mark = highlights.value.find(h => h.id === activeHighlight.value?.id)
+  if (!mark) return
+  const snapshot = { ...mark, note: highlightStore.noteDrafts.get(mark.id)?.text ?? mark.note }
   const generation = documentGeneration
   highlightBusy.value = true
   highlightError.value = ''
@@ -672,36 +715,37 @@ async function highlightSelection() {
   if (!selectedRange || highlightBusy.value) return
   const generation = documentGeneration
   const documentId = props.documentId
-  const text = selectedText.value
   const pages = Array.from(pagesRef.value?.querySelectorAll<HTMLElement>('.pdf-page') ?? [])
-  const additions: HighlightSegment[] = []
+  const additions: Array<HighlightSegment & { text: string }> = []
   for (const pageDiv of pages) {
     const textLayer = pageDiv.querySelector<HTMLElement>('.text-layer')
     if (!textLayer || !selectedRange.intersectsNode(textLayer)) continue
 
-    const candidates: HighlightSegment[] = []
-    const nodes = getTextNodes(textLayer)
-    let offset = 0
-    for (const node of nodes) {
-      const length = node.data.length
+    // Use the same page-local UTF-16 offsets as getHighlightRects, including spaces between runs.
+    const page = Number(pageDiv.dataset.page)
+    let pageText = ''
+    const lineEnds: number[] = []
+    let start: number | undefined
+    let end = 0
+    for (const node of getTextNodes(textLayer)) {
       if (selectedRange.intersectsNode(node)) {
-        let localStart = node === selectedRange.startContainer ? selectedRange.startOffset : 0
-        let localEnd = node === selectedRange.endContainer ? selectedRange.endOffset : length
-        while (localStart < localEnd && /\s/.test(node.data[localStart])) localStart++
-        while (localEnd > localStart && /\s/.test(node.data[localEnd - 1])) localEnd--
-        if (localEnd > localStart) {
-          candidates.push({
-            page: Number(pageDiv.dataset.page),
-            start: offset + localStart,
-            end: offset + localEnd,
-          })
-        }
+        start ??= pageText.length + (node === selectedRange.startContainer ? selectedRange.startOffset : 0)
+        end = pageText.length + (node === selectedRange.endContainer ? selectedRange.endOffset : node.length)
       }
-      offset += length
+      pageText += node.data
+      // PDF.js emits a br after a line. It separates words but consumes no text offset.
+      if (node.parentElement?.nextElementSibling?.tagName === 'BR') lineEnds.push(pageText.length)
     }
-
-    for (const candidate of mergeSegments(candidates)) {
-      additions.push(...subtractExisting(candidate))
+    if (start === undefined || end <= start) continue
+    for (const part of subtractExisting({ page, start, end })) {
+      const slice = pageText.slice(part.start, part.end)
+      const trimmed = slice.trim()
+      if (!trimmed) continue
+      const from = part.start + slice.indexOf(trimmed)
+      const to = from + trimmed.length
+      const cuts = [from, ...lineEnds.filter(offset => offset > from && offset < to), to]
+      const text = cuts.slice(1).map((cut, i) => pageText.slice(cuts[i], cut)).join('\n')
+      additions.push({ page, start: from, end: to, text })
     }
   }
 
@@ -714,7 +758,7 @@ async function highlightSelection() {
       if (generation !== documentGeneration) return
       await highlightStore.addHighlight({
         documentId,
-        text,
+        text: segment.text,
         pageNum: segment.page,
         color: '#ffe66a',
         note: '',
@@ -733,8 +777,7 @@ async function highlightSelection() {
 
 async function loadDocument() {
   if (disposed) return
-  persistPosition()
-  loadedDocumentId = props.documentId
+  notifyPositionChange()
   layoutReady = false
   const generation = ++documentGeneration
   renderGeneration++
@@ -750,15 +793,13 @@ async function loadDocument() {
   queuedPages.clear()
   pagesRef.value?.replaceChildren()
   currentPage.value = 1
-  pageInput.value = '1'
-  pageInputError.value = ''
   totalPages.value = 0
   if (scrollRef.value) scrollRef.value.scrollTop = 0
   closePopup()
   dismissFeedback()
   highlightBusy.value = true
   hitRegions.clear()
-  activeEvidence = null
+  clearNavigationMarks()
   fitOnNextRender = fitMode
   try {
     await highlightStore.loadHighlights(props.documentId)
@@ -778,22 +819,27 @@ async function loadDocument() {
     await renderPdf()
   } catch (error) {
     if (generation === documentGeneration) {
-      if (props.managed) throw { code: 'CORRUPT_DOCUMENT' }
-      highlightError.value = `打开 PDF 失败：${error instanceof Error ? error.message : String(error)}`
+      const code = typeof error === 'object' && error !== null && 'name' in error && error.name === 'PasswordException'
+        ? 'PDF_PASSWORD_PROTECTED' : 'CORRUPT_DOCUMENT'
+      throw { code }
     }
   }
 }
 
 watch(highlights, (rows, previous) => {
+  // Autosaving a note must not remeasure every visible mark or erase geometry in a hidden pane.
+  if (rows.length === previous.length && rows.every((row, index) => {
+    const old = previous[index]
+    return row.id === old.id && row.pageNum === old.pageNum && row.createdAt === old.createdAt
+      && row.startOffset === old.startOffset && row.endOffset === old.endOffset
+  })) return
   const pages = new Set([...previous, ...rows].map(h => h.pageNum))
   for (const page of pages) repaintHighlights(page)
   if (activeHighlight.value && !rows.some(h => h.id === activeHighlight.value?.id)) closePopup()
+  if (noteFocus && !rows.some(h => h.id === noteFocus?.id)) clearNoteFocus()
 })
 
-watch(() => [props.src, props.documentId], () => { if (!props.managed) void loadDocument() })
-
 onMounted(() => {
-  if (!props.managed) void loadDocument()
   if (containerRef.value) {
     lastFitWidth = containerRef.value.clientWidth
     resizeObserver.observe(containerRef.value)
@@ -808,11 +854,11 @@ onMounted(() => {
 
 function dispose(): Promise<void> {
   if (disposal) return disposal
-  persistPosition()
+  notifyPositionChange()
   disposed = true
   layoutReady = false
   navigationVersion++
-  activeEvidence = null
+  clearNavigationMarks()
   closePopup()
   documentGeneration++
   renderGeneration++
@@ -861,13 +907,6 @@ function getSelection(): DocumentSelection | null {
     ?? Number(selectedRange?.startContainer.parentElement?.closest('[data-page]')?.getAttribute('data-page'))
   return { text, location: { position: { mode: 'page', page: page || currentPage.value } } }
 }
-async function navigate(location: DocumentLocation) {
-  if (location.position.mode !== 'page') return
-  if (location.quote || location.region) {
-    await scrollToEvidence({ label: `p${location.position.page}`, documentId: props.documentId,
-      startPage: location.position.page - 1, quote: location.quote, region: location.region })
-  } else await restorePosition(location.position)
-}
 async function setZoom(value: number) {
   if (disposed || !Number.isFinite(value)) return
   fitMode = false
@@ -896,49 +935,41 @@ async function getOutline(): Promise<DocumentOutlineItem[]> {
   await visit(items, 1)
   return generation === documentGeneration && !disposed ? result : []
 }
-async function search(query: string): Promise<DocumentSearchResult[]> {
+async function search(query: string, onIncomplete?: (skippedPages: number) => void): Promise<DocumentSearchResult[]> {
   const generation = documentGeneration
   const document = pdfDoc
   const text = query.trim()
   if (!document || disposed || !text) return []
   const results: DocumentSearchResult[] = []
+  let skippedPages = 0
   for (let page = 1; page <= document.numPages; page++) {
     if (generation !== documentGeneration || disposed) return []
-    const content = await (await document.getPage(page)).getTextContent()
+    let fullText: string
+    try {
+      const content = await (await document.getPage(page)).getTextContent()
+      fullText = content.items.map((item: { str?: string }) => item.str ?? '').join(' ')
+    } catch {
+      skippedPages++
+      continue
+    }
     if (generation !== documentGeneration || disposed) return []
-    const fullText = content.items.map((item: { str?: string }) => item.str ?? '').join(' ')
     const start = fullText.toLocaleLowerCase().indexOf(text.toLocaleLowerCase())
     if (start >= 0) results.push({ id: `pdf-search-${page}`, text: fullText.slice(Math.max(0, start - 60), start + text.length + 100),
       location: { position: { mode: 'page', page }, quote: text } })
   }
+  if (generation !== documentGeneration || disposed) return []
+  if (skippedPages) onIncomplete?.(skippedPages)
   return results
 }
 
-defineExpose({ loadDocument, dispose, scrollToPage, scrollToEvidence, search, getOutline, getPosition,
-  restorePosition, getSelection, navigate, setZoom, fitToWidth, pageState, getPageCount: () => totalPages.value })
+defineExpose({
+  loadDocument, dispose, scrollToPage, scrollToEvidence, scrollToHighlight, search, getOutline, getPosition,
+  restorePosition, getSelection, setZoom, fitToWidth, pageState, getPageCount: () => totalPages.value,
+})
 </script>
 
 <style scoped>
 .pdf-viewer { display: flex; flex-direction: column; height: 100%; position: relative; background: var(--bg-reader); }
-
-.pdf-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 18px;
-  min-height: 51px;
-  background: var(--bg-base);
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-}
-.tb-group { display: flex; align-items: center; gap: 4px; }
-.page-indicator, .zoom-indicator {
-  font-size: 12px;
-  color: var(--text-secondary);
-  min-width: 50px;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-}
 
 .pdf-scroll {
   flex: 1;
@@ -952,13 +983,17 @@ defineExpose({ loadDocument, dispose, scrollToPage, scrollToEvidence, search, ge
 }
 
 .pdf-pages { display: flex; flex-direction: column; align-items: center; gap: 22px; width: max-content; min-width: 100%; margin: 0 auto; }
-.page-input { width: 38px; min-width: 0; padding: 3px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-base); font: inherit; text-align: center; }
-.page-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.page-input-error { padding: 5px 18px; color: var(--danger); font-size: 12px; }
-.page-current { color: var(--text-primary); }
-.page-total { color: var(--text-muted); }
-.fit-button { padding: 5px; background: transparent; border: 1px solid transparent; border-radius: 4px; cursor: pointer; }
-.fit-button:hover { background: var(--bg-hover); border-color: var(--border); }
+.evidence-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 14px 4px 18px;
+  background: var(--bg-base);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
 
 :deep(.pdf-page) {
   position: relative;
@@ -1028,18 +1063,16 @@ defineExpose({ loadDocument, dispose, scrollToPage, scrollToEvidence, search, ge
 :deep(.pdf-evidence-layer) {
   position: absolute;
   inset: 0;
-  z-index: 4;
+  z-index: 1;
   pointer-events: none;
+  mix-blend-mode: multiply;
 }
 :deep(.pdf-evidence-outline) {
   position: absolute;
-  box-sizing: border-box;
-  border: 2px solid #d4a42e;
-  border-radius: 3px;
-  background: rgb(245 205 105 / 19%);
-  box-shadow: 0 0 0 2px rgb(255 247 220 / 80%);
+  background: #fff3b8;
 }
-:deep(.pdf-highlight-focus) {
+:deep(.pdf-highlight-focus),
+:deep(.pdf-note-focus) {
   position: absolute;
   z-index: 3;
   pointer-events: none;
@@ -1100,7 +1133,6 @@ defineExpose({ loadDocument, dispose, scrollToPage, scrollToEvidence, search, ge
 .undo-btn:hover { text-decoration: underline; }
 .feedback-close { color: var(--text-muted); font-size: 18px; line-height: 1; }
 @media (max-width: 520px) {
-  .pdf-toolbar { padding-left: 12px; padding-right: 12px; }
   .pdf-scroll { padding: 18px 24px; }
 }
 </style>

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessage } from 'element-plus'
 import SettingsView from '../views/SettingsView.vue'
 import { useChatStore } from '../stores/chat'
 
@@ -75,10 +75,11 @@ describe('profile quick setup dialog', () => {
     wrapper.unmount()
   })
 
-  it('获取模型列表后切换为下拉选择，选中即填入并随保存持久化', async () => {
+  it('从模型列表选择并保存首个可用配置后，自动启用为默认对话模型', async () => {
     const wrapper = await mountSettings()
     await openDialog(wrapper)
     expect(wrapper.find('[data-test="model-input"]').exists()).toBe(true)
+    await wrapper.get('.profile-form input[type="password"]').setValue('test-key')
 
     global.fetch = vi.fn().mockResolvedValue(jsonResponse(200, { data: [{ id: 'gpt-4o' }, { id: 'gpt-4o-mini' }] }))
     await wrapper.get('[data-test="fetch-models"]').trigger('click')
@@ -103,7 +104,35 @@ describe('profile quick setup dialog', () => {
 
     expect(window.db.settings.set).toHaveBeenCalledWith('llm_profiles',
       expect.arrayContaining([expect.objectContaining({ name: '快速配置', model: 'gpt-4o-mini' })]))
+    const store = useChatStore()
+    expect(store.chatProfile.name).toBe('快速配置')
+    expect(window.db.settings.set).toHaveBeenCalledWith('llm_profile_chat', store.chatProfile.id)
+    expect(wrapper.get('.profile-row.is-chat .profile-name').text()).toBe('快速配置')
+    const chatSelect = wrapper.findAllComponents({ name: 'ElSelect' })
+      .find(select => select.props('ariaLabel') === '默认对话模型')
+    expect(chatSelect?.props('modelValue')).toBe(store.chatProfile.id)
     wrapper.unmount()
+  })
+
+  it('配置已保存但自动切换失败时提示手动选择，避免重复添加', async () => {
+    const wrapper = await mountSettings()
+    const warning = vi.spyOn(ElMessage, 'warning').mockImplementation(() => ({ close: () => {} }))
+    try {
+      await openDialog(wrapper)
+      await wrapper.get('.profile-form input[placeholder*="GPT-4o 精读"]').setValue('快速配置')
+      await wrapper.get('input[data-test="model-input"]').setValue('vision-model')
+      await wrapper.get('.profile-form input[type="password"]').setValue('test-key')
+      vi.mocked(window.db.settings.set).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('写入失败'))
+      await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+      await flushPromises()
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining('手动选择'))
+      expect(wrapper.findComponent({ name: 'ElDialog' }).props('modelValue')).toBe(false)
+      expect(useChatStore().chatProfileId).toBe('default')
+      expect(useChatStore().profiles).toHaveLength(2)
+    } finally {
+      warning.mockRestore()
+      wrapper.unmount()
+    }
   })
 
   it('下拉选项与选中态按模型名渲染厂商图标', async () => {

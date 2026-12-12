@@ -3,7 +3,7 @@ import { computed, reactive, ref } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { useDocumentStore } from './document'
 
-export type ImportStatus = 'pending' | 'parsing' | 'saving' | 'done' | 'error' | 'skipped'
+export type ImportStatus = 'pending' | 'parsing' | 'done' | 'error' | 'skipped'
 export interface ImportItem {
   id: string
   name: string
@@ -51,19 +51,7 @@ export const useLibraryImportStore = defineStore('libraryImport', () => {
       try {
         if (!documents.knowledgeBases.some(kb => kb.id === batch.target.id)) throw new Error('目标知识库已删除')
         batch.item.status = 'parsing'
-        // Remember missing sources before the native importer repairs them in place.
-        const missingSources = new Set((await Promise.all(documents.documents.map(async document => {
-          try { return await window.db.document.sourceUrl(document.id) ? '' : document.id }
-          catch { return '' }
-        }))).filter(Boolean))
-        const existingIds = new Set(documents.documents.map(document => document.id))
         const results = await window.db.document.selectAndImport(batch.target.id)
-        const duplicates = results.map(result => {
-          if (!result.success) return false
-          const duplicate = existingIds.has(result.document.id)
-          existingIds.add(result.document.id)
-          return duplicate
-        })
         // Reconcile every native success before any dialog can suspend the batch.
         // Never reinsert a returned DTO after the user has deleted or edited it.
         const reconciled = await Promise.all(results.map(async result => {
@@ -91,17 +79,31 @@ export const useLibraryImportStore = defineStore('libraryImport', () => {
             continue
           }
           const existing = documents.getDocument(result.document.id)
-          if (!reconciledResult.document || !existing) { item.status = 'skipped'; continue }
-          if (!duplicates[index]) { item.status = 'done'; continue }
-          if (!missingSources.has(existing.id)) {
+          if (!reconciledResult.document || !existing) {
+            item.status = 'skipped'
+            continue
+          }
+          if (result.outcome === 'created') {
+            item.status = 'done'
+            continue
+          }
+          if (result.outcome === 'existing') {
             try {
               await ElMessageBox.confirm(`《${existing.title || existing.sourceName}》已在库中，是否打开现有条目？`, '重复导入', {
                 type: 'info', confirmButtonText: '打开现有条目', cancelButtonText: '跳过',
               })
-            } catch { item.status = 'skipped'; continue }
+            } catch {
+              item.status = 'skipped'
+              continue
+            }
           }
-          if (await canOpen(existing.id).catch(() => false)) { item.status = 'done'; openDocumentId = existing.id }
-          else item.status = 'skipped'
+          if (!await canOpen(existing.id).catch(() => false)) {
+            item.status = 'skipped'
+            continue
+          }
+          item.status = 'done'
+          // A repair may auto-open only if the user hasn't chosen another entry.
+          if (!openDocumentId || result.outcome === 'existing') openDocumentId = existing.id
         }
       } catch {
         batch.item.status = 'error'

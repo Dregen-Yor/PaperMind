@@ -1,35 +1,65 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { createRequire } from 'node:module'
+import { dirname, resolve } from 'node:path'
 
-const read = path => readFileSync(path, 'utf8')
+const read = path => readFileSync(path, 'utf8').replaceAll('\r\n', '\n')
+const { DOCUMENT_SCHEMA, LIVE_WEB_SCHEMA } = createRequire(import.meta.url)('../../electron/db/schema.ts')
+const currentSchema = DOCUMENT_SCHEMA + LIVE_WEB_SCHEMA
 const architecture = ['overview', 'modules', 'data-flow', 'configuration'].map(name => `docs/architecture/${name}.md`)
 const guides = ['README.md', 'AGENTS.md', 'CLAUDE.md', 'electron/CLAUDE.md', 'electron/db/CLAUDE.md', 'src/CLAUDE.md',
   'src/components/CLAUDE.md', 'src/stores/CLAUDE.md', 'src/views/CLAUDE.md', 'src/router/CLAUDE.md', 'src/utils/CLAUDE.md']
-const documents = [...architecture, ...guides]
+const acceptance = ['acceptance', 'database-recovery', 'runtime-security', 'app-branding'].map(name => `docs/testing/${name}.md`)
+const documents = [
+  ...architecture, ...guides, ...acceptance, 'docs/guides/contributing.md',
+  'bench/README.md', 'bench/CLAUDE.md', 'bench/datasets/smoke/README.md',
+  'docs/brand/README.md', 'docs/brand/research.md',
+]
 
-test('local PDF DOCX and Markdown share one reader without Docling display parsing', () => {
-  const overview = read('docs/architecture/overview.md')
-  assert.match(overview, /DocumentReaderShell/)
-  assert.match(overview, /PDF.*DOCX.*Markdown/s)
-  assert.match(overview, /WebPreviewView.*保持|unchanged/s)
-  assert.match(overview, /显示解析.*不.*Docling|display parsing.*no Docling/i)
-  for (const renderer of ['PdfDocumentRenderer', 'DocxDocumentRenderer', 'MarkdownDocumentRenderer']) {
-    assert.match(read('docs/architecture/modules.md'), new RegExp(renderer), renderer)
-    assert.ok(existsSync(`src/components/document/${renderer}.vue`), renderer)
-  }
+function section(path, title) {
+  const body = read(path).split(`\n## ${title}\n`)[1]
+  assert.ok(body, `${path} must describe ${title}`)
+  return body.split('\n## ')[0]
+}
+
+test('the architecture documents the shared local reader contract and its lifecycle', () => {
+  const reader = section('docs/architecture/overview.md', '统一阅读器契约')
+  for (const term of [
+    '/library/:documentId', 'DocumentReaderView', 'DocumentDescriptor', 'papermind-document://',
+    'DocumentReaderShell', 'DocumentCapabilities', 'RendererHost', 'DocumentRendererExpose',
+    'useDocumentReader', 'generation', 'AbortSignal', 'dispose()', 'documentId + sourceHash',
+    'localStorage', 'requirePdfDocument',
+  ]) assert.ok(reader.includes(term), `missing reader contract: ${term}`)
+  assert.match(reader, /PDF.*DOCX.*Markdown/s)
+  assert.match(reader, /WebPreviewView.*独立.*不进入.*注册表/)
+  assert.match(reader, /显示解析.*本地.*不.*Docling/)
+  assert.match(reader, /DocumentCapabilities.*不按扩展名/)
+})
+
+test('the module map matches all lazy adapters registered for local documents', () => {
+  const view = read('src/views/DocumentReaderView.vue')
+  const adapters = [...view.matchAll(/type: '(\w+)', load: \(\) => import\('\.\.\/components\/document\/(\w+DocumentRenderer\.vue)'\)/g)]
+  const types = read('src/types/document.ts').match(/export type LocalDocumentType = (.+)/)[1]
+  assert.deepEqual(adapters.map(match => match[1]).sort(), [...types.matchAll(/'(\w+)'/g)].map(match => match[1]).sort())
+  for (const [, type, file] of adapters) assert.equal(file.toLowerCase(), `${type}documentrenderer.vue`)
+  const components = readdirSync('src/components/document').filter(name => name.endsWith('.vue'))
+  const files = adapters.map(match => match[2]).sort()
+  assert.deepEqual(files, ['DocxDocumentRenderer.vue', 'MarkdownDocumentRenderer.vue', 'PdfDocumentRenderer.vue'])
+  assert.deepEqual(files, components.filter(name => name.endsWith('DocumentRenderer.vue')).sort())
+  const reader = section('docs/architecture/modules.md', '页面与阅读器')
+  assert.ok(reader.includes(`${files.length} 个适配器`))
+  assert.deepEqual([...reader.matchAll(/`(\w+DocumentRenderer\.vue)`/g)].map(match => match[1]).sort(), files)
+  for (const file of components) assert.ok(read('src/components/CLAUDE.md').includes(file), file)
 })
 
 test('obsolete paper storage modules and tables are absent', () => {
   for (const path of ['electron/paperProtocol.ts', 'electron/db/paperFileTransactions.ts', 'src/stores/paper.ts', 'src/types/paper.ts']) {
     assert.equal(existsSync(path), false, path)
   }
-  const schema = read('electron/db/schema.ts')
-  const current = schema.slice(schema.indexOf('export const PREPARED_DOCUMENT_SCHEMA'))
-  assert.doesNotMatch(current, /CREATE TABLE IF NOT EXISTS papers\b/)
-  assert.doesNotMatch(current, /CREATE TABLE IF NOT EXISTS paper_(?:indexes|trees|abstracts)\b/)
-  assert.match(current, /CREATE TABLE IF NOT EXISTS documents\b/)
+  assert.doesNotMatch(currentSchema, /CREATE TABLE IF NOT EXISTS (?:papers|web_snapshots)\b/)
+  assert.doesNotMatch(currentSchema, /CREATE TABLE IF NOT EXISTS paper_(?:indexes|trees|abstracts)\b/)
+  assert.match(currentSchema, /CREATE TABLE IF NOT EXISTS documents\b/)
   assert.doesNotMatch(read('index.html'), /papermind-paper/)
   assert.doesNotMatch(read('src/types/ipcContract.ts'), /\n  paper: \{/)
 })
@@ -65,42 +95,88 @@ test('documentation states the supported formats, limits and PDF-only intelligen
   }
 })
 
-test('documentation matches the schema, IPC namespaces, stores and renderers in the code', () => {
-  const schema = read('electron/db/schema.ts')
-  const prepared = schema.slice(schema.indexOf('export const PREPARED_DOCUMENT_SCHEMA'))
-  const tables = new Set([...prepared.matchAll(/CREATE TABLE IF NOT EXISTS (\w+)/g)].map(match => match[1]))
-  // The prepared template retains this one legacy-only table solely as an
-  // input to the live-web migration; it is not part of the current schema.
-  tables.delete('web_snapshots')
-  for (const path of ['docs/architecture/modules.md', 'electron/db/CLAUDE.md', 'AGENTS.md', 'CLAUDE.md']) {
-    assert.match(read(path), new RegExp(`${tables.size}[- ]?(?:张表|tables?)`), `${path} must state ${tables.size} tables`)
-  }
+test('documentation lists the exact IPC namespaces and channels in preload and main', () => {
   const contract = read('src/types/ipcContract.ts')
   const api = contract.slice(contract.indexOf('export interface DbApi {'), contract.indexOf('export interface PreviewInvokeApi'))
   const namespaces = [...api.matchAll(/^  (\w+): (?:\{|\w)/gm)].map(match => match[1])
-  const modules = read('docs/architecture/modules.md')
-  assert.match(modules, new RegExp(`${namespaces.length} 个 namespace`))
-  for (const namespace of namespaces) assert.match(modules, new RegExp('`' + namespace + '`'), namespace)
-  const stores = readdirSync('src/stores').filter(name => name.endsWith('.ts'))
-  for (const store of stores) {
-    assert.match(modules, new RegExp('`' + store.replace('.', '\\.') + '`'), store)
-    assert.match(read('src/stores/CLAUDE.md'), new RegExp(store.replace('.', '\\.')), store)
+  const surface = section('docs/architecture/modules.md', 'IPC Surface')
+  const rows = [...surface.matchAll(/^\| `(\w+)` \| (.+) \|$/gm)]
+  assert.deepEqual(rows.map(row => row[1]).sort(), [...namespaces, 'preview'].sort())
+  const documented = rows.flatMap(([, namespace, methods]) =>
+    [...methods.matchAll(/`([\w-]+)`/g)].map(([, method]) => `${namespace}:${method}`),
+  ).sort()
+  const handlers = [...read('electron/ipc.ts').matchAll(/^\s*'([\w-]+:[\w-]+)':/gm)].map(match => match[1]).sort()
+  const preload = [...read('electron/preload.ts').matchAll(/invoke\('([\w-]+:[\w-]+)'/g)].map(match => match[1]).sort()
+  assert.deepEqual(preload, handlers, 'preload must invoke exactly the registered channels')
+  assert.deepEqual(documented, handlers, 'modules.md must list every channel exactly once')
+  const previewCount = handlers.filter(channel => channel.startsWith('preview:')).length
+  assert.ok(surface.includes(`${namespaces.length} 个 namespace，共 ${handlers.length - previewCount} 个调用通道`))
+  assert.ok(surface.includes(`另有 ${previewCount} 个调用通道`))
+  assert.ok(surface.includes(`全部 ${handlers.length} 个调用`))
+  const agents = read('AGENTS.md').replace(/\s+/g, ' ')
+  assert.ok(agents.includes(`${namespaces.length} namespaces with ${handlers.length - previewCount} invoke channels`))
+  assert.ok(agents.includes(`${previewCount} invoke channels for ${handlers.length} total`))
+  const events = [...read('electron/preload.ts').matchAll(/ipcRenderer\.on\('([^']+)'/g)].map(match => match[1])
+  assert.deepEqual(events, ['preview:state'])
+  assert.match(read('electron/webPreview.ts'), /webContents\.send\('preview:state'/)
+  assert.match(surface, /preview:state.*单向事件/)
+})
+
+test('the module map lists only the current document and live-web tables', () => {
+  const tables = [...currentSchema.matchAll(/CREATE TABLE IF NOT EXISTS (\w+)/g)].map(match => match[1]).sort()
+  const storage = section('docs/architecture/modules.md', '主进程与存储')
+  const rows = storage.split('\n').filter(line => line.startsWith('|')).join('\n')
+  assert.equal(tables.length, 22)
+  assert.deepEqual([...rows.matchAll(/`(\w+)`/g)].map(match => match[1]).sort(), tables)
+  for (const path of ['docs/architecture/modules.md', 'electron/db/CLAUDE.md', 'AGENTS.md', 'CLAUDE.md']) {
+    assert.match(read(path), new RegExp(`${tables.length}[- ]?(?:张表|tables?)`), `${path} must state ${tables.length} tables`)
   }
-  for (const component of readdirSync('src/components/document')) assert.ok(read('src/components/CLAUDE.md').includes(component), component)
+})
+
+test('the documented Pinia stores and reader route match the application', () => {
+  const stores = readdirSync('src/stores').filter(name => name.endsWith('.ts') && read(`src/stores/${name}`).includes('defineStore(')).sort()
+  const state = section('docs/architecture/modules.md', '状态与编排')
+  assert.equal(stores.length, 8)
+  assert.ok(state.includes(`${stores.length} 个 Pinia store`))
+  for (const guide of [state, read('src/stores/CLAUDE.md')]) {
+    assert.deepEqual([...guide.matchAll(/^\| `(\w+\.ts)` \|/gm)].map(match => match[1]).sort(), stores)
+  }
+  for (const path of ['AGENTS.md', 'CLAUDE.md']) assert.ok(read(path).includes(`${stores.length} Pinia stores`), path)
   const routes = read('src/router/index.ts')
   assert.match(routes, /path: '\/library\/:documentId'/)
   assert.match(read('src/router/CLAUDE.md'), /\/library\/:documentId/)
 })
 
-test('every relative link and backticked repository path in the architecture documents exists', () => {
+test('runtime acceptance matches the approved Electron bundle and minimum Node releases', () => {
+  const policy = JSON.parse(read('config/runtime-security.json'))
+  const electron = JSON.parse(read('package.json')).devDependencies.electron
+  const bundle = policy.approvedElectron.find(item => item.electron === electron)
+  assert.ok(bundle, `missing approved Electron ${electron}`)
+  const guide = read('docs/testing/runtime-security.md')
+  for (const version of [...Object.values(policy.minimumNodeByMajor), electron, bundle.node, bundle.chromium]) {
+    assert.ok(guide.includes('`' + version + '`'), `missing version ${version} in runtime acceptance`)
+  }
+})
+
+test('relative links, heading anchors and backticked repository paths resolve throughout the guides', () => {
   for (const path of documents) {
     const text = read(path)
-    for (const match of text.matchAll(/\]\((?!https?:|#|mailto:)([^)#\s]+)(?:#[^)]*)?\)/g)) {
-      assert.ok(existsSync(resolve(dirname(path), match[1])), `${path} links to missing ${match[1]}`)
+    for (const [, link] of text.matchAll(/(?:\]\(|<img\s+src=")(?!https?:|mailto:)([^)"\s]+)/g)) {
+      const [file, anchor] = link.split('#')
+      const target = file ? resolve(dirname(path), decodeURIComponent(file)) : path
+      assert.ok(existsSync(target), `${path} links to missing ${link}`)
+      if (anchor && target.endsWith('.md')) {
+        const headings = [...read(target).matchAll(/^#{1,6} (.+)$/gm)].map(match =>
+          match[1].toLowerCase().replace(/[^\p{L}\p{N}_ -]/gu, '').replaceAll(' ', '-'))
+        assert.ok(headings.includes(decodeURIComponent(anchor)), `${path} links to missing heading ${link}`)
+      }
     }
-    for (const match of text.matchAll(/`((?:electron|src|scripts|config|bench|docs)\/[A-Za-z0-9_./-]+\.(?:ts|vue|mjs|cjs|json|md|css))`/g)) {
-      assert.ok(existsSync(match[1]), `${path} names missing ${match[1]}`)
+    for (const [, file] of text.matchAll(/`([\w.-]+\/[\w./-]*)`/g)) {
+      if (/^(?:electron|src|scripts|config|bench|docs|assets|public|\.github)\//.test(file)) {
+        assert.ok(existsSync(file), `${path} names missing ${file}`)
+      } else if (/\.(?:ts|vue|mjs|cjs|json|md|css|pdf)$/.test(file)) {
+        assert.ok(existsSync(resolve(dirname(path), file)), `${path} names missing ${file}`)
+      }
     }
   }
-  assert.ok(existsSync(join('docs', 'superpowers', 'specs', '2026-11-17-unified-local-document-reader-design.md')))
 })

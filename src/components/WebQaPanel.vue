@@ -1,5 +1,9 @@
 <template>
   <section class="web-qa-panel" aria-label="网页问答">
+    <p v-if="targetUrl" class="qa-target" role="status">
+      <strong>{{ selectedPageId ? '当前提问网页' : '网页已切换，将在此页开启新对话' }}</strong>
+      <span :title="targetUrl">{{ targetUrl }}</span>
+    </p>
     <header class="qa-header">
       <div class="conversation-picker">
         <select id="web-qa-history" aria-label="当前网页对话" :value="session?.id || ''" :disabled="restoringHistory" @change="onHistoryChange">
@@ -95,6 +99,7 @@
 import { computed, ref, watch } from 'vue'
 import { ArrowDown, ArrowRight, Document, Plus, Top } from '@element-plus/icons-vue'
 import { useChatScroll } from '../utils/chatScroll'
+import { useWebQaDraftStore } from '../stores/webQaDrafts'
 import MarkdownContent from './MarkdownContent.vue'
 import ChatProfileSelect, { type ChatProfileOption } from './ChatProfileSelect.vue'
 import type { LiveWebPageSummary, LiveWebQaSavedSession, LiveWebQaSessionSummary } from '../types/webQa'
@@ -106,6 +111,8 @@ const props = defineProps<{
   sessions: SessionOption[]
   pages?: LiveWebPageSummary[]
   selectedPageId?: string
+  entryUrl?: string
+  targetUrl?: string
   busy: boolean
   restoringHistory?: boolean
   error: string
@@ -138,7 +145,12 @@ function choosePrompt(question: string) {
   draft.value = question
   inputRef.value?.focus()
 }
-const draft = ref('')
+const drafts = useWebQaDraftStore()
+const draftPage = computed(() => props.entryUrl || props.selectedPageId || '')
+const draft = computed({
+  get: () => drafts.read(draftPage.value, props.session?.id),
+  set: input => drafts.setInput(draftPage.value, props.session?.id ?? '', input),
+})
 const messagesRef = ref<HTMLElement>()
 const { following, onScroll, scrollToBottom } = useChatScroll(messagesRef)
 watch(() => props.session?.id, () => { void scrollToBottom(true) }, { immediate: true })
@@ -156,17 +168,13 @@ const sessionSource = computed(() => {
   }
   return null
 })
-let draftRevision = 0
-watch(draft, () => { draftRevision++ }, { flush: 'sync' })
-watch(() => props.selectedPageId, () => { draft.value = '' })
-function submittedDraft() {
-  const revision = draftRevision
-  return () => { if (revision === draftRevision) draft.value = '' }
+function submittedDraft(question: string) {
+  return drafts.capture(draftPage.value, props.session?.id ?? '', question)
 }
 defineExpose({ submittedDraft })
 const canRetry = computed(() => {
   const last = props.session?.messages.at(-1)
-  return !props.busy && last?.role === 'assistant'
+  return props.canAsk && !props.busy && last?.role === 'assistant'
     && (last.status === 'failed' || last.status === 'cancelled' || last.status === 'interrupted')
 })
 
@@ -199,6 +207,8 @@ function submit() {
 <style scoped>
 .back-to-bottom { align-self: center; margin: 6px; padding: 6px 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg-base); color: var(--accent); cursor: pointer; font-size: 12px; }
 .web-qa-panel { display: flex; flex-direction: column; width: 100%; min-width: 0; height: 100%; min-height: 0; overflow: hidden; background: var(--bg-surface); color: var(--text-primary); }
+.qa-target { flex-shrink: 0; margin: 12px 20px 0; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--accent-dim); color: var(--accent); font-size: 12px; line-height: 1.5; }
+.qa-target span { display: block; max-height: 4.5em; overflow-y: auto; overflow-wrap: anywhere; color: var(--text-secondary); }
 .source-kicker { display: block; color: var(--accent); font-size: 10px; font-weight: 700; letter-spacing: .15em; }
 .new-button, .source-meta button, .retry-button { border: 0; background: transparent; color: var(--accent); cursor: pointer; font-size: 12px; }
 .new-button:hover, .source-meta button:hover, .retry-button:hover { text-decoration: underline; }
@@ -223,7 +233,6 @@ function submit() {
 .starter-question { display: flex; justify-content: space-between; align-items: center; gap: 16px; border: 1px solid var(--border); background: transparent; border-radius: 7px; padding: 11px 14px; color: var(--text-secondary); text-align: left; font-size: 12px; cursor: pointer; transition: background 0.15s, border-color 0.15s; }
 .starter-question > svg { width: 12px; height: 12px; flex-shrink: 0; color: var(--text-muted); font-size: 12px; }
 .starter-question:hover { border-color: var(--border-light); background: var(--bg-base); color: var(--accent); }
-.start-conversation { margin-top: 25px; }
 .qa-message { display: flex; gap: 10px; }
 .qa-message.user { flex-direction: row-reverse; }
 .msg-avatar { width: 28px; height: 28px; border-radius: 6px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; font-size: 22px; color: var(--bg-surface); background: var(--accent); line-height: 1; }
@@ -235,10 +244,6 @@ function submit() {
 .msg-content { font-size: 14px; line-height: 1.9; color: var(--text-primary); overflow-wrap: anywhere; }
 .msg-content.is-streaming::after { content: '▍'; margin-left: 2px; color: var(--accent); animation: caret-blink 1s steps(2) infinite; }
 @keyframes caret-blink { 50% { opacity: 0; } }
-.msg-error { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--danger-dim); border-radius: 8px; background: var(--danger-dim); }
-.msg-error-text { font-size: 12px; line-height: 1.7; color: var(--danger); overflow-wrap: anywhere; }
-.msg-error-actions { display: flex; gap: 8px; margin-top: 8px; }
-.msg-run-status { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; color: var(--text-muted); }
 .qa-message.user .msg-content { background: var(--bg-elevated); border: 1px solid var(--border); padding: 11px 15px; border-radius: 10px 3px 10px 10px; font-size: 13px; line-height: 1.8; }
 .msg-content :deep(code) {
   background: var(--bg-elevated);

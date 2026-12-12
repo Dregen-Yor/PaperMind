@@ -2,47 +2,61 @@
   <div class="abstract-panel">
     <div v-if="loadingCache" class="abstract-state" role="status">正在读取已保存的摘要…</div>
 
-    <div v-else-if="!report" class="abstract-state abstract-empty">
-      <div class="abstract-mark" aria-hidden="true"><el-icon><Document /></el-icon></div>
-      <h2>从原文，读懂整篇论文</h2>
-      <p>生成一份带原文依据的图文摘要，梳理研究问题、方法、结果与局限。生成后会保存在本机。</p>
-      <el-button type="primary" size="large" :loading="generating" @click="generate()">生成摘要</el-button>
+    <div v-else :class="report ? 'abstract-document' : 'abstract-state abstract-empty'">
+      <template v-if="!report">
+        <div class="abstract-mark" aria-hidden="true"><el-icon><Document /></el-icon></div>
+        <h2>从原文，读懂整篇论文</h2>
+        <p class="abstract-intro">生成一份带原文依据的图文摘要，梳理研究问题、方法、结果与局限。生成后会保存在本机。</p>
+      </template>
+      <header v-else class="abstract-document-header">
+        <h2>论文摘要</h2>
+        <p>{{ savedDetails }}</p>
+      </header>
+
+      <p v-if="report?.truncated" class="abstract-continuation">
+        {{ needsRegeneration ? '摘要解析版本已更新，请重新生成' : '摘要尚未生成完毕' }}
+      </p>
+      <div :id="disclosureId" class="abstract-disclosure">
+        <p>本次模型 · <strong>{{ target }}</strong></p>
+        <p>生成时会将 PDF 文本和整页图片（全部页面）发送给该模型服务。{{ continuing ? '续写时还会发送已有摘要。' : '' }}请确认模型支持图片输入。</p>
+        <p v-if="profileError" class="abstract-error" role="alert">{{ profileError }}</p>
+      </div>
+      <div class="abstract-actions">
+        <el-button
+          :type="report ? 'default' : 'primary'"
+          :size="report ? 'small' : 'large'"
+          :aria-describedby="disclosureId"
+          :loading="generating"
+          :disabled="generating || !!profileError"
+          @click="generate"
+        >
+          {{ !report ? '生成摘要' : continuing ? '继续生成' : '重新生成' }}
+        </el-button>
+        <el-button class="model-settings" text size="small" @click="router.push('/settings')">模型设置</el-button>
+      </div>
       <p v-if="generating || preparing" class="abstract-progress" role="status">{{ progress }} <el-button text size="small" @click="chatStore.stopPaperAbstract(props.documentId)">停止</el-button></p>
       <p v-if="error" class="abstract-error" role="alert">{{ error }}</p>
-    </div>
-
-    <div v-else class="abstract-document">
-      <header class="abstract-document-header">
-        <div>
-          <h2>论文摘要</h2>
-          <p>{{ savedDetails }}</p>
-        </div>
-        <el-button v-if="!report.truncated || needsRegeneration" text size="small" :loading="generating" @click="generate(true)">重新生成</el-button>
-      </header>
-      <p v-if="generating && !report.truncated" class="abstract-progress" role="status">{{ progress }} <el-button text size="small" @click="chatStore.stopPaperAbstract(props.documentId)">停止</el-button></p>
-      <div v-if="report.truncated" class="abstract-continuation">
-        <span>{{ needsRegeneration ? '摘要解析版本已更新，请重新生成' : '摘要尚未生成完毕' }}</span>
-        <el-button v-if="!needsRegeneration" :loading="generating" @click="generate()">继续生成</el-button>
-        <p v-if="generating" role="status">{{ progress }} <el-button text size="small" @click="chatStore.stopPaperAbstract(props.documentId)">停止</el-button></p>
-      </div>
-      <p v-if="error" class="abstract-error" role="alert">{{ error }}</p>
-      <MarkdownContent class="abstract-content" :content="report.content" @open-source="emit('open-source', $event)" />
+      <MarkdownContent v-if="report" class="abstract-content" :content="report.content" @open-source="emit('open-source', $event)" />
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, useId, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { Document } from '@element-plus/icons-vue'
 import MarkdownContent from './MarkdownContent.vue'
 import { useChatStore } from '../stores/chat'
 import { useVisualSummaryStore } from '../stores/visualSummary'
 import { MULTIMODAL_PDF_PARSER_KEY } from '../utils/multimodalPdfSummary'
+import { parsedSummaryProfileError, summaryModelLabel } from '../utils/parsedSummary'
 import type { SourceRef } from '../utils/sourceRef'
 import type { PaperAbstractReport } from '../utils/paperAbstract'
 
 const props = defineProps<{ documentId: string }>()
 const emit = defineEmits<{ (event: 'open-source', source: SourceRef): void }>()
+const router = useRouter()
+const disclosureId = useId()
 const chatStore = useChatStore()
 const visualStore = useVisualSummaryStore()
 const cachedReport = ref<PaperAbstractReport | null>(null)
@@ -52,6 +66,8 @@ const state = computed(() => chatStore.paperAbstractStates[props.documentId])
 const report = computed(() => state.value?.report ?? cachedReport.value)
 const loadingCache = computed(() => readingCache.value && !state.value)
 const generating = computed(() => state.value?.generating ?? false)
+const target = computed(() => generating.value && state.value?.target ? state.value.target : summaryModelLabel(chatStore.chatProfile))
+const profileError = computed(() => generating.value ? '' : parsedSummaryProfileError(chatStore.chatProfile))
 const visualState = computed(() => visualStore.states[`paper:${props.documentId}`])
 const preparing = computed(() => visualState.value?.preparing ?? false)
 const matchingVisualReport = computed(() => {
@@ -62,6 +78,7 @@ const needsRegeneration = computed(() => {
   const parserKey = matchingVisualReport.value?.parserKey
   return Boolean(parserKey && parserKey !== MULTIMODAL_PDF_PARSER_KEY)
 })
+const continuing = computed(() => report.value?.truncated && !needsRegeneration.value)
 const savedDetails = computed(() => {
   const details = ['已保存于本机']
   const visualReport = matchingVisualReport.value
@@ -93,8 +110,9 @@ watch(() => props.documentId, async documentId => {
   }
 }, { immediate: true })
 
-async function generate(force = false) {
-  if (generating.value) return
+async function generate() {
+  if (generating.value || profileError.value) return
+  const force = !!report.value && !continuing.value
   const documentId = props.documentId
   const current = generation
   cacheError.value = ''
@@ -114,15 +132,18 @@ async function generate(force = false) {
 .abstract-empty { padding-top: min(13vh, 112px); text-align: left; }
 .abstract-mark { display: grid; place-items: center; width: 52px; height: 52px; margin-bottom: 28px; border: 1px solid var(--border-light); border-radius: 12px; color: var(--accent); background: var(--bg-base); font-size: 25px; }
 .abstract-empty h2, .abstract-document-header h2 { font-family: var(--font-reading); font-size: clamp(24px, 2.5vw, 31px); font-weight: 600; line-height: 1.3; color: var(--text-primary); }
-.abstract-empty > p:not(.abstract-progress, .abstract-error) { max-width: 36ch; margin: 17px 0 28px; font-size: 14px; line-height: 1.85; color: var(--text-secondary); }
-.abstract-empty .el-button { min-width: 128px; }
+.abstract-intro { max-width: 36ch; margin-top: 17px; font-size: 14px; line-height: 1.85; }
+.abstract-disclosure { margin: 16px 0 12px; color: var(--text-secondary); font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+.abstract-disclosure strong { color: var(--text-primary); }
+.abstract-disclosure p + p { margin-top: 5px; }
+.abstract-actions { display: flex; align-items: center; flex-wrap: wrap; row-gap: 6px; }
+.abstract-empty .abstract-actions .el-button:first-child { min-width: 128px; }
 .abstract-progress { margin-top: 18px; color: var(--text-secondary); line-height: 1.6; }
 .abstract-error { margin-top: 18px; color: var(--danger); font-size: 13px; line-height: 1.6; }
-.abstract-document-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding-bottom: 20px; border-bottom: 1px solid var(--border); }
+.abstract-document-header { padding-bottom: 16px; border-bottom: 1px solid var(--border); }
 .abstract-document-header p { margin-top: 8px; color: var(--text-muted); font-size: 12px; }
 .abstract-content { padding-top: 26px; font-size: 14px; line-height: 1.9; }
-.abstract-continuation { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 22px; padding: 12px 15px; border-left: 3px solid var(--gold); background: var(--gold-dim); color: var(--text-secondary); font-size: 12px; }
-.abstract-continuation p { flex-basis: 100%; }
+.abstract-continuation { margin-top: 16px; padding: 12px 15px; border-left: 3px solid var(--gold); background: var(--gold-dim); color: var(--text-secondary); font-size: 12px; }
 @media (max-width: 520px) {
   .abstract-state, .abstract-document { padding: 28px 20px 48px; }
   .abstract-empty { padding-top: 64px; }

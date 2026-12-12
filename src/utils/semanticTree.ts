@@ -515,12 +515,3 @@ export function flattenSemanticTree(tree: SemanticTree): FlattenedNode[] {
   walk(tree.root, 0, null)
   return out
 }
-
-/** 树中全部证据块引用的并集。 */
-export function collectTreeEvidenceRefs(tree: SemanticTree): Set<string> {
-  const refs = new Set<string>()
-  for (const { node } of flattenSemanticTree(tree)) {
-    for (const ref of node.evidenceRefs) refs.add(ref)
-  }
-  return refs
-}

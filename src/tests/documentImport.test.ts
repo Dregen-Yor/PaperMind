@@ -48,6 +48,9 @@ it('atomically imports Markdown source and resources and returns safe owned desc
   expect(results).toMatchObject([{ success: true, warnings: [{ code: 'RESOURCE_MISSING' }] }, { success: true }])
   const first = results[0]
   if (!first.success) throw new Error('Import failed')
+  expect(first.outcome).toBe('created')
+  expect(results[1]).toMatchObject({ success: true, outcome: 'existing', document: first.document })
+  expect(repo.list()).toEqual([first.document])
   const resources = importer.resources(first.document.id)
   expect(resources).toHaveLength(1)
   expect(resources[0]).toEqual({ id: expect.any(String), logicalPath: 'images/a.png', mime: 'image/png',
@@ -88,8 +91,10 @@ it.each(['insert', 'stage', 'publish', 'corruption'])('rolls back the complete M
 })
 it('uses separate resource identities when importing the same image into different documents', async () => {
   fixture('notes/image.png', png)
-  const path = fixture('notes/note.md', Buffer.from('![a](image.png)'))
-  selected = [path, path]
+  selected = [
+    fixture('notes/note.md', Buffer.from('![a](image.png)')),
+    fixture('notes/other.md', Buffer.from('![b](image.png)')),
+  ]
   expect((await importer.selectAndImport('kb')).every(value => value.success)).toBe(true)
   const rows = repo.list().map(value => importer.resources(value.id)[0])
   expect(rows[0].id).not.toBe(rows[1].id)
@@ -182,7 +187,7 @@ it('rejects replacement of the Markdown source leaf after acquisition even when 
   expect(fs.readdirSync(root)).toEqual([])
 })
 it('isolates mixed-batch failures and retains same-name different-byte PDFs', async () => {
-  const other = Buffer.from('%PDF-1.7\nsecond\n%%EOF')
+  const other = Buffer.from('%PDF-1.7\nother\n%%EOF')
   selected = [fixture('a/same.pdf', pdf), fixture('legacy.doc', pdf), fixture('b/same.pdf', other)]
   const results = await importer.selectAndImport('kb')
   expect(results.map(result => result.success)).toEqual([true, false, true])
@@ -190,6 +195,78 @@ it('isolates mixed-batch failures and retains same-name different-byte PDFs', as
   expect(results[1]).toMatchObject({ sourceName: 'legacy.doc', error: { code: 'UNSUPPORTED_FORMAT', message: expect.stringContaining('.docx') } })
   expect(JSON.stringify(results)).not.toContain(dir)
   for (const row of repo.list()) expect(fs.readFileSync(documentSourcePath(root, row))).toEqual(row.sourceHash === sourceHash(pdf) ? pdf : other)
+})
+it('matches the source by library, type, hash and size without replacing a healthy original', async () => {
+  db.prepare('INSERT INTO knowledge_bases(id,name,created_at) VALUES (?,?,?)').run('other', 'Other', 2)
+  selected = [fixture('first.pdf', pdf)]
+  await importer.selectAndImport('kb')
+  const row = repo.update(repo.list()[0].id, { title: 'Edited title', status: 'reading' })
+  const path = documentSourcePath(root, row)
+  const original = fs.statSync(path)
+  selected = [fixture('renamed.pdf', pdf)]
+  expect(await importer.selectAndImport('kb')).toMatchObject([{ success: true, outcome: 'existing', document: row }])
+  expect(fs.statSync(path).ino).toBe(original.ino)
+  expect(repo.list()).toEqual([row])
+
+  expect(await importer.selectAndImport('other')).toMatchObject([{ outcome: 'created', document: { knowledgeBaseId: 'other' } }])
+  selected = [fixture('renamed.md', pdf)]
+  expect(await importer.selectAndImport('kb')).toMatchObject([{ outcome: 'created', document: { type: 'markdown' } }])
+  db.prepare('UPDATE documents SET source_size=? WHERE id=?').run(pdf.length + 1, row.id)
+  selected = [fixture('another.pdf', pdf)]
+  expect(await importer.selectAndImport('kb')).toMatchObject([{ outcome: 'created', document: { sourceSize: pdf.length } }])
+  expect(repo.list()).toHaveLength(4)
+})
+it('prioritizes the oldest missing source among historical duplicates', async () => {
+  selected = [fixture('first.pdf', pdf)]
+  await importer.selectAndImport('kb')
+  const original = repo.list()[0]
+  const missing = repo.create({ ...original, id: 'missing', addedAt: original.addedAt + 1 })
+  repo.create({ ...original, id: 'later', addedAt: original.addedAt + 2 })
+  expect(await importer.selectAndImport('kb')).toMatchObject([{ outcome: 'repaired', document: missing }])
+  expect(fs.readFileSync(documentSourcePath(root, missing))).toEqual(pdf)
+  expect(importer.sourceUrl('later')).toBeNull()
+  expect(repo.list()).toHaveLength(3)
+})
+it('checks for duplicates after async DOCX preflight across concurrent import requests', async () => {
+  selected = [fixture('note.docx', docx())]
+  const results = (await Promise.all([importer.selectAndImport('kb'), importer.selectAndImport('kb')])).flat()
+  expect(repo.list()).toHaveLength(1)
+  const [row] = repo.list()
+  expect(results).toEqual(expect.arrayContaining([
+    { success: true, outcome: 'created', document: row },
+    { success: true, outcome: 'existing', document: row },
+  ]))
+})
+it('restores only the Markdown source while keeping its registered image and metadata', async () => {
+  const content = Buffer.from('![a](image.png)')
+  fixture('notes/image.png', png)
+  selected = [fixture('notes/note.md', content)]
+  await importer.selectAndImport('kb')
+  const row = repo.list()[0]
+  const resources = importer.resources(row.id)
+  const path = documentSourcePath(root, row)
+  fs.unlinkSync(path)
+  selected = [fixture('other/note.markdown', content)]
+  expect(await importer.selectAndImport('kb')).toMatchObject([{ success: true, outcome: 'repaired', document: row }])
+  expect(repo.list()).toEqual([row])
+  expect(fs.readFileSync(path)).toEqual(content)
+  expect(importer.resources(row.id)).toEqual(resources)
+  expect(fs.readFileSync(documentResourcePath(root, row.id, resources[0].id, resources[0].mime))).toEqual(png)
+})
+it('refuses a corrupt or unsafe managed source without overwriting it or adding a second entry', async () => {
+  selected = [fixture('first.pdf', pdf)]
+  await importer.selectAndImport('kb')
+  const row = repo.list()[0]
+  const path = documentSourcePath(root, row)
+  const changed = Buffer.from('%PDF-1.7\nother\n%%EOF')
+  fs.writeFileSync(path, changed)
+  expect(await importer.selectAndImport('kb')).toMatchObject([{ success: false, error: { code: 'CORRUPT_DOCUMENT' } }])
+  expect(fs.readFileSync(path)).toEqual(changed)
+  fs.unlinkSync(path)
+  fs.symlinkSync(selected[0], path)
+  expect(await importer.selectAndImport('kb')).toMatchObject([{ success: false, error: { code: 'ACCESS_DENIED' } }])
+  expect(fs.lstatSync(path).isSymbolicLink()).toBe(true)
+  expect(repo.list()).toEqual([row])
 })
 it('rejects disguised, binary markdown, symlink and oversized files without leaking errors', async () => {
   const linked = join(dir, 'linked.pdf')
@@ -243,7 +320,7 @@ it('repairs only missing exact bytes of the same type and keeps resources', asyn
   selected = [fixture('wrong.md', pdf)]
   expect(await importer.repair(row.id)).toMatchObject({ success: false })
   selected = [join(dir, 'paper.pdf')]
-  expect(await importer.repair(row.id)).toMatchObject({ success: true })
+  expect(await importer.repair(row.id)).toEqual({ success: true, outcome: 'repaired', document: row })
   expect(fs.readFileSync(source)).toEqual(pdf)
   expect(fs.readFileSync(join(resources, 'keep.png'), 'utf8')).toBe('keep')
 })
@@ -275,7 +352,7 @@ it('checks staged bytes before metadata insertion and rolls back staging corrupt
     expect(fs.readdirSync(root)).toEqual([])
   } finally { spy.mockRestore() }
 })
-it('never overwrites a source that appears during repair publication', async () => {
+it.each(['repair', 'reimport'])('never overwrites a source that appears during %s publication', async mode => {
   selected = [fixture('paper.pdf', pdf)]
   await importer.selectAndImport('kb')
   const row = repo.list()[0]
@@ -287,7 +364,9 @@ it('never overwrites a source that appears during repair publication', async () 
     return original(from, to)
   })
   try {
-    expect(await importer.repair(row.id)).toMatchObject({ success: false })
+    const result = mode === 'repair' ? await importer.repair(row.id) : (await importer.selectAndImport('kb'))[0]
+    expect(result).toMatchObject({ success: false })
+    expect(repo.list()).toEqual([row])
     expect(fs.readFileSync(source, 'utf8')).toBe('concurrent source')
   } finally { spy.mockRestore() }
 })

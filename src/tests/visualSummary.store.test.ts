@@ -22,7 +22,6 @@ beforeEach(() => {
   vi.mocked(db.documentSummary.get).mockReset().mockResolvedValue(null)
   vi.mocked(db.documentSummary.save).mockReset().mockImplementation(async row => ({ ...row, updatedAt: 1 }))
   vi.mocked(db.documentSummary.saveAsset).mockReset().mockResolvedValue('a'.repeat(64))
-  vi.mocked(db.documentSummary.parse).mockClear()
   vi.mocked(renderSummaryPdf).mockReset().mockResolvedValue([
     { page: 0, width: 640, height: 1280, text: 'Full source', data: 'data:image/jpeg;base64,/9j/' },
   ])
@@ -41,15 +40,65 @@ describe('parsed material summaries', () => {
     expect(vi.mocked(requestParsedSummary).mock.calls[0][0].document.items[0].text).toBe('Full source')
     expect(window.db.documentSummary.save).toHaveBeenCalledWith(expect.objectContaining({ slot: 'report', sourceHash: 'hash' }))
   })
-  it('renders the PDF once for concurrent preparations without a model or Docling request', async () => {
+  it('renders the PDF once for concurrent preparations without a model request', async () => {
     const store = useVisualSummaryStore()
     await Promise.all([store.preparePaper('p', profile), store.preparePaper('p', profile)])
     expect(window.db.document.readPdfSource).toHaveBeenCalledOnce()
     expect(renderSummaryPdf).toHaveBeenCalledOnce()
-    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.saveAsset).toHaveBeenCalledOnce()
     expect(requestParsedSummary).not.toHaveBeenCalled()
     expect(store.states['paper:p'].preparing).toBe(false)
   })
+
+  it.each([
+    [{ provider: 'anthropic' }, /OpenAI/],
+    [{ provider: 'ollama' }, /OpenAI/],
+    [{ apiKey: '  ' }, /API Key/],
+    [{ apiKey: 'malformed\nkey' }, /API Key/],
+    [{ model: ' ' }, /模型/],
+    [{ baseUrl: '' }, /地址/],
+    [{ baseUrl: 'http://remote.example/v1' }, /HTTPS/],
+    [{ baseUrl: 'https://user:password@model.example/v1' }, /凭据/],
+    [{ baseUrl: 'https://model.example/v1?token=test' }, /查询参数/],
+    [{ baseUrl: 'https://model.example/v1#fragment' }, /片段/],
+  ] as const)('rejects %j before PDF access, page rendering or asset writes', async (change, reason) => {
+    const store = useVisualSummaryStore()
+    const selected = { ...profile, ...change }
+    await expect(store.preparePaper('p', selected)).rejects.toThrow(reason)
+    await expect(store.generatePaper('p', selected)).rejects.toThrow(reason)
+    expect(store.states['paper:p']).toMatchObject({ preparing: false, generating: false, error: expect.stringMatching(reason) })
+    expect(window.db.document.readPdfSource).not.toHaveBeenCalled()
+    expect(renderSummaryPdf).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.saveAsset).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.save).not.toHaveBeenCalled()
+    expect(requestParsedSummary).not.toHaveBeenCalled()
+  })
+
+  it('uses the profile checked at the start even if it is edited during PDF preparation', async () => {
+    const store = useVisualSummaryStore()
+    const selected = { ...profile }
+    vi.mocked(renderSummaryPdf).mockImplementationOnce(async () => {
+      Object.assign(selected, { baseUrl: 'https://next.example', model: 'next', apiKey: 'next-key' })
+      return [{ page: 0, width: 640, height: 1280, text: 'Page', data: 'data:image/jpeg;base64,/9j/' }]
+    })
+    await store.generatePaper('p', selected)
+    expect(vi.mocked(requestParsedSummary).mock.calls[0][1]).toEqual(profile)
+  })
+
+  it('rejects an incompatible caller without joining or interrupting another preparation', async () => {
+    const store = useVisualSummaryStore()
+    const pages = Promise.withResolvers<Awaited<ReturnType<typeof renderSummaryPdf>>>()
+    vi.mocked(renderSummaryPdf).mockReturnValueOnce(pages.promise)
+    const pending = store.generatePaper('p', profile)
+    await flushPromises()
+    await expect(store.generatePaper('p', { ...profile, provider: 'ollama' })).rejects.toThrow('OpenAI')
+    expect(store.states['paper:p']).toMatchObject({ preparing: true, error: '' })
+    pages.resolve([{ page: 0, width: 640, height: 1280, text: 'Page', data: 'data:image/jpeg;base64,/9j/' }])
+    await expect(pending).resolves.toMatchObject({ content: '# Result' })
+    expect(renderSummaryPdf).toHaveBeenCalledOnce()
+    expect(requestParsedSummary).toHaveBeenCalledOnce()
+  })
+
   it('resolves model crops before persisting and keeps saved crops through continuation', async () => {
     const whole = 'a'.repeat(64)
     const firstCrop = 'b'.repeat(64)
@@ -116,7 +165,7 @@ describe('parsed material summaries', () => {
 
     expect(window.db.documentSummary.get).not.toHaveBeenCalled()
     expect(window.db.documentSummary.save).not.toHaveBeenCalled()
-    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.saveAsset).not.toHaveBeenCalled()
     expect(requestParsedSummary).not.toHaveBeenCalled()
   })
   it('regenerates after model changes but does not need to reparse', async () => {

@@ -2,7 +2,6 @@
  * 向量模型接口（方案 §3）。真实实现（`transformersEmbedder.ts`）动态 import
  * `@huggingface/transformers`，因此 jsdom 单测永远不加载它；测试注入假实现。
  */
-import type { Passage } from './passages'
 
 /** 卡片只用标题建向量时的输入构造（回落卡片没有 summary / keyTerms）。 */
 export interface EmbeddableCard {
@@ -36,11 +35,6 @@ export function defaultQueryInstruction(model: string): string {
 
 export function embedderId(model: string, revision: string, dtype: string): string {
   return `${model}@${revision}#${dtype}`
-}
-
-/** 段落向量输入：清洗后的段落文本，不加前缀。 */
-export function passageEmbedText(passage: Passage): string {
-  return passage.searchText
 }
 
 /** 卡片向量输入：title + ". " + summary + " Key terms: " + keyTerms。 */

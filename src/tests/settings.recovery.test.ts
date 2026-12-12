@@ -77,6 +77,7 @@ describe('backup recovery consent and unsaved settings', () => {
     await choose()
     await wrapper!.get('[data-test="restore-backup-first"]').trigger('click')
     await flushPromises()
+    expect(window.db.data.exportFile).toHaveBeenCalledWith({ includeApiKey: false })
     expect(window.db.data.import).not.toHaveBeenCalled()
     expect(wrapper!.find('[data-test="restore-preview"]').exists()).toBe(true)
   })

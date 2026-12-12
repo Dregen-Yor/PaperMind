@@ -89,14 +89,19 @@ vi.mock('electron', () => ({
 }))
 
 function appWindow() {
-  const win = {
+  const win = Object.assign(new EventEmitter(), {
     isDestroyed: vi.fn(() => false),
     isVisible: vi.fn(() => true),
     isMinimized: vi.fn(() => false),
-    contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
-    webContents: { send: vi.fn() },
-    getContentBounds: () => ({ x: 0, y: 0, width: 1000, height: 800 }),
-  }
+    contentView: Object.assign(new EventEmitter(), {
+      addChildView: vi.fn(), removeChildView: vi.fn(),
+      getBounds: vi.fn(() => ({ x: 0, y: 24, width: 1000, height: 800 })),
+    }),
+    webContents: Object.assign(new EventEmitter(), {
+      send: vi.fn(), getZoomFactor: vi.fn(() => 1), isDestroyed: vi.fn(() => false),
+    }),
+    getContentBounds: vi.fn(() => ({ x: 320, y: 200, width: 1000, height: 800 })),
+  })
   fake.windowBySender.set(win.webContents, win)
   return win as unknown as BrowserWindow
 }
@@ -189,6 +194,85 @@ describe('isolated HTML preview controller', () => {
     expect((win.contentView as any).addChildView).toHaveBeenCalledTimes(1)
     expect(fake.views[0].webContents.loadURL).toHaveBeenCalledTimes(2)
   })
+
+  it.each([
+    [1.5, { x: 108, y: 96, width: 892, height: 704 }],
+    [0.8, { x: 58, y: 51, width: 720, height: 560 }],
+  ] as const)('uses host zoom %s for legacy CSS bounds and clips to the parent', async (zoom, expected) => {
+    const win = appWindow()
+    vi.mocked(win.webContents.getZoomFactor).mockReturnValue(zoom)
+    const controller = registerPreviewWindow(win)
+    await controller.open('https://example.org/', { x: 72, y: 64, width: 900, height: 700 })
+    expect(fake.views[0].bounds).toEqual(expected)
+  })
+
+  it('maps the viewport to parent-local DIPs once, including popup navigation', async () => {
+    const win = appWindow()
+    vi.mocked(win.contentView.getBounds).mockReturnValue({ x: 0, y: 24, width: 1500, height: 1000 })
+    vi.mocked(win.webContents.getZoomFactor).mockReturnValue(1.5)
+    const controller = registerPreviewWindow(win)
+    const bounds = { x: 84, y: 108, width: 480, height: 480, viewportWidth: 900, viewportHeight: 600 }
+    const expected = { x: 140, y: 180, width: 800, height: 800 }
+    await controller.open('https://example.org/', bounds)
+    const view = fake.views[0]
+    expect(view.bounds).toEqual(expected)
+    controller.setBounds(bounds)
+    controller.setBounds(bounds)
+    vi.mocked(win.webContents.getZoomFactor).mockReturnValue(0.8)
+    win.webContents.emit('zoom-changed', {}, 'out')
+    expect(view.bounds).toEqual(expected)
+    view.webContents.windowOpenHandler({ url: 'https://example.org/next' })
+    await vi.waitFor(() => expect(view.webContents.getURL()).toBe('https://example.org/next'))
+    expect(view.bounds).toEqual(expected)
+  })
+
+  it('rounds each edge at independent viewport ratios and clips partially offscreen slots', async () => {
+    const win = appWindow()
+    vi.mocked(win.contentView.getBounds).mockReturnValue({ x: 0, y: 0, width: 0, height: 0 })
+    vi.mocked(win.getContentBounds).mockReturnValue({ x: 200, y: 150, width: 1500, height: 1000 })
+    const controller = registerPreviewWindow(win)
+    await controller.open('https://example.org/', {
+      x: -3.25, y: 10, width: 10.5, height: 10, viewportWidth: 1000, viewportHeight: 600,
+    })
+    expect(fake.views[0].bounds).toEqual({ x: 0, y: 17, width: 11, height: 16 })
+    controller.setBounds({ x: 990, y: 590, width: 20, height: 20, viewportWidth: 1000, viewportHeight: 600 })
+    expect(fake.views[0].bounds).toEqual({ x: 1485, y: 983, width: 15, height: 17 })
+  })
+
+  it('falls back for invalid measurements and reapplies the original CSS edges on zoom', async () => {
+    const win = appWindow()
+    const controller = registerPreviewWindow(win)
+    await controller.open('https://example.org/', {
+      x: 80, y: 60, width: 700, height: 500, viewportWidth: 0, viewportHeight: Infinity,
+    })
+    vi.mocked(win.webContents.getZoomFactor).mockReturnValue(1.5)
+    win.webContents.emit('zoom-changed', {}, 'in')
+    expect(fake.views[0].bounds).toEqual({ x: 120, y: 90, width: 880, height: 710 })
+    vi.mocked(win.webContents.getZoomFactor).mockReturnValue(0.8)
+    win.webContents.emit('zoom-changed', {}, 'out')
+    expect(fake.views[0].bounds).toEqual({ x: 64, y: 48, width: 560, height: 400 })
+    controller.setBounds({ x: 80, y: 60, width: 200, height: 100, viewportWidth: 800 })
+    expect(fake.views[0].bounds).toEqual({ x: 100, y: 48, width: 250, height: 80 })
+    vi.mocked(win.webContents.getZoomFactor).mockReturnValue(NaN)
+    controller.setBounds({ x: NaN, y: 20, width: 40, height: Infinity, viewportWidth: -5, viewportHeight: NaN })
+    expect(fake.views[0].bounds).toEqual({ x: 0, y: 20, width: 40, height: 0 })
+  })
+
+  it.each(['resize', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'bounds-changed'])(
+    'recomputes the latest viewport on %s without waiting for another IPC', async event => {
+      const win = appWindow()
+      const controller = registerPreviewWindow(win)
+      await controller.open('https://example.org/', { x: 10, y: 10, width: 10, height: 10 })
+      controller.setBounds({ x: 80, y: 60, width: 600, height: 400, viewportWidth: 1000, viewportHeight: 800 })
+      vi.mocked(win.contentView.getBounds).mockReturnValue({ x: 0, y: 0, width: 1500, height: 1200 })
+      const source = event === 'bounds-changed' ? win.contentView : win
+      source.emit(event)
+      expect(fake.views[0].bounds).toEqual({ x: 120, y: 90, width: 900, height: 600 })
+      unregisterPreviewWindow(win)
+      expect(source.listenerCount(event)).toBe(0)
+      expect(win.webContents.listenerCount('zoom-changed')).toBe(0)
+    },
+  )
 
   it.each(['https://example.org/html', 'https://example.org/cookies'])(
     'waits for the current main document when an earlier DOM-ready arrives while opening %s', async nextUrl => {
@@ -393,7 +477,9 @@ describe('isolated HTML preview controller', () => {
   it('keeps a failed link as the recovery target and restores the view after reload', async () => {
     const win = appWindow()
     const controller = registerPreviewWindow(win)
-    await controller.open('https://example.org/article', { x: 80, y: 64, width: 700, height: 500 })
+    await controller.open('https://example.org/article', {
+      x: 80, y: 64, width: 700, height: 500, viewportWidth: 800, viewportHeight: 640,
+    })
     const contents = fake.views[0].webContents
     contents.emit('did-navigate', {}, 'https://example.org/article')
     contents.emit('will-navigate', { url: 'https://example.org/missing', isMainFrame: true, preventDefault: vi.fn() })
@@ -401,8 +487,14 @@ describe('isolated HTML preview controller', () => {
     contents.emit('did-fail-load', {}, -105, 'ERR_NAME_NOT_RESOLVED', 'https://example.org/missing', true)
     expect(controller.getState()).toMatchObject({ url: 'https://example.org/missing', visible: false })
     expect((win.contentView as any).removeChildView).toHaveBeenCalledOnce()
+    expect(win.listenerCount('resize')).toBe(0)
+    expect(win.webContents.listenerCount('zoom-changed')).toBe(0)
 
+    vi.mocked(win.contentView.getBounds).mockReturnValue({ x: 0, y: 24, width: 1200, height: 960 })
     await controller.reload()
+    expect(fake.views[0].bounds).toEqual({ x: 120, y: 96, width: 1050, height: 750 })
+    expect(win.listenerCount('resize')).toBe(1)
+    expect(win.webContents.listenerCount('zoom-changed')).toBe(1)
     expect(contents.loadURL).toHaveBeenCalledTimes(2)
     expect(contents.loadURL).toHaveBeenLastCalledWith('https://example.org/missing')
     contents.emit('did-start-navigation', { url: 'https://example.org/missing', isMainFrame: true, isSameDocument: false })

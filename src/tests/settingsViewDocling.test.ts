@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import ElementPlus from 'element-plus'
@@ -12,7 +12,7 @@ vi.mock('../utils/transformersEmbedder', () => ({ createTransformersEmbedder: vi
 describe('official Docling settings', () => {
   beforeEach(() => vi.clearAllMocks())
 
-  it('shows the fixed official service without user credentials', async () => {
+  it('does not expose any Docling section or controls in SettingsView', async () => {
     const pinia = createPinia()
     setActivePinia(pinia)
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/settings', component: SettingsView }] })
@@ -20,9 +20,9 @@ describe('official Docling settings', () => {
     const wrapper = mount(SettingsView, { global: { plugins: [pinia, router, ElementPlus] } })
     useChatStore()
 
-    expect(wrapper.text()).toContain('官方 Docling 文档解析服务')
-    expect(wrapper.text()).toContain('https://docling.example.com')
-    expect(wrapper.text()).toContain('PDF、OCR、公式和表格')
+    expect(wrapper.text()).not.toContain('官方 Docling 文档解析服务')
+    expect(wrapper.find('[data-test="docling-settings"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="docling-test"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="docling-base-url"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="docling-timeout"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="docling-ocr"]').exists()).toBe(false)
@@ -30,11 +30,6 @@ describe('official Docling settings', () => {
     expect(wrapper.find('[data-test="docling-table"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="docling-api-key"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="docling-save"]').exists()).toBe(false)
-    expect(wrapper.get('[data-test="docling-settings"]').text()).not.toContain('API Key')
-
-    await wrapper.get('[data-test="docling-test"]').trigger('click')
-    await flushPromises()
-    expect(window.db.docling.testConnection).toHaveBeenCalledWith()
     wrapper.unmount()
   })
 })

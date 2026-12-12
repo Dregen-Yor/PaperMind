@@ -12,7 +12,7 @@ export interface Message {
   error?: string
   /** finish_reason=length：回答被截断（#3） */
   truncated?: boolean
-  /** 用户划选原文。 */
+  /** 用户消息保存划选原文，助手消息保存本轮论文范围。旧摘要两端都可能有恢复状态。 */
   context?: string
   /** 流式渲染中的占位气泡标记（仅内存态，不落库）（#6） */
   streaming?: boolean

@@ -1,115 +1,26 @@
-[根目录](../../CLAUDE.md) > [src](../CLAUDE.md) > **stores/**
+# Pinia stores
 
-# src/stores/ — Pinia State and Product Orchestration
+[Renderer](../CLAUDE.md) · [Data flow](../../docs/architecture/data-flow.md)
 
-The current application has seven stores:
+The eight Pinia stores keep state scoped to its owner across route changes.
 
-| Store | Responsibility |
+| Store | Ownership |
 |---|---|
-| `document.ts` | Knowledge bases and local documents of every type; metadata updates; `pdfDocuments` subset; `requirePdfDocument` |
-| `highlight.ts` | PDF highlights and notes cached per document |
-| `chat.ts` | Profiles, providers, conversations, run lifecycle, E-k5, paper summary state |
-| `chatDrafts.ts` | Conversation-keyed drafts and selected external context |
-| `libraryImport.ts` | Batch-owned import queue and progress |
-| `libraryWorkspace.ts` | Library selection, search, sort, move/delete UI state |
-| `visualSummary.ts` | PDF summary preparation, generation, cache, and cancel |
+| `document.ts` | Knowledge bases and all local documents. `pdfDocuments` is a derived subset. Reconcile native reads against per-document revisions. |
+| `libraryImport.ts` | Queued native imports, target knowledge base per batch, progress and duplicate handling. |
+| `libraryWorkspace.ts` | Library filters, selection, delayed deletion and undo. |
+| `highlight.ts` | Shared PDF highlights per document, note autosave and retry. |
+| `chat.ts` | Model profiles, conversation runs, SAG2 retrieval with optional JEV, answers and PDF summary orchestration. |
+| `chatDrafts.ts` | Per-conversation input and selected context. |
+| `webQaDrafts.ts` | In-memory drafts keyed by entry URL and session, including new conversations. |
+| `visualSummary.ts` | Local PDF text and page-image preparation, generation, caching and cancellation. |
 
-Components may call `window.db` for narrowly scoped domain APIs, especially
-web composables; do not claim that every IPC call passes through a store.
+Allow one active run per conversation. Capture document IDs, chat profile
+and evidence selection settings at the start of each run. Persist partial replies
+and terminal states against the original conversation. Preserve draft edits made
+in flight.
 
-## document.ts and highlight.ts
-
-`document.ts` is the only owner of local document and knowledge-base state.
-It loads once through `window.db.kb.list` and `window.db.document.list`,
-accepts documents returned by native import, and guards in-flight native reads
-with per-document revisions so a late read cannot undo a completed update or
-delete. `pdfDocuments` is a computed subset used by PDF-only features; there
-is no second copy of PDF metadata.
-
-`requirePdfDocument(id)` rechecks the authoritative native type before a
-renderer-initiated PDF-only operation. It exists for early, clear feedback;
-the main process enforces the same rule.
-
-`highlight.ts` keeps one list per document, shares a pending read between
-consumers, and rereads when a write lands during a read. A highlight can be
-removed only through the document it is cached under.
-
-## chat.ts
-
-`chat.ts` remains a large orchestration module. It owns:
-
-- named OpenAI, Anthropic, and Ollama profiles;
-- provider request construction and stream parsing;
-- persistent conversation/message runs with preparing, streaming, completed,
-  failed, cancelled, and interrupted states;
-- E-k5 indexing and retrieval;
-- query rewriting and final RAG generation;
-- the standalone paper-summary generation orchestration (`generatePaperAbstract` / `stopPaperAbstract`);
-- API-key-only Docling credentials; service and parser options are not store state;
-- legacy PageIndex/passage/semantic-tree maintenance functions.
-
-### Production retrieval
-
-`collectIndexedPapers` loads E-k5 indexes. `generateReply` calls
-`runRagPipeline` with `retrievalMode: 'ek5'` and the local embedder.
-
-- Query rewrite is conditional on sufficient multi-turn history.
-- E-k5 ranks leaf heading groups with heading-path embeddings plus BM25 over
-  path/text, fused by RRF.
-- The top five original-text groups are used as context.
-- Missing or invalid E-k5 state is an explicit error; it does not silently
-  change algorithms.
-- `treeEnabled` and semantic-tree methods are compatibility/experimental
-  surfaces and do not participate in current product answers.
-
-### Chat run lifecycle
-
-Each conversation has at most one active run. An assistant placeholder is
-created before generation, partial content is periodically persisted, and a
-terminal status is always written when possible. Retry and continuation keep
-the original conversation/question ownership instead of reading whichever
-route is currently visible.
-
-### Providers
-
-- OpenAI-compatible chat requests use bearer auth and model-aware generation
-  parameters.
-- Anthropic uses its native headers and required token limit.
-- Ollama uses `/api/chat` and optional local generation parameters.
-- `maxTokens = 0` means no explicit cap where the provider permits it.
-- Stream terminal/error/EOF behavior is centralized in `providerStreams.ts`.
-
-Provider credentials are renderer-visible by design because requests are sent
-directly from the renderer.
-
-## visualSummary.ts
-
-The PDF summary store:
-
-1. asks `documentSummary:parse` for PDF materials;
-2. binds work to source hash and parser identity;
-3. serializes model requests per source;
-4. calls `requestParsedSummary`;
-5. filters `asset:ID` references against supplied assets;
-6. persists `materials`, `task`, and `report` slots;
-7. ignores cancelled or stale results.
-
-This path currently requires an OpenAI-compatible API. It does not use
-`abstractCheckpoint` or the legacy Hugging Face reducer.
-
-Live-web summaries are owned by `useWebSummary.ts`, not this store. They read
-the current rendered page through `window.preview.prepareSummary`, keep active
-task candidates only in main-process memory, and persist historical results
-through `window.db.webSummary`.
-
-## State Ownership Rules
-
-- Drafts and selected context are keyed by conversation ID.
-- Import batches capture their target knowledge base and file list.
-- Highlight state has one store-owned copy per document.
-- Conversations reference `documentIds`; only PDF documents may be attached.
-- Route changes must not reassign in-flight work.
-- Async results require revision/generation checks before mutating state.
-
-Longer term, provider, run, retrieval, and summary services may be extracted
-from `chat.ts`. Those services are not implemented today.
+`generatePaperAbstract` delegates generation to `visualSummary.ts`. Serialize
+requests per source and discard stale results after cancellation. The PDF
+summary uses an OpenAI-compatible model with image input. Live web summaries
+use [useWebSummary](../composables/useWebSummary.ts) and `window.db.webSummary`.

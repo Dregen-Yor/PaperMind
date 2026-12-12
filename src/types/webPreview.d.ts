@@ -1,10 +1,13 @@
 import type { WebSummaryPreparation } from './webSummary'
 
+/** Slot and layout viewport measured together in the host renderer's CSS pixels. */
 export interface PreviewBounds {
   x: number
   y: number
   width: number
   height: number
+  viewportWidth?: number
+  viewportHeight?: number
 }
 
 export interface PreviewState {

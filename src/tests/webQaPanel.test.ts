@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 import WebQaPanel from '../components/WebQaPanel.vue'
 import type { LiveWebQaSavedSession } from '../types/webQa'
 
@@ -20,6 +21,38 @@ const defaults = {
 }
 
 describe('web QA panel', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  it('restores separate drafts for two sessions and each page’s new conversation', async () => {
+    const other = { ...session, id: 's2', firstQuestion: '另一段对话' }
+    const props = { ...defaults, selectedPageId: session.pageId, sessions: [session, other] }
+    const view = mount(WebQaPanel, { props })
+    const input = view.get('textarea')
+    await input.setValue('第一页的新对话')
+    await view.setProps({ session })
+    expect(input.element.value).toBe('')
+    await input.setValue('历史会话一')
+    await view.setProps({ session: other })
+    expect(input.element.value).toBe('')
+    await input.setValue('历史会话二')
+    await view.setProps({ session: null })
+    expect(input.element.value).toBe('第一页的新对话')
+    await view.setProps({ selectedPageId: 'page-2' })
+    expect(input.element.value).toBe('')
+    await input.setValue('第二页的新对话')
+    await view.setProps({ selectedPageId: session.pageId, session })
+    expect(input.element.value).toBe('历史会话一')
+    await view.setProps({ session: other })
+    expect(input.element.value).toBe('历史会话二')
+    view.unmount()
+
+    const returned = mount(WebQaPanel, { props: { ...props, selectedPageId: 'page-2' } })
+    expect(returned.get('textarea').element.value).toBe('第二页的新对话')
+    returned.unmount()
+  })
+
   it('lets a starter question fill the composer without sending until confirmed', async () => {
     const wrapper = mount(WebQaPanel, { props: defaults })
     await wrapper.findAll('.starter-question')[0].trigger('click')
@@ -61,9 +94,11 @@ describe('web QA panel', () => {
   it('keeps newly edited text when an earlier submission finishes', async () => {
     const view = mount(WebQaPanel, { props: defaults })
     await view.get('textarea').setValue('first question')
-    const clear = view.vm.submittedDraft()
+    const submitted = view.vm.submittedDraft('first question')!
     await view.get('textarea').setValue('my next question')
-    clear()
-    expect(view.get('textarea').element.value).toBe('my next question')
+    await view.get('textarea').setValue('first question')
+    submitted.consume()
+    await view.vm.$nextTick()
+    expect(view.get('textarea').element.value).toBe('first question')
   })
 })

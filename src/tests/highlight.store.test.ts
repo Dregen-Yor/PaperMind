@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useHighlightStore } from '../stores/highlight'
 import type { Highlight } from '../types/document'
@@ -141,6 +141,70 @@ describe('document-scoped highlight synchronization', () => {
     db.create.mockRejectedValueOnce(new Error('disk failure'))
     await expect(store.restoreHighlight({ ...first, id: 'new' })).rejects.toThrow('disk failure')
     expect((store.highlightsByDocument.a ?? [])).toEqual([first])
+  })
+
+  it('discards a pending draft and its timer only after deletion succeeds', async () => {
+    vi.useFakeTimers()
+    try {
+      const store = useHighlightStore()
+      await store.loadHighlights('a')
+      store.editNote(first, 'pending')
+      db.remove.mockRejectedValueOnce(new Error('disk failure'))
+      await expect(store.removeHighlight(first.id)).rejects.toThrow('disk failure')
+      expect(store.noteDrafts.get(first.id)?.text).toBe('pending')
+      await store.removeHighlight(first.id)
+      store.editNote(first, 'late input after delete')
+      expect(store.noteDrafts.has(first.id)).toBe(false)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(db.update).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('compares an edit against the latest saved value even when the input still holds the previous row', async () => {
+    const store = useHighlightStore()
+    const [original] = await store.loadHighlights('a')
+    store.editNote(original, 'saved')
+    await store.saveNote(original.id)
+    store.editNote(original, original.note)
+    await store.saveNote(original.id)
+    expect(db.update).toHaveBeenLastCalledWith(original.id, { note: 'initial note' })
+    expect(store.highlightsByDocument.a[0].note).toBe('initial note')
+  })
+
+  it('isolates failed and successful drafts on the same page and drops a deleted failure', async () => {
+    const other = { ...first, id: 'a-other' }
+    stored.push(other)
+    const store = useHighlightStore()
+    await store.loadHighlights('a')
+    db.update.mockRejectedValueOnce(new Error('disk failure'))
+    store.editNote(first, 'keep for retry')
+    store.editNote(other, 'saved')
+    await store.saveNote(first.id)
+    await store.saveNote(other.id)
+    expect(store.noteDrafts.get(first.id)).toMatchObject({ status: 'failed', text: 'keep for retry' })
+    expect(store.noteDrafts.get(other.id)?.status).toBe('saved')
+    expect(store.noteDrafts.get(other.id)?.text).toBeUndefined()
+    await store.removeHighlight(first.id)
+    expect(store.noteDrafts.has(first.id)).toBe(false)
+    expect(store.highlightsByDocument.a).toEqual([{ ...other, note: 'saved' }])
+  })
+
+  it('ignores an old write response after deleting and restoring the same mark', async () => {
+    const store = useHighlightStore()
+    await store.loadHighlights('a')
+    const write = deferred<void>()
+    db.update.mockImplementationOnce(() => write.promise)
+    store.editNote(first, 'stale note')
+    const saving = store.saveNote(first.id)
+    await store.removeHighlight(first.id)
+    expect(db.update).toHaveBeenCalledWith(first.id, { note: 'stale note' })
+    await store.restoreHighlight({ ...first, note: 'restored note' })
+    write.resolve()
+    await saving
+    expect(store.noteDrafts.has(first.id)).toBe(false)
+    expect(store.highlightsByDocument.a[0].note).toBe('restored note')
   })
 })
 

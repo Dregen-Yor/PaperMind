@@ -11,10 +11,10 @@ share contracts.
 
 | Entry | Responsibility |
 |---|---|
-| `src/cli.ts` | General QA/summary evaluation CLI |
-| `src/productCli.ts` | Product-path E-k5 and Docling evaluation |
-| `src/treeInspectCli.ts` | Legacy semantic-tree inspection |
-| `src/report.ts` | Markdown reports and comparisons |
+| `bench/src/cli.ts` | General QA/summary evaluation CLI |
+| `bench/src/productCli.ts` | Historical E-k5 and Docling evaluation |
+| `bench/src/treeInspectCli.ts` | Legacy semantic-tree inspection |
+| `bench/src/report.ts` | Markdown reports and comparisons |
 
 Run through root scripts:
 
@@ -24,42 +24,43 @@ npm run bench:product -- --help
 npm run bench:trees -- --config semantic-tree --dataset qasper --limit 5
 ```
 
-LLM credentials/endpoints and the Docling API key come from documented
-`BENCH_*` environment variables. Live Docling runs use `--docling-official`
-and the same fixed project endpoint as the application; the CLI accepts no
-Docling URL override. Never embed secrets in configs or result artifacts.
+Set LLM credentials and endpoints with the documented `BENCH_*` variables.
+For Docling, choose offline `--docling-json` or explicitly request conversion
+with `--docling-official`. The latter uses [project settings](../config/docling-service.json)
+and accepts no service credentials or endpoint overrides. Keep secrets out
+of configs and result artifacts.
 
 ## Structure
 
 | Path | Responsibility |
 |---|---|
-| `src/datasets/` | QASPER and smoke adapters |
-| `src/runner/product.ts` | Production E-k5/Docling runner |
-| `src/runner/qa.ts` | Shared staged retrieval/generation runner |
-| `src/runner/fullContextQa.ts` | Full-context reference |
-| `src/runner/traditionalRagQa.ts` | Traditional RAG baselines |
-| `src/runner/hybridRerankQa.ts` | Hybrid rerank baseline |
-| `src/runner/longSectionQa.ts` | Long-section baseline |
-| `src/runner/semanticTreeQa.ts` | Historical semantic-tree experiment |
-| `src/metrics/` | Retrieval, answer, judge, ROUGE, and aggregation metrics |
-| `src/speed/` | Query-timeline and latency contracts |
-| `src/scoring/` | Reproducible Q comparisons and reports |
-| `src/streaming/` | Benchmark-specific OpenAI/Ollama stream parsers |
-| `src/traditionalRag/` | Baseline chunking and retrieval primitives |
-| `configs/` | Versioned experiment configurations |
-| `src/tests/` | Benchmark Vitest suites collected by root `npm test` |
+| `bench/src/datasets/` | QASPER and smoke adapters |
+| `bench/src/runner/product.ts` | Historical E-k5/Docling runner |
+| `bench/src/runner/qa.ts` | Shared staged retrieval/generation runner |
+| `bench/src/runner/fullContextQa.ts` | Full-context reference |
+| `bench/src/runner/traditionalRagQa.ts` | Traditional RAG baselines |
+| `bench/src/runner/hybridRerankQa.ts` | Hybrid rerank baseline |
+| `bench/src/runner/longSectionQa.ts` | Long-section baseline |
+| `bench/src/runner/semanticTreeQa.ts` | Historical semantic-tree experiment |
+| `bench/src/metrics/` | Retrieval, answer, judge, ROUGE, and aggregation metrics |
+| `bench/src/speed/` | Query-timeline and latency contracts |
+| `bench/src/scoring/` | Reproducible Q comparisons and reports |
+| `bench/src/streaming/` | Benchmark-specific OpenAI/Ollama stream parsers |
+| `bench/src/traditionalRag/` | Baseline chunking and retrieval primitives |
+| `bench/configs/` | Versioned experiment configurations |
+| `bench/src/tests/` | Benchmark Vitest suites collected by root `npm test` |
 
 ## Product and Baseline Separation
 
-- `bench:product` is the only runner intended to exercise current product
-  E-k5 and Docling behavior.
+- `bench:product` preserves a historical protocol. Desktop QA uses SAG2
+  with optional JEV. The reader prepares PDF summary materials locally
+  and sends text and full-page images to a multimodal model.
 - General runner configurations are explicit evaluation methods. A benchmark
   method must not be described as the current application path merely because
   it imports `ragPipeline.ts`.
 - `semantic-tree`, legacy PageIndex scoring, passage retrieval, traditional
   RAG, hybrid rerank, and long-section RAG are comparison or historical paths.
-- `src/runner/summary.ts` uses the legacy Hugging Face T5 helper. It is not the
-  current parsed-summary product pipeline.
+- `bench/src/runner/summary.ts` uses the legacy Hugging Face T5 helper.
 
 ## Reproducibility Rules
 
@@ -76,9 +77,9 @@ Docling URL override. Never embed secrets in configs or result artifacts.
 
 ## Generated Data
 
-`bench/cache/`, `bench/results/`, `bench/prepared/`,
-`bench/minibatch/`, downloaded dataset files, and local PDF fixtures are
-generated or machine-local. They are ignored and must not be committed.
+Cache, results, prepared inputs, minibatches, downloaded datasets and
+local PDFs are machine-local. Keep them out of commits. The tracked smoke
+fixture is documented in the [dataset guide](datasets/smoke/README.md).
 Architecture documentation must not record their machine-specific sizes.
 
 Use [`bench/README.md`](README.md) for CLI arguments and metric definitions.

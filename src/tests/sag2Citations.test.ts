@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { findEvidenceRanges } from '../utils/pdfEvidence'
-import { buildSentenceCitationPool, materializeSentenceCitations, splitEvidenceSentences } from '../utils/sag2/citations'
+import { buildSentenceCitationPool, materializeSentenceCitations, renderAnswer, splitEvidenceSentences } from '../utils/sag2/citations'
 import { evidenceHref, parseEvidenceHref } from '../utils/sourceRef'
 
 const english = 'Fig. 1 reports 12.5% improvement by Chen et al. in the trial.'
@@ -41,6 +41,18 @@ describe('SAG2 sentence citations', () => {
   it('materializes single and adjacent grouped IDs, dropping duplicates and invented IDs', () => {
     const answer = 'First [S1]. Second [S2, S999, S1][S2] [S1]. Third[S999]. Fourth 【s1、S2】.'
     expect(materializeSentenceCitations(answer, citations)).toBe(`First ${first}. Second ${second}${first}. Third. Fourth ${first}${second}.`)
+  })
+
+  it('allows empty previews but requires new text after final citation cleanup', () => {
+    const previous = `Earlier ${first}.`
+    const invalid = ' [S999]\n【s998、S997】 '
+    for (const pool of [citations, undefined]) {
+      expect(renderAnswer(invalid, pool, 'streaming', previous)).toBe(previous)
+      expect(() => renderAnswer(invalid, pool, 'final', previous)).toThrow('有效回答')
+      expect(() => renderAnswer(' \n', pool, 'final')).toThrow('有效回答')
+    }
+    expect(renderAnswer('See [S999]', undefined, 'final')).toBe('See [S999]')
+    expect(renderAnswer('[S999]', citations, 'final', '```md\n')).toBe('```md\n[S999]')
   })
 
   it('preserves fenced and inline code, including code opened before a continuation', () => {

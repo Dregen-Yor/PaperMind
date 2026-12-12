@@ -6,22 +6,25 @@ import { createTransformersEmbedder } from '../utils/transformersEmbedder'
 import { ek5Doc, ek5Embedder } from './fixtures/ek5'
 import { buildEk5Index } from '../utils/ek5/index'
 import { buildSag2Index } from '../utils/sag2'
+import { createSag2Store } from '../utils/sag2/store'
 
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({ GlobalWorkerOptions: {} }))
 vi.mock('../utils/pdfDocument', () => ({ extractPdfDocument: vi.fn() }))
 vi.mock('../utils/transformersEmbedder', () => ({ createTransformersEmbedder: vi.fn() }))
 const records = new Map<string, { indexJson: string; pagesJson: string }>()
-function mockCompletion(answer: string) {
+function mockCompletion(answer: string | string[], selectedIds = ['p1-0']) {
   global.fetch = vi.fn(async (_url: string, init: RequestInit) => {
     const body = JSON.parse(init.body as string)
     if (body.stream) {
-      const chunk = JSON.stringify({ choices: [{ delta: { content: answer } }] })
-      return { ok: true, status: 200, body: new Response(`data: ${chunk}\n\ndata: [DONE]\n\n`).body }
+      const chunks = [answer].flat().map(content => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`)
+      return { ok: true, status: 200, body: new Response(chunks.join('') + 'data: [DONE]\n\n').body }
     }
     const prompt: string = body.messages.at(-1).content
-    const content = prompt.startsWith('Expand the question')
-      ? '["lasers","method","激光"]'
-      : '{"selectedIds":["p1-0"],"sufficient":true,"bridgeTerms":[]}'
+    const content = prompt.startsWith('Based on the following conversation')
+      ? 'lasers'
+      : prompt.startsWith('Expand the question')
+        ? '["lasers","method","激光"]'
+        : JSON.stringify({ selectedIds, sufficient: true, bridgeTerms: [] })
     return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) }
   }) as unknown as typeof fetch
 }
@@ -119,6 +122,184 @@ describe('SAG2 product index lifecycle', () => {
     expect(sources.map(s => [s.startPage, s.endPage])).toEqual([[1, 1], [1, 1]])
     expect(fetch).toHaveBeenCalledTimes(5)
   })
+  it('keeps the submitted scope even if the selection changes before the assistant is created', async () => {
+    const store = useChatStore()
+    const conv = await store.newConversation('t', ['p'])
+    await store.sendMessage(conv.id, 'lasers', undefined, () => {
+      conv.documentIds.splice(0, 1, 'q')
+    })
+    expect(conv.messages[1].sources?.map(source => source.documentId)).toEqual(['p'])
+    expect(conv.documentIds).toEqual(['q'])
+  })
+
+  it.each(['retryMessage', 'continueMessage'] as const)('%s restores the original scope after reload and ignores later turns', async action => {
+    const store = useChatStore()
+    const conv = await store.newConversation('t', ['p'])
+    mockCompletion('First [S2]')
+    await store.sendMessage(conv.id, 'lasers')
+    await store.syncDocumentIds(conv.id, ['q'])
+    mockCompletion('Other paper answer')
+    await store.sendMessage(conv.id, 'later question')
+
+    // Rebuild the messages from the actual writes. The scope must survive a fresh store.
+    const messages = vi.mocked(window.db.chat.addMessage).mock.calls.map(([row]) => {
+      const saved = { ...row, sources: [] }
+      for (const [id, patch] of vi.mocked(window.db.chat.updateMessage).mock.calls) {
+        if (id === row.id) Object.assign(saved, patch)
+      }
+      return saved
+    })
+    expect(JSON.parse(messages[1].context!)).toMatchObject({ documentIds: ['p'] })
+    vi.mocked(window.db.chat.listConversations).mockResolvedValueOnce([{ ...conv, messages }])
+    setActivePinia(createPinia())
+    const restored = useChatStore()
+    await restored.init()
+    const conversation = restored.conversations[0]
+    const target = conversation.messages[1]
+    mockCompletion('New [S2]')
+    vi.mocked(window.db.document.get).mockClear()
+    await restored[action](conv.id, target.id)
+
+    expect(window.db.document.get).not.toHaveBeenCalledWith('q')
+    const body = JSON.parse(vi.mocked(fetch).mock.calls.at(-1)![1]!.body as string)
+    expect(body.messages[0].content).toContain('[Paper: Paper A]')
+    expect(JSON.stringify(body.messages)).not.toMatch(/Paper B|later question|Other paper answer/)
+    expect(target.sources?.map(source => source.documentId)).toEqual(['p'])
+    expect(target.content).toContain('paper-source:p:')
+    expect(conversation.documentIds).toEqual(['q'])
+    expect(conversation.messages[3].content).toBe('Other paper answer')
+  })
+
+  it('retries a failed multi-paper run with all original PDFs even without any saved sources', async () => {
+    const store = useChatStore()
+    const conv = await store.newConversation('t', ['p', 'q'])
+    mockCompletion('No evidence', [])
+    await expect(store.sendMessage(conv.id, 'lasers')).rejects.toThrow('未找到可引用的论文证据')
+    const target = conv.messages[1]
+    const placeholder = vi.mocked(window.db.chat.addMessage).mock.calls[1][0]
+    expect(JSON.parse(placeholder.context!)).toMatchObject({ documentIds: ['p', 'q'] })
+    await store.syncDocumentIds(conv.id, [])
+    mockCompletion('Answer')
+    await store.retryMessage(conv.id, target.id)
+    expect(target.sources?.map(source => source.documentId)).toEqual(['p', 'q'])
+  })
+
+  it.each(['retryMessage', 'continueMessage'] as const)('%s refuses a partially deleted scope without changing the answer', async action => {
+    const store = useChatStore()
+    const conv = await store.newConversation('t', ['p', 'q'])
+    await store.sendMessage(conv.id, 'lasers')
+    const target = conv.messages[1]
+    await store.syncDocumentIds(conv.id, ['q'])
+    vi.mocked(window.db.document.get).mockResolvedValueOnce(null)
+    vi.mocked(window.db.chat.updateMessage).mockClear()
+    vi.mocked(fetch).mockClear()
+    await expect(store[action](conv.id, target.id)).rejects.toThrow(/原.*论文.*删除/)
+    expect(window.db.chat.updateMessage).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalled()
+    expect(target).toMatchObject({ content: 'Answer', runStatus: 'completed' })
+  })
+
+  it.each([undefined, 'Selected evidence'])('preserves an empty scope after selecting a paper (context %s)', async context => {
+    const store = useChatStore()
+    const conv = await store.newConversation('t', [])
+    await store.sendMessage(conv.id, 'question', context)
+    await store.syncDocumentIds(conv.id, ['q'])
+    vi.mocked(window.db.document.get).mockClear()
+    await store.retryMessage(conv.id, conv.messages[1].id)
+    await store.continueMessage(conv.id, conv.messages[1].id)
+    expect(window.db.document.get).not.toHaveBeenCalled()
+    expect(extractPdfDocument).not.toHaveBeenCalled()
+    const body = JSON.parse(vi.mocked(fetch).mock.calls.at(-1)![1]!.body as string)
+    if (context) expect(body.messages[0].content).toContain(context)
+  })
+
+  it('recovers old answers from their saved sources instead of the current selection', async () => {
+    const store = useChatStore()
+    const conv = await store.newConversation('t', ['q'])
+    conv.messages.push(
+      { id: 'u', role: 'user', content: 'lasers', timestamp: 1 },
+      {
+        id: 'a', role: 'assistant', content: 'First', timestamp: 2,
+        sources: [{ documentId: 'p', label: 'p1' }, { documentId: 'p', label: 'p2' }],
+      },
+    )
+    await store.retryMessage(conv.id, 'a')
+    expect(conv.messages[1].sources?.map(source => source.documentId)).toEqual(['p'])
+    expect(JSON.parse(conv.messages[1].context!)).toMatchObject({ documentIds: ['p'] })
+  })
+
+  it.each([
+    { context: '', sources: [] },
+    { context: '', sources: [{ label: 'Deleted' }, { label: 'Surviving', documentId: 'q' }] },
+    { context: '{"kind":"paper-qa","documentIds":null}', sources: [] },
+  ])('stops when historical scope is missing, incomplete or damaged ($context, $sources)', async ({ context, sources }) => {
+    const store = useChatStore()
+    const conv = await store.newConversation('t', ['q'])
+    conv.messages.push(
+      { id: 'u', role: 'user', content: 'lasers', timestamp: 1 },
+      { id: 'a', role: 'assistant', content: 'First', timestamp: 2, context, sources },
+    )
+    await expect(store.continueMessage(conv.id, 'a')).rejects.toThrow('论文范围')
+    expect(fetch).not.toHaveBeenCalled()
+    expect(window.db.chat.updateMessage).not.toHaveBeenCalled()
+  })
+
+  it('saves a retryable failure without streaming when all selected papers lack evidence', async () => {
+    const store = useChatStore()
+    const conv = await store.newConversation('t', ['p', 'q'])
+    mockCompletion('Unsupported answer', [])
+
+    await expect(store.sendMessage(conv.id, 'lasers')).rejects.toThrow('未找到可引用的论文证据')
+
+    expect(vi.mocked(fetch).mock.calls.some(([, init]) => JSON.parse(init!.body as string).stream)).toBe(false)
+    const target = conv.messages.at(-1)!
+    expect(target).toMatchObject({ runStatus: 'failed', error: expect.stringContaining('所选论文'), content: '' })
+    expect(window.db.chat.updateMessage).toHaveBeenLastCalledWith(target.id, expect.objectContaining({
+      runStatus: 'failed', error: target.error,
+    }))
+  })
+  it('rejects an answer containing only invalid citations on send and retry, then recovers in place', async () => {
+    const store = useChatStore()
+    const conv = await store.newConversation('t', ['p'])
+    mockCompletion('[S999]')
+    await expect(store.sendMessage(conv.id, 'lasers')).rejects.toThrow('有效回答')
+    const target = conv.messages.at(-1)!
+    expect(target).toMatchObject({ content: '', runStatus: 'failed', error: expect.stringContaining('重试'), streaming: false })
+    expect(window.db.chat.updateMessage).toHaveBeenLastCalledWith(target.id, expect.objectContaining({
+      content: '', runStatus: 'failed', error: target.error,
+    }))
+
+    mockCompletion([' 【S999、s998】', '\n[fake](paper-source:other:3) '])
+    await expect(store.retryMessage(conv.id, target.id)).rejects.toThrow('有效回答')
+    expect(target).toMatchObject({ content: '', runStatus: 'failed', error: expect.stringContaining('重试') })
+    expect(window.db.chat.updateMessage).toHaveBeenLastCalledWith(target.id, expect.objectContaining({
+      content: '', runStatus: 'failed', error: target.error,
+    }))
+    expect(window.db.chat.updateMessage).not.toHaveBeenCalledWith(target.id, expect.objectContaining({ runStatus: 'completed' }))
+
+    mockCompletion(['[S999]', 'Answer [S2]'])
+    await store.retryMessage(conv.id, target.id)
+    expect(conv.messages).toHaveLength(2)
+    expect(target).toMatchObject({ runStatus: 'completed', content: expect.stringContaining('Answer [p2]'), error: '' })
+  })
+  it('fails an empty continuation after cleaning and preserves the previous answer and sources', async () => {
+    const store = useChatStore()
+    const conv = await store.newConversation('t', ['p'])
+    mockCompletion('Answer [S2]')
+    const previous = await store.sendMessage(conv.id, 'lasers')
+    const target = conv.messages.at(-1)!
+    const sources = target.sources
+    vi.mocked(window.db.chat.updateMessage).mockClear()
+    mockCompletion(['\n[S', '999] '], ['p0-0'])
+
+    await expect(store.continueMessage(conv.id, target.id)).rejects.toThrow('有效回答')
+
+    expect(target).toMatchObject({ content: previous, sources, runStatus: 'failed', error: expect.stringContaining('重试') })
+    expect(window.db.chat.updateMessage).toHaveBeenLastCalledWith(target.id, expect.objectContaining({
+      content: previous, runStatus: 'failed', error: target.error,
+    }))
+    expect(window.db.chat.updateMessage).not.toHaveBeenCalledWith(target.id, expect.objectContaining({ runStatus: 'completed' }))
+  })
   it('continues with SAG2 and retains the previous answer', async () => {
     const store = useChatStore()
     const conv = await store.newConversation('t', ['p'])
@@ -133,22 +314,31 @@ describe('SAG2 product index lifecycle', () => {
     const store = useChatStore()
     const conv = await store.newConversation('t', ['p'])
     await store.sendMessage(conv.id, 'question', 'Selected evidence')
+    await store.syncDocumentIds(conv.id, ['q'])
+    vi.mocked(window.db.document.get).mockClear()
+    await store.retryMessage(conv.id, conv.messages[1].id)
+    expect(window.db.document.get).toHaveBeenCalledWith('p')
+    expect(window.db.document.get).not.toHaveBeenCalledWith('q')
+    const body = JSON.parse(vi.mocked(fetch).mock.calls.at(-1)![1]!.body as string)
+    expect(body.messages[0].content).toContain('Selected evidence')
     expect(extractPdfDocument).not.toHaveBeenCalled()
     expect(conv.messages.at(-1)!.content).toBe('Answer')
   })
 })
 
-it('a requested forced rebuild waits for the in-flight build and then rebuilds', async () => {
-  const { createEk5Store } = await import('../utils/ek5/store')
+it('waits for the in-flight SAG2 build before forcing a fresh index', async () => {
   let release!: (doc: typeof ek5Doc) => void
   vi.mocked(extractPdfDocument).mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
-  const service = createEk5Store(async () => ek5Embedder)
+  const service = createSag2Store()
   const initial = service.load('p')
   await vi.waitFor(() => expect(extractPdfDocument).toHaveBeenCalledTimes(1))
   const forced = service.load('p', true)
+  expect(window.db.document.readPdfSource).toHaveBeenCalledTimes(1)
   release(ek5Doc)
-  await Promise.all([initial, forced])
+  const [first, rebuilt] = await Promise.all([initial, forced])
+  expect(rebuilt.index).not.toBe(first.index)
   expect(extractPdfDocument).toHaveBeenCalledTimes(2)
+  expect(window.db.index.set).toHaveBeenCalledTimes(2)
 })
 
 it('keeps sources bound to the submitted paper selection while indexing is pending', async () => {

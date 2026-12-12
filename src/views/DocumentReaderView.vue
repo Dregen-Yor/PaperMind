@@ -34,7 +34,13 @@
       <PaperAbstractPanel :document-id="documentId" @open-source="openSource" />
     </template>
     <template v-if="isPdf" #notes="{ navigate }">
-      <NotesPanel :document-id="documentId" @jump="page => navigate({ position: { mode: 'page', page } })" />
+      <NotesPanel
+        :document-id="documentId"
+        @jump="h => h.documentId === documentId && navigate({
+          position: { mode: 'page', page: h.pageNum },
+          highlightId: h.id,
+        })"
+      />
     </template>
   </DocumentReaderShell>
 </template>
@@ -42,6 +48,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
 import DocumentReaderShell from '../components/document/DocumentReaderShell.vue'
 import ChatPanel from '../components/ChatPanel.vue'
@@ -172,7 +179,15 @@ async function recover(request: { action: Exclude<DocumentRecoveryAction, 'retry
   }
   if (request.documentId !== documentId.value) return
   if (request.action === 'repair') await repairSource()
-  else if (request.action === 'open-external') await window.db.document.openSource(documentId.value)
+  else if (request.action === 'open-external') {
+    try {
+      await window.db.document.openSource(request.documentId)
+    } catch {
+      if (request.generation === reader.value?.state.generation && request.documentId === documentId.value) {
+        ElMessage.error('外部打开失败，请检查系统是否已安装可打开此文件的应用。')
+      }
+    }
+  }
 }
 watch([documentId, () => entry.value?.sourceHash, () => entry.value?.sourceSize, () => entry.value?.type, () => documentStore.loaded, () => isPdf.value ? chatStore.loaded : true], async () => {
   const generation = ++routeGeneration.value

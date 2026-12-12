@@ -66,9 +66,9 @@
           <button type="button" class="right-tab" :class="{ active: rightTab === 'summary' }" :aria-pressed="rightTab === 'summary'" @click="rightTab = 'summary'"><el-icon aria-hidden="true"><Document /></el-icon> 网页摘要</button>
         </div>
         <div v-show="rightTab === 'chat'" class="right-pane-content">
-          <WebQaPanel ref="qaPanel" :session="qa.currentSession.value" :sessions="qa.sessions.value"
-            :pages="history.pages.value" :selected-page-id="history.selectedPage.value?.id || ''"
-            :busy="qa.busy.value" :restoring-history="restoringHistory" :error="qa.error.value"
+          <WebQaPanel ref="qaPanel" :session="qaSession" :sessions="qaPage ? qa.sessions.value : []"
+            :pages="history.pages.value" :selected-page-id="qaPage?.id" :entry-url="qaEntryUrl"
+            :target-url="targetUrl" :busy="qa.busy.value" :restoring-history="restoringHistory || !qaPage" :error="qa.error.value"
             :streamed-text="qa.streamedText.value" :can-ask="canAsk" :model-name="chatStore.chatProfile.name"
             :profiles="chatStore.profiles" :profile-id="chatStore.chatProfile.id"
             @select-profile="chatStore.setChatProfileId($event)" @send="sendQuestion" @retry="retryQuestion"
@@ -77,6 +77,8 @@
         </div>
         <WebAbstractPanel v-if="rightTab === 'summary'" :page="history.selectedPage.value"
           :summaries="webSummary.summaries.value" :selected="webSummary.selectedSummary.value"
+          :source-match="webSummary.sourceMatch.value"
+          :comparison-error="history.comparisonError.value || previewState.error || routeRestoreError"
           :busy="webSummary.busy.value" :loading="webSummary.cacheLoading.value"
           :progress="webSummary.progress.value" :error="webSummary.error.value"
           @select-summary="webSummary.selectSummary" @generate="generateWebSummary" @stop="webSummary.cancel()" />
@@ -99,20 +101,24 @@ import { useWebQa } from '../composables/useWebQa'
 import { useWebSummary } from '../composables/useWebSummary'
 import { useWebPageHistory } from '../composables/useWebPageHistory'
 import { useChatStore } from '../stores/chat'
+import { useWebQaDraftStore } from '../stores/webQaDrafts'
 
 const window = globalThis.window
 const route = inject(routeLocationKey, null)
 const chatStore = useChatStore()
+const drafts = useWebQaDraftStore()
 function currentNavigation() {
   const state = previewState.value
-  if (state.loading || !state.visible || !state.url) throw new Error('网页尚未加载完成，请稍后重试')
+  if (state.loading || state.error || !state.visible || !state.url) throw new Error('网页尚未加载完成，请稍后重试')
   return { finalUrl: state.url, navigationGeneration: state.navigationGeneration }
 }
 const qa = useWebQa(currentNavigation)
 const history = useWebPageHistory(window.preview, window.db.webQa, qa)
 const webSummary = useWebSummary(history.selectedPage, history.currentSource, currentNavigation)
 const qaPanel = ref<InstanceType<typeof WebQaPanel>>()
-let draftOwner = 0
+let contextVersion = 0
+const resolvingQuestion = ref(false)
+const loadingSession = ref(false)
 const rightTab = ref<'chat' | 'summary'>('chat')
 const readerSplit = ref<HTMLElement>()
 const previewSlot = ref<HTMLElement>()
@@ -134,22 +140,43 @@ let unsubscribe: (() => void) | undefined
 let observer: ResizeObserver | undefined
 let resizing = false
 
-const canAsk = computed(() => !!history.selectedPage.value && previewState.value.visible && !previewState.value.loading)
+const targetUrl = computed(() => {
+  const state = previewState.value
+  return state.visible && !state.error ? state.url : ''
+})
+// A passive visit has no saved record until the user asks or generates a summary.
+// Keep the previous selection available for Back, but never display it as the new target.
+const qaPage = computed(() => targetUrl.value ? history.selectedForUrl(targetUrl.value) : history.selectedPage.value)
+const qaSession = computed(() => qaPage.value ? qa.currentSession.value : null)
+const qaEntryUrl = computed(() => qaPage.value?.entryUrl ?? targetUrl.value)
+const canAsk = computed(() => !!targetUrl.value && !previewState.value.loading && !!history.selectedPage.value
+  && !restoringHistory.value && !loadingSession.value && !resolvingQuestion.value)
 const superseded = (cause: unknown) => cause instanceof Error && cause.message === '网页选择已变化'
 
+function changeContext() {
+  contextVersion++
+  resolvingQuestion.value = false
+  loadingSession.value = false
+}
+
 function measuredBounds(): PreviewBounds {
-  const rect = previewSlot.value?.getBoundingClientRect()
-  return rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
-    : { x: 0, y: 0, width: 0, height: 0 }
+  const hidden = mobilePane.value === 'qa' && window.matchMedia('(max-width: 800px)').matches
+  if (hidden || !previewSlot.value) return { x: 0, y: 0, width: 0, height: 0 }
+  const { x, y, width, height } = previewSlot.value.getBoundingClientRect()
+  return { x, y, width, height, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight }
 }
 function syncBounds() {
-  if (!previewState.value.visible && !previewState.value.loading) return
-  const narrow = globalThis.matchMedia?.('(max-width: 800px)').matches ?? false
-  void window.preview.setBounds(narrow && mobilePane.value === 'qa'
-    ? { x: 0, y: 0, width: 0, height: 0 } : measuredBounds())
+  if (!mounted || (!previewState.value.visible && !previewState.value.loading)) return
+  void window.preview.setBounds(measuredBounds())
 }
-function setMobilePane(pane: 'web' | 'qa') { mobilePane.value = pane; void nextTick(syncBounds) }
-function setSplit(value: number) { splitRatio.value = Math.min(75, Math.max(30, value)); void nextTick(syncBounds) }
+function syncAfterTransition(event: TransitionEvent) {
+  const target = event.target
+  if (target instanceof Element && (target.contains(previewSlot.value ?? null) || target.matches('.sidebar'))) {
+    syncBounds()
+  }
+}
+function setMobilePane(pane: 'web' | 'qa') { mobilePane.value = pane }
+function setSplit(value: number) { splitRatio.value = Math.min(75, Math.max(30, value)) }
 function adjustSplit(delta: number) { setSplit(splitRatio.value + delta) }
 function startResize() { resizing = true; document.body.style.cursor = 'col-resize'; document.body.style.userSelect = 'none' }
 function stopResize() { resizing = false; document.body.style.cursor = ''; document.body.style.userSelect = '' }
@@ -169,62 +196,89 @@ async function resolvedNavigation(expected = currentNavigation()) {
     || page.id !== history.selectedPage.value?.id) throw new Error('网页已变化，请重试')
   return expected
 }
-async function sendQuestion(question: string) {
+async function sendQuestion(question: string, retry = false) {
+  if (!canAsk.value || qa.busy.value) return
   const profile = { ...chatStore.chatProfile }
-  const owner = ++draftOwner
-  const clearSubmitted = qaPanel.value?.submittedDraft()
+  const owner = contextVersion
+  const submitted = qaPanel.value?.submittedDraft(question)
+  // A preview event may have arrived before Vue renders the new composer.
+  if (!retry && (submitted?.entryUrl !== qaEntryUrl.value || submitted.sessionId !== (qaSession.value?.id ?? ''))) return
+  resolvingQuestion.value = true
+  inputError.value = ''
   try {
     const expected = await resolvedNavigation()
-    if (await qa.send(question, expected, profile) && owner === draftOwner) clearSubmitted?.()
-    await Promise.allSettled([qa.refresh(), history.refreshPages()])
+    if (!mounted || owner !== contextVersion) return
+    resolvingQuestion.value = false
+    const pageId = qa.selectedPageId.value
+    const success = retry
+      ? await qa.retry(expected, profile)
+      : await qa.send(question, expected, profile, submitted?.moveToSession)
+    if (success) submitted?.consume()
+    if (!mounted) return
+    if (owner !== contextVersion && qaPage.value?.id === pageId) void qa.refresh().catch(() => {})
+    await history.refreshPages().catch(() => {})
   } catch (cause) {
-    inputError.value = cause instanceof Error ? cause.message : '网页问答失败'
+    if (mounted && owner === contextVersion) inputError.value = cause instanceof Error ? cause.message : '网页问答失败'
+  } finally {
+    if (owner === contextVersion) resolvingQuestion.value = false
   }
 }
 async function retryQuestion() {
-  const profile = { ...chatStore.chatProfile }
-  try {
-    const session = qa.currentSession.value
-    const expected = await resolvedNavigation()
-    if (!session || session.id !== qa.currentSession.value?.id) throw new Error('网页已变化，请在当前网页重新提问')
-    await qa.retry(expected, profile)
-  } catch (cause) { inputError.value = cause instanceof Error ? cause.message : '网页问答失败' }
+  const question = qaSession.value?.messages.at(-2)
+  if (question?.role === 'user') await sendQuestion(question.content, true)
 }
 async function generateWebSummary(force: boolean) {
   if (webSummary.busy.value) return
   const profile = { ...chatStore.chatProfile }
-  const owner = draftOwner
+  const owner = contextVersion
   try {
     const expected = await resolvedNavigation()
+    if (!mounted || owner !== contextVersion) return
     await webSummary.generate(force, expected, profile)
-    if (!mounted || owner !== draftOwner) return
+    if (!mounted || owner !== contextVersion) return
     await history.refreshPages().catch(() => {})
   } catch (cause) {
-    if (mounted && owner === draftOwner) inputError.value = cause instanceof Error ? cause.message : '网页摘要生成失败'
+    if (mounted && owner === contextVersion) inputError.value = cause instanceof Error ? cause.message : '网页摘要生成失败'
   }
 }
 function startNewSession() {
-  if (restoringHistory.value) return
-  draftOwner++
+  if (restoringHistory.value || !qaPage.value) return
+  changeContext()
   qa.newSession()
 }
 async function loadSession(id: string) {
-  draftOwner++
-  try { await history.selectSession(id, history.selectedPage.value?.id) }
-  catch (cause) { inputError.value = cause instanceof Error ? cause.message : '网页会话读取失败' }
+  if (!qaPage.value) return
+  changeContext()
+  const owner = contextVersion
+  loadingSession.value = true
+  try {
+    await history.selectSession(id, qaPage.value.id)
+  } catch (cause) {
+    if (owner === contextVersion) inputError.value = cause instanceof Error ? cause.message : '网页会话读取失败'
+  } finally {
+    if (owner === contextVersion) loadingSession.value = false
+  }
 }
 async function openSavedSource() {
   const url = qa.currentSession.value?.messages.findLast(message => message.role === 'user')?.sourceUrl
     ?? history.selectedPage.value?.entryUrl
   if (url) await openUrl(url)
 }
+function syncAddress(fallback: string) {
+  if (!editing.value) address.value = previewState.value.url || fallback
+}
 async function openUrl(url: string) {
+  changeContext()
+  const version = ++routeVersion
+  restoringHistory.value = true
   inputError.value = ''
   try {
     const page = await history.openExplicit(url, measuredBounds())
-    address.value = page.lastFinalUrl
+    if (version === routeVersion) syncAddress(page.lastFinalUrl)
   } catch (cause) {
     if (!superseded(cause)) inputError.value = cause instanceof Error ? cause.message : '网页未能打开，请重试。'
+  } finally {
+    if (version === routeVersion) restoringHistory.value = false
   }
 }
 async function openAddress() {
@@ -245,15 +299,19 @@ async function onDrop(event: DragEvent) {
   await openAddress()
 }
 async function selectPage(id: string) {
-  draftOwner++
+  changeContext()
   cancelRouteRestore()
+  const version = routeVersion
+  restoringHistory.value = true
   inputError.value = ''
   try {
-    await history.selectPage(id, measuredBounds())
-    address.value = history.selectedPage.value?.lastFinalUrl ?? address.value
-    await nextTick(syncBounds)
+    const selected = await history.selectPage(id, measuredBounds())
+    if (!selected || version !== routeVersion) return
+    syncAddress(history.selectedPage.value?.lastFinalUrl ?? address.value)
   } catch (cause) {
     if (!superseded(cause)) inputError.value = cause instanceof Error ? cause.message : '网页暂时无法打开'
+  } finally {
+    if (version === routeVersion) restoringHistory.value = false
   }
 }
 async function removePage(id: string) {
@@ -261,8 +319,10 @@ async function removePage(id: string) {
     await ElMessageBox.confirm('将删除此网页记录、全部问答会话和摘要。确认删除？', '删除网页记录', { type: 'warning' })
   } catch { return }
   try {
+    const page = history.pages.value.find(item => item.id === id)
     webSummary.cancelPage(id)
     await history.removePage(id)
+    if (page) drafts.removePage(page.entryUrl)
     if (!history.selectedPage.value) await window.preview.close().catch(() => {})
   } catch (cause) { inputError.value = cause instanceof Error ? cause.message : '网页记录删除失败' }
 }
@@ -277,6 +337,7 @@ function openExternal() {
 function cancelRouteRestore() { routeVersion++; restoringHistory.value = false; routeRestoreError.value = '' }
 
 async function restoreRoute() {
+  changeContext()
   const version = ++routeVersion
   const pageId = typeof route?.query.page === 'string' ? route.query.page : ''
   const sessionId = typeof route?.query.session === 'string' ? route.query.session : undefined
@@ -292,7 +353,7 @@ async function restoreRoute() {
     const session = latestWebSession(sessions, pageId, sessionId)
     await history.selectPage(pageId, measuredBounds(), session?.id)
     if (!mounted || version !== routeVersion) return
-    address.value = history.selectedPage.value?.lastFinalUrl ?? page.entryUrl
+    syncAddress(history.selectedPage.value?.lastFinalUrl ?? page.entryUrl)
   } catch (cause) {
     if (mounted && version === routeVersion) routeRestoreError.value = cause instanceof Error ? cause.message : '网页记录读取失败'
   } finally {
@@ -306,25 +367,27 @@ onMounted(async () => {
     const previous = previewState.value
     const changed = previous.navigationGeneration !== next.navigationGeneration || previous.url !== next.url
     if (changed || next.loading && !previous.loading || next.error) {
-      draftOwner++
+      changeContext()
       history.invalidateNavigation()
     }
     previewState.value = next
     if (changed || previous.loading !== next.loading || previous.error !== next.error) {
       webSummary.navigationChanged(next.url, next.visible && !next.loading && !next.error, !!next.error)
     }
-    const page = history.selectedPage.value
-    if (page && next.visible && !next.loading && !next.error && (changed || previous.loading)
-      && (next.url === page.entryUrl || next.url === page.lastFinalUrl)) {
+    const page = history.selectedForUrl(next.url)
+    if (page && targetUrl.value && !next.loading && !restoringHistory.value && (changed || previous.loading)) {
       void history.compareCurrent(page, currentNavigation())
+      void qa.refresh().catch(() => {})
     }
     if (!editing.value) address.value = next.url
     if (next.visible) inputError.value = ''
-    void nextTick(syncBounds)
   })
   observer = new ResizeObserver(syncBounds)
   if (previewSlot.value) observer.observe(previewSlot.value)
+  if (readerSplit.value) observer.observe(readerSplit.value)
   window.addEventListener('resize', syncBounds)
+  window.visualViewport?.addEventListener('resize', syncBounds)
+  document.addEventListener('transitionend', syncAfterTransition)
   window.addEventListener('mousemove', onMove)
   window.addEventListener('mouseup', stopResize)
   await nextTick()
@@ -338,6 +401,8 @@ onBeforeUnmount(() => {
   observer?.disconnect()
   unsubscribe?.()
   window.removeEventListener('resize', syncBounds)
+  window.visualViewport?.removeEventListener('resize', syncBounds)
+  document.removeEventListener('transitionend', syncAfterTransition)
   window.removeEventListener('mousemove', onMove)
   window.removeEventListener('mouseup', stopResize)
   void window.preview.close()
@@ -347,7 +412,8 @@ watch(() => [route?.query.page, route?.query.session], () => { if (mounted) void
 watch(history.lastOpenedPage, opened => {
   if (opened) void webSummary.refresh(opened)
 })
-watch(splitRatio, () => { void nextTick(syncBounds) })
+// A toolbar notice can move the slot without changing its size.
+watch([previewState, inputError, restoringHistory, splitRatio, mobilePane], syncBounds, { flush: 'post' })
 </script>
 
 <style scoped>

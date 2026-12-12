@@ -34,8 +34,6 @@ beforeEach(() => {
   db().document.readPdfSource.mockResolvedValue('YQ==')
   db().documentSummary.get.mockReset().mockResolvedValue(null)
   db().documentSummary.save.mockReset().mockResolvedValue({})
-  db().documentSummary.parse.mockClear()
-  db().docling.convert.mockClear()
   db().settings.get.mockResolvedValue(null)
   db().chat.listConversations.mockResolvedValue([])
   db().index.list.mockResolvedValue([])
@@ -46,8 +44,6 @@ beforeEach(() => {
     reports.set(saved.documentId, saved)
     return saved
   })
-  db().abstractCheckpoint.get.mockReset().mockResolvedValue(null)
-  db().abstractCheckpoint.save.mockReset().mockResolvedValue(undefined)
 
   vi.stubGlobal('fetch', vi.fn((_url, init) => new Promise(resolve => {
     requests.push({ resolve, signal: init.signal })

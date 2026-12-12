@@ -1,5 +1,78 @@
 import { describe, expect, it } from 'vitest'
-import { normalizeSourceList, isJumpable, sourceRouteQuery, sourceFromRouteQuery } from '../utils/sourceRef'
+import { dedupeSourceRefs, normalizeSourceList, isJumpable, sourceRouteQuery, sourceFromRouteQuery } from '../utils/sourceRef'
+
+describe('dedupeSourceRefs', () => {
+  const abstract = { label: 'Abstract · 第 1 页', documentId: 'p1', startPage: 0, endPage: 0 }
+  const region = { x: 0.1, y: 0.2, width: 0.4, height: 0.08 }
+
+  it('preserves the first source and keeps distinct documents and page ranges in order', () => {
+    const otherDocument = { ...abstract, documentId: 'p2' }
+    const otherPage = { ...abstract, startPage: 1, endPage: 1 }
+    const otherRange = { ...abstract, endPage: 2 }
+    const duplicate = { ...abstract, label: '  ＡＢＳＴＲＡＣＴ\t· 第 1 页 ' }
+    expect(dedupeSourceRefs([abstract, otherDocument, otherPage, duplicate, otherRange]))
+      .toEqual([abstract, otherDocument, otherPage, otherRange])
+  })
+
+  it('keeps distinct quotes and regions on one page while collapsing equivalent evidence', () => {
+    const first = { ...abstract, quote: '1.23% accuracy.', region }
+    const otherQuote = { ...first, quote: '12.3% accuracy.' }
+    const otherRegion = { ...first, region: { ...region, y: 0.5 } }
+    const duplicate = {
+      ...first,
+      label: '  ＡＢＳＴＲＡＣＴ\t· 第 1 页 ',
+      quote: ' １.２３％  ACCURACY. ',
+      region: { width: 0.4, height: 0.08, y: 0.2, x: 0.1 },
+    }
+    expect(dedupeSourceRefs([first, otherQuote, otherRegion, duplicate]))
+      .toEqual([first, otherQuote, otherRegion])
+  })
+
+  it.each([{ quote: 'The abstract' }, { region }])('upgrades page-only and legacy copies to %o in place', evidence => {
+    const legacy = { label: abstract.label }
+    const intro = { label: 'Introduction', documentId: 'p1', startPage: 1 }
+    const page = { label: '  ＡＢＳＴＲＡＣＴ\t· 第 1 页 ', documentId: 'p1', startPage: 0 }
+    const precise = { ...abstract, ...evidence }
+    expect(dedupeSourceRefs([legacy, intro, page, precise])).toEqual([precise, intro])
+    expect(dedupeSourceRefs([precise, page, legacy])).toEqual([precise])
+  })
+
+  it('uses existing evidence to resolve legacy references without guessing between quotes', () => {
+    const legacy = { label: abstract.label }
+    const first = { ...abstract, quote: 'A' }
+    const second = { ...abstract, quote: 'B' }
+    expect(dedupeSourceRefs([{ ...legacy, quote: 'B' }, first, second])).toEqual([second, first])
+    expect(dedupeSourceRefs([legacy, abstract, first, second])).toEqual([legacy, first, second])
+  })
+
+  it('fills missing jump fields from the only page without discarding legacy evidence', () => {
+    const legacy = { label: 'abstract · 第 1 页', quote: 'The abstract', region }
+    const precise = { ...abstract, quote: legacy.quote, region }
+    expect(normalizeSourceList([abstract, legacy])).toEqual([precise])
+    expect(normalizeSourceList([legacy, abstract])).toEqual([precise])
+    const otherDocument = { ...abstract, documentId: 'p2' }
+    expect(normalizeSourceList([legacy, abstract, otherDocument])).toEqual([legacy, abstract, otherDocument])
+  })
+
+  it('does not attach a legacy quote to an unrelated region on the same page', () => {
+    const legacy = { label: abstract.label, quote: 'The abstract' }
+    const located = { ...abstract, region }
+    expect(dedupeSourceRefs([legacy, located])).toEqual([{ ...abstract, quote: legacy.quote }, located])
+  })
+
+  it('uses the jumpable source at the position of a matching incomplete source', () => {
+    const legacy = { label: abstract.label, documentId: abstract.documentId }
+    const intro = { label: 'Introduction · 第 2 页', documentId: 'p1', startPage: 1, endPage: 1 }
+    const jumpable = { ...abstract, quote: 'The abstract' }
+    expect(dedupeSourceRefs([legacy, intro, jumpable, { label: abstract.label }])).toEqual([jumpable, intro])
+  })
+
+  it('keeps an incomplete source when there is more than one compatible destination', () => {
+    const legacy = { label: abstract.label }
+    const otherDocument = { ...abstract, documentId: 'p2' }
+    expect(dedupeSourceRefs([legacy, abstract, otherDocument, legacy])).toEqual([legacy, abstract, otherDocument])
+  })
+})
 
 describe('来源归一（#1）', () => {
   it('跨论文跳转保留句子与区域定位，并拒绝无效坐标', () => {
@@ -34,6 +107,20 @@ describe('来源归一（#1）', () => {
     ])
     expect(refs.map(isJumpable)).toEqual([true, true, false])
     expect(JSON.stringify(refs)).not.toContain('paperId')
+  })
+  it('deduplicates saved strings and structured references after normalization', () => {
+    const abstract = { label: 'Abstract', documentId: 'p1', startPage: 0, endPage: 0, quote: 'The abstract' }
+    const otherPage = { ...abstract, startPage: 1, endPage: 1 }
+    const otherDocument = { ...abstract, documentId: 'p2' }
+    expect(normalizeSourceList([
+      { label: 'abstract', paperId: 'p1', endPage: 0 },
+      'Introduction',
+      '  Introduction  ',
+      abstract,
+      { label: 'Abstract', paperId: 'p1', startPage: 0, endPage: 0 },
+      otherPage,
+      otherDocument,
+    ])).toEqual([abstract, { label: 'Introduction' }, otherPage, otherDocument])
   })
   it('脏输入被丢弃或降级，不崩溃', () => {
     expect(normalizeSourceList(null)).toEqual([])

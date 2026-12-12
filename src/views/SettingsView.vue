@@ -119,18 +119,6 @@
         </div>
       </section>
 
-      <section class="settings-card" data-test="docling-settings">
-        <h3>官方 Docling 文档解析服务</h3>
-        <p class="card-desc">论文 PDF、OCR、公式和表格解析内容会发送到 PaperMind 官方服务。服务地址、访问认证和解析能力均由项目统一维护。</p>
-        <div class="setting-row">
-          <label>官方服务地址</label>
-          <span>{{ OFFICIAL_DOCLING_CONFIG.baseUrl }}</span>
-        </div>
-        <div class="action-row">
-          <el-button data-test="docling-test" :loading="testingDocling" @click="testDocling">测试连接</el-button>
-        </div>
-      </section>
-
       <!-- ── 数据管理 ── -->
       <section class="settings-card">
         <h3>数据管理</h3>
@@ -329,7 +317,7 @@ import { routerKey } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
 import {
-  useChatStore, PROMPT_TEMPLATES,
+  useChatStore, PROMPT_TEMPLATES, ChatProfileActivationError,
   UNLIMITED_MAX_TOKENS, CAPPED_MAX_TOKENS_DEFAULT,
   type LLMProfile,
 } from '../stores/chat'
@@ -337,7 +325,6 @@ import { storeToRefs } from 'pinia'
 import { useDocumentStore } from '../stores/document'
 import { previewBackup, type BackupPreview } from '../utils/backupPreview'
 import { modelIconUrl } from '../utils/modelIcons'
-import { OFFICIAL_DOCLING_CONFIG } from '../utils/doclingConfig'
 import { DEFAULT_SAG2_DECISION_CONFIG, normalizeSystemOneBaseUrl, type Sag2DecisionConfig } from '../utils/sag2/decisionConfig'
 import { probeSystemOne } from '../utils/sag2/systemOneDecision'
 
@@ -352,7 +339,6 @@ const { profiles, chatProfileId, sag2DecisionConfig } =
 const chatProfileIdLocal = ref(chatProfileId.value)
 const savingChatProfile = ref(false)
 watch(chatProfileId, id => { if (!savingChatProfile.value) chatProfileIdLocal.value = id })
-const testingDocling = ref(false)
 const rebuildingIndexes = ref(false)
 
 const sag2Draft = reactive<Sag2DecisionConfig>({ ...sag2DecisionConfig.value })
@@ -556,12 +542,20 @@ function openEdit(p: LLMProfile) {
 }
 
 async function saveProfile() {
-  if (editingId.value) {
-    await chatStore.updateProfile(editingId.value, { ...form })
-    ElMessage.success('配置已更新')
-  } else {
-    await chatStore.addProfile({ ...form })
-    ElMessage.success('配置已添加')
+  try {
+    if (editingId.value) {
+      await chatStore.updateProfile(editingId.value, { ...form })
+      ElMessage.success('配置已更新')
+    } else {
+      await chatStore.addProfile({ ...form })
+      ElMessage.success('配置已添加')
+    }
+  } catch (error) {
+    if (!(error instanceof ChatProfileActivationError)) {
+      ElMessage.error('配置保存失败，请重试')
+      return
+    }
+    ElMessage.warning(error.message)
   }
   dialogVisible.value = false
 }
@@ -594,13 +588,6 @@ async function saveChatProfileSelection(id: string) {
   }
   finally { savingChatProfile.value = false }
 }
-async function testDocling() {
-  testingDocling.value = true
-  try { ElMessage.success(await window.db.docling.testConnection()) }
-  catch (error) { ElMessage.error(error instanceof Error ? error.message : '连接失败') }
-  finally { testingDocling.value = false }
-}
-
 async function onContextLimitChange(value: number | undefined) {
   if (value === undefined) return
   try { await chatStore.setRetrievalContextChars(value) }
@@ -629,6 +616,10 @@ const exportDialogVisible = ref(false)
 const exportIncludeApiKey = ref(false)
 const exporting = ref(false)
 
+watch(exportDialogVisible, () => {
+  exportIncludeApiKey.value = false
+}, { flush: 'sync' })
+
 async function doExport() {
   exporting.value = true
   try {
@@ -642,6 +633,8 @@ async function doExport() {
   } catch (err) {
     ElMessage.error(`导出失败：${err instanceof Error ? err.message : '未知错误'}`)
   } finally {
+    // 取消保存或导出失败会保留弹窗，重试时须重新勾选明文凭据。
+    exportIncludeApiKey.value = false
     exporting.value = false
   }
 }
@@ -789,7 +782,7 @@ async function clearData() {
   transition: border-color 0.15s var(--ease-out);
 }
 .profile-row:hover { border-color: var(--border-light); }
-.profile-row.is-chat, .profile-row.is-index { border-color: var(--border-light); background: var(--bg-base); box-shadow: inset 3px 0 0 var(--accent); }
+.profile-row.is-chat { border-color: var(--border-light); background: var(--bg-base); box-shadow: inset 3px 0 0 var(--accent); }
 .profile-info { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; flex: 1; }
 .profile-name { font-size: 14px; font-weight: 600; color: var(--text-primary); }
 .profile-sub { font-size: 12px; color: var(--text-muted); }
@@ -802,7 +795,6 @@ async function clearData() {
   letter-spacing: 0.3px;
 }
 .badge-chat { background: var(--accent-dim); color: var(--accent); }
-.badge-index { background: var(--gold-dim); color: var(--gold); }
 .profile-actions { display: flex; gap: 6px; flex-shrink: 0; }
 .tooltip-wrap { display: inline-flex; }
 
@@ -815,16 +807,7 @@ async function clearData() {
 }
 .setting-row label { width: 80px; font-size: 13px; color: var(--text-secondary); flex-shrink: 0; }
 
-.card-desc.inline-hint { margin-bottom: 0; font-size: 12px; }
-
 .action-row { display: flex; gap: 8px; flex-wrap: wrap; }
-.abstract-token-row { display: flex; gap: 8px; }
-.card-desc code {
-  color: var(--accent);
-  background: var(--bg-elevated);
-  padding: 1px 5px;
-  border-radius: 4px;
-}
 
 /* About */
 .about { display: flex; align-items: center; gap: 14px; }
@@ -838,11 +821,6 @@ async function clearData() {
 }
 
 /* Dialog form */
-.profile-form .form-row-two {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 16px;
-}
 .slider-row { display: flex; align-items: center; gap: 10px; width: 100%; }
 .slider-val { font-size: 12px; color: var(--accent); min-width: 32px; text-align: right; }
 .slider-hint { font-size: 12px; color: var(--text-muted); margin: 4px 0 0; }
@@ -906,9 +884,6 @@ async function clearData() {
   .profile-badges { margin-left: 0; }
   .setting-row { flex-direction: column; align-items: flex-start; gap: 8px; }
   .setting-row :deep(.el-select) { max-width: 100%; width: 100% !important; }
-  .abstract-token-row { flex-direction: column; align-items: stretch; }
-  .profile-form .form-row-two { grid-template-columns: 1fr; gap: 0; }
   .action-row .el-button { font-size: 12px; }
-  .card-desc code { overflow-wrap: anywhere; }
 }
 </style>

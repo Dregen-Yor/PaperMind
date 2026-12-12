@@ -241,10 +241,6 @@ export function normalizeWebQaBackup(value: unknown): LegacyWebQaBackup {
   return { pages, snapshots: normalizedSnapshots, sessions: normalizedSessions, messages: normalizedMessages }
 }
 
-export function validateWebQaBackup(value: unknown): void {
-  normalizeWebQaBackup(value)
-}
-
 export function validateChatMessageWrite(value: unknown): asserts value is ChatMessageWrite {
   const message = object(value, '聊天消息')
   string(message.id, '消息 ID')

@@ -4,14 +4,18 @@ import { createPinia } from 'pinia'
 import PaperAbstractPanel from '../components/PaperAbstractPanel.vue'
 import { useChatStore } from '../stores/chat'
 
+const push = vi.fn()
+vi.mock('vue-router', () => ({ useRouter: () => ({ push }) }))
+
 const db = () => (globalThis as any).mockDb
 const stubs = {
-  ElButton: { template: '<button @click="$emit(\'click\')"><slot /></button>' },
+  ElButton: { emits: ['click'], template: '<button @click="$emit(\'click\')"><slot /></button>' },
   ElIcon: true,
   MarkdownContent: { props: ['content'], template: '<div class="rendered-report">{{ content }}</div>' },
 }
 
 beforeEach(() => {
+  push.mockClear()
   db().paperAbstract.get.mockReset().mockResolvedValue(null)
   db().documentSummary.get.mockReset().mockResolvedValue(null)
 })
@@ -48,6 +52,7 @@ describe('paper abstract panel', () => {
       ? { sourceHash: 'hash', payload: JSON.stringify({ content, parserKey: 'docling-summary-v1', truncated: true }) }
       : null)
     const pinia = createPinia()
+    useChatStore(pinia).chatProfile.apiKey = 'test'
     const regenerate = vi.spyOn(useChatStore(pinia), 'generatePaperAbstract').mockResolvedValue({
       documentId: 'paper', content: '# New report', sources: [], truncated: false, updatedAt: 2,
     })
@@ -60,34 +65,83 @@ describe('paper abstract panel', () => {
     wrapper.unmount()
   })
 
-  it('waits for the button before starting and displays the saved result', async () => {
+  it.each([
+    { action: '生成摘要', saved: false, truncated: false, force: false },
+    { action: '重新生成', saved: true, truncated: false, force: true },
+    { action: '继续生成', saved: true, truncated: true, force: false },
+  ])('discloses the destination and PDF data before $action, and blocks a missing key', async ({ action, saved, truncated, force }) => {
+    if (saved) db().paperAbstract.get.mockResolvedValue({ documentId: 'paper', content: '# Old', sources: [], truncated, updatedAt: 1 })
     const pinia = createPinia()
-    const generate = vi.spyOn(useChatStore(pinia), 'generatePaperAbstract').mockResolvedValue({
+    const store = useChatStore(pinia)
+    store.chatProfile.model = 'vision-test'
+    store.chatProfile.baseUrl = 'https://summary.example:8443/private-path/v1'
+    const generate = vi.spyOn(store, 'generatePaperAbstract').mockResolvedValue({
       documentId: 'paper', content: '# Fresh report', sources: [], truncated: false, updatedAt: 2,
     })
     const wrapper = shallowMount(PaperAbstractPanel, { props: { documentId: 'paper' }, global: { plugins: [pinia], stubs } })
     await flushPromises()
-    expect(wrapper.text()).toContain('生成摘要')
+    const button = wrapper.get('button')
+    expect(button.text()).toBe(action)
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[role="alert"]').text()).toContain('API Key')
+    if (saved) expect(wrapper.get('.rendered-report').text()).toContain('Old')
+    await button.trigger('click')
+    await wrapper.get('.model-settings').trigger('click')
+    expect(push).toHaveBeenCalledWith('/settings')
     expect(generate).not.toHaveBeenCalled()
-    await wrapper.find('button').trigger('click')
+
+    store.chatProfile.apiKey = 'private-key'
     await flushPromises()
-    expect(generate).toHaveBeenCalledWith('paper', false)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(button.attributes('disabled')).toBeUndefined()
+    const disclosure = wrapper.get('.abstract-disclosure')
+    expect(button.attributes('aria-describedby')).toBe(disclosure.attributes('id'))
+    expect(disclosure.text()).toContain('vision-test')
+    expect(disclosure.text()).toContain('OpenAI')
+    expect(disclosure.text()).toContain('summary.example:8443')
+    expect(disclosure.text()).toContain('PDF 文本')
+    expect(disclosure.text()).toContain('整页图片')
+    expect(disclosure.text()).toContain('发送给该模型服务')
+    if (truncated) expect(disclosure.text()).toContain('已有摘要')
+    expect(wrapper.html()).not.toMatch(/private-key|private-path/)
+    expect(generate).not.toHaveBeenCalled()
+    await button.trigger('click')
+    await flushPromises()
+    expect(generate).toHaveBeenCalledExactlyOnceWith('paper', force)
     expect(wrapper.find('.rendered-report').text()).toContain('Fresh report')
     wrapper.unmount()
   })
 
-  it('lets a saved report be regenerated with the current PDF summary pipeline', async () => {
-    db().paperAbstract.get.mockResolvedValue({ documentId: 'paper', content: '# Old', sources: [], truncated: false, updatedAt: 1 })
+  it.each(['anthropic', 'ollama'] as const)('blocks %s before the user can start a summary', async provider => {
     const pinia = createPinia()
-    const generate = vi.spyOn(useChatStore(pinia), 'generatePaperAbstract').mockResolvedValue({
-      documentId: 'paper', content: '# New', sources: [], truncated: false, updatedAt: 2,
-    })
+    const store = useChatStore(pinia)
+    store.chatProfile.provider = provider
+    store.chatProfile.apiKey = 'test'
+    const generate = vi.spyOn(store, 'generatePaperAbstract')
     const wrapper = shallowMount(PaperAbstractPanel, { props: { documentId: 'paper' }, global: { plugins: [pinia], stubs } })
     await flushPromises()
-    await wrapper.find('button').trigger('click')
+    expect(wrapper.text().toLowerCase()).toContain(provider)
+    expect(wrapper.get('[role="alert"]').text()).toContain('OpenAI')
+    expect(wrapper.get('button').attributes('disabled')).toBeDefined()
+    await wrapper.get('button').trigger('click')
+    expect(generate).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('shows the running destination until the job finishes, then reflects the new selection', async () => {
+    const pinia = createPinia()
+    const store = useChatStore(pinia)
+    store.paperAbstractStates.paper = { generating: true, report: null, error: '', target: 'vision-first · OpenAI 兼容 · first.example' }
+    store.chatProfile.model = 'vision-next'
+    const wrapper = shallowMount(PaperAbstractPanel, { props: { documentId: 'paper' }, global: { plugins: [pinia], stubs } })
     await flushPromises()
-    expect(generate).toHaveBeenCalledWith('paper', true)
-    expect(wrapper.find('.rendered-report').text()).toContain('New')
+    expect(wrapper.text()).toContain('vision-first')
+    expect(wrapper.text()).not.toContain('vision-next')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    store.paperAbstractStates.paper.generating = false
+    await flushPromises()
+    expect(wrapper.text()).toContain('vision-next')
+    expect(wrapper.get('[role="alert"]').text()).toContain('API Key')
     wrapper.unmount()
   })
 

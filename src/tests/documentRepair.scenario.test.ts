@@ -88,14 +88,21 @@ describe('repairing a document whose source file is missing', () => {
     expect(readFileSync(filePath()).equals(largePdf)).toBe(true)
   })
 
-  it('reattaches verified bytes to the same document while preserving metadata, notes and chat associations', async () => {
+  it.each(['repair', 'selectAndImport'])('preserves metadata, notes and chat associations when restoring the original via %s', async mode => {
     const before = saved()
     const notes = highlightApi.listByDocument('saved-paper')
     const conversations = chatApi.listConversations()
     expect(await invoke('document:sourceUrl', 'saved-paper')).toBeNull()
-    const result = await repair('saved-paper', bytes)
-    expect(result).toMatchObject({ success: true })
-    expect(JSON.stringify(result)).not.toContain(root)
+    if (mode === 'repair') {
+      expect(await repair('saved-paper', bytes)).toEqual({ success: true, outcome: 'repaired', document: before })
+    } else {
+      const selected = join(mkdtempSync(join(root, 'picked-')), 'renamed.pdf')
+      writeFileSync(selected, bytes)
+      environment.selected = [selected]
+      expect(await invoke('document:selectAndImport', 'default')).toEqual([{ success: true, outcome: 'repaired', document: before }])
+      expect(await invoke('document:selectAndImport', 'default')).toEqual([{ success: true, outcome: 'existing', document: before }])
+    }
+    expect(await invoke('document:list')).toEqual([before])
     expect(readFileSync(filePath())).toEqual(bytes)
     expect(await invoke('document:sourceUrl', 'saved-paper')).toBe('papermind-document://saved-paper/source')
     expect(readPdfSource('saved-paper', '解析')?.bytes).toEqual(bytes)

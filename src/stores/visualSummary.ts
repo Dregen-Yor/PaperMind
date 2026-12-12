@@ -3,8 +3,12 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import type { LLMProfile } from './chat'
 import { ASSET_ID_PATTERN, isParsedDocument } from '../utils/doclingDocument'
+import { snapshotLlmProfile } from '../utils/llmProfile'
 import { MULTIMODAL_PDF_PARSER_KEY, prepareMultimodalPdfSummary, resolveCroppedSummaryAssets } from '../utils/multimodalPdfSummary'
-import { parsedSummaryFingerprint, PARSED_SUMMARY_PROMPT_VERSION, requestParsedSummary, type ParsedSummaryInput } from '../utils/parsedSummary'
+import {
+  parsedSummaryFingerprint, parsedSummaryProfileError, PARSED_SUMMARY_PROMPT_VERSION, requestParsedSummary,
+  requireParsedSummaryProfile, type ParsedSummaryInput,
+} from '../utils/parsedSummary'
 import { replaceSummaryAssets, type VisualReport, type VisualSummaryResult } from '../utils/visualSummary'
 
 export interface VisualSummaryState {
@@ -102,19 +106,28 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
     }
     return state
   }
-  async function prepare(input: ParsedSummaryInput, _profile?: LLMProfile): Promise<ParsedSummaryInput> {
+  async function prepare(input: ParsedSummaryInput, profile?: LLMProfile): Promise<ParsedSummaryInput> {
     requireDocumentSummaryKind(input.kind)
+    if (profile) requireParsedSummaryProfile(profile)
     if (!isParsedDocument(input.document) || !input.document.items.length) throw new Error('原文未解析出可用于摘要的材料')
     bindVersion(input)
     await requirePdfDocument(input.sourceId)
     return input
   }
-  async function prepareSource(sourceId: string) {
+  async function preparePaper(sourceId: string, profile?: LLMProfile) {
     const key = keyOf('paper', sourceId)
-    const existing = preparations.get(key)
-    if (existing) return existing
     const revision = revisions.get(key) ?? 0
     const state = stateFor(key)
+    // 每个调用方先检查自己的配置，再复用同一文档的准备任务。
+    const error = profile ? parsedSummaryProfileError(profile) : '请先配置 PDF 摘要模型'
+    if (error) {
+      await requirePdfDocument(sourceId)
+      check(key, revision)
+      if (!state.preparing && !state.generating) state.error = error
+      throw new Error(error)
+    }
+    const existing = preparations.get(key)
+    if (existing) return existing
     const controller = new AbortController()
     preparationControllers.set(key, controller)
     state.preparing = true
@@ -148,8 +161,9 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
   }
   async function generate(input: ParsedSummaryInput, requestedProfile: LLMProfile, force = false, previous = ''): Promise<VisualSummaryResult> {
     requireDocumentSummaryKind(input.kind)
-    const prepared = prepare(input)
-    const profile = { ...requestedProfile }, key = keyOf(input.kind, input.sourceId), state = stateFor(key)
+    const profile = snapshotLlmProfile(requestedProfile)
+    const key = keyOf(input.kind, input.sourceId), state = stateFor(key)
+    const prepared = prepare(input, profile)
     const revision = revisions.get(key) ?? 0
     // Reserve arrival order before asynchronous type checks and fingerprinting.
     const priorAdmission = admissions.get(key)
@@ -270,18 +284,19 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
       if (generationQueues.get(key) === task) generationQueues.delete(key)
     }
   }
-  async function preparePaper(documentId: string, _profile?: LLMProfile) {
-    return prepareSource(documentId)
-  }
-  async function generatePaper(documentId: string, profile: LLMProfile, force = false, previous = '') {
+  async function generatePaper(documentId: string, requestedProfile: LLMProfile, force = false, previous = '') {
+    const profile = snapshotLlmProfile(requestedProfile)
     const key = keyOf('paper', documentId), revision = revisions.get(key) ?? 0, state = stateFor(key)
+    const input = await preparePaper(documentId, profile)
+    check(key, revision)
     state.generating = true
     try {
-      const input = await prepareSource(documentId)
-      check(key, revision)
       return await generate(input, profile, force, previous)
     } catch (cause) {
-      if ((revisions.get(key) ?? 0) === revision) { state.error = cause instanceof Error ? cause.message : 'PDF 摘要失败'; state.generating = false }
+      if ((revisions.get(key) ?? 0) === revision) {
+        state.error = cause instanceof Error ? cause.message : 'PDF 摘要失败'
+        state.generating = false
+      }
       throw cause
     }
   }

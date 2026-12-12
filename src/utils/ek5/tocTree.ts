@@ -31,15 +31,10 @@ export interface TocTreeArtifact {
 }
 
 const CONFIG = {
-  version: 'toc-tree-v1',
   nativeMinimumNodes: 2,
   nativeMinimumDistinctPages: 2,
   minimumSelectableNodes: 2,
-  samePageRangesOverlap: true,
-  visualConflict: 'shallower',
 } as const
-
-export const TOC_TREE_CONFIG_SHA256 = hashCanonical(CONFIG)
 
 interface DraftNode {
   title: string

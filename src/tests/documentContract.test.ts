@@ -30,6 +30,7 @@ describe('document reader contracts', () => {
       'UNSUPPORTED_FORMAT',
       'INVALID_SIGNATURE',
       'CORRUPT_DOCUMENT',
+      'PDF_PASSWORD_PROTECTED',
       'RESOURCE_MISSING',
       'ACCESS_DENIED',
       'SIZE_LIMIT_EXCEEDED',

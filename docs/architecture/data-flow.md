@@ -1,221 +1,84 @@
-# Data Flow
+# 数据流与恢复
 
-本文描述当前代码中实际运行的数据流、持久化边界和失败语义。
+## 原生导入与补回
 
-## 1. Application Startup
+`libraryImport` 将导入请求和目标知识库一起排队。渲染进程只向 `document:selectAndImport` 传目标库 ID。主进程用原生对话框选文件，逐个核对普通文件身份、扩展名、大小、内容和 SHA-256。单个失败不回退整个批次。界面在弹出重复提示前按 ID 复核所有成功项，避免迟到结果覆盖用户刚做的编辑或删除。
 
-```text
-app startup
-  → set product identity
-  → acquire single-instance lock (losing instance quits)
-  → declare the privileged papermind-document protocol
-  → app.whenReady()
-  → initDb()
-  → register the papermind-document handler
-  → registerIpc()
-  → create main BrowserWindow
-  → register preview controller
-```
-
-初始化数据库时，先恢复旧 PDF 事务并补齐历史列，再恢复或执行文档迁移。迁移保留旧 PDF，将副本写入 `.document-migration/staged/`，准备文档 SQL 表并切换目录，通过应用受管读取路径校验所有来源的 SHA-256 与大小后才最终提交 schema 版本。最后删除旧副本和日志；准备后的失败只有在旧副本全部可验证时才能回滚。新建数据库直接使用 `DOCUMENT_SCHEMA`。
-
-主窗口开启 sandbox 和 context isolation，关闭 Node integration。preload 只通过 `window.db` 和 `window.preview` 暴露白名单能力。
-
-## 2. Local Document Import, Storage and Reading
-
-`window.db.document` 提供 `list/get/update/selectAndImport/remove/sourceUrl/readPdfSource/resources/repair/openSource/openExternalUrl`。
-主进程原生文件选择器支持 PDF、DOCX、Markdown；逐文件检查扩展名、基础签名/UTF-8、普通文件、大小（PDF 256 MiB、DOCX 64 MiB、Markdown 16 MiB）和哈希，并在插入元数据前重新校验事务暂存字节。批次中的单个失败不会取消其他文件。同名文件使用独立 ID；`.doc` 返回转为 `.docx` 或 PDF 的说明。DTO、错误和协议 URL 不包含原始或受管绝对路径。导入和补回的字节只由主进程从原生选择器读取，renderer 不能提交字节或路径；阅读器通过协议读取源文件。唯一以 Base64 过 IPC 的是 `readPdfSource`，它只给 PDF 的索引与摘要使用，其他类型会被拒绝。
-
-`papermind-document://<documentId>/source` 和 `/resources/<resourceId>` 只服务注册到该文档的受管文件。标准协议主机名使用小写，仓库仅在大小写归一化后恰好匹配一条记录时解析到原始文档 ID；未知或有歧义的主机名被拒绝，已有 ID 和资源 ID 不变。协议拒绝路径越界和符号链接，通过已验证的文件描述符分块读取，固定 MIME，支持 GET/HEAD/OPTIONS、单段 Range 和 416 响应。多段 Range 被拒绝。`openSource` 只能打开文档 ID 对应的受管源文件；`openExternalUrl` 只接受无凭据的 HTTPS URL。
-
-补回源文件要求类型、SHA-256 和大小完全一致，在原生选择器返回后重新检查文档身份，并通过独占硬链接发布暂存源文件；不替换已存在的源文件，也不重建资源目录。修复不修改 SQL 元数据；未完成清理的暂存文件由同一文件事务日志在启动恢复时移除。补回前会先了结尚未完成的文件事务，再判断源文件是否真的缺失。
-
-### DOCX 预检
-
-DOCX 在写入任何文档行或受管文件之前，由主进程 `electron/docxPreflight.ts` 检查暂存字节；从备份恢复的 DOCX 源字节也经过同一检查。预算固定如下，任何一项超出都返回 `SIZE_LIMIT_EXCEEDED`：
-
-| 项目 | 上限 |
+| 受检对象 | 限额和判据 |
 |---|---|
-| 压缩后的源文件 | 64 MiB |
-| 包内条目数 | 10,000 |
-| 单个条目解压后 | 64 MiB |
-| 全部条目解压后合计 | 512 MiB |
-| 单个条目压缩比 | 200:1 |
-| 单个 XML 部件 | 32 MiB、250,000 个元素、嵌套深度 256 |
+| PDF | 256 MiB，前 1,024 字节含 `%PDF-` |
+| DOCX | 压缩文件 64 MiB，最多 10,000 个条目，单条目解压后 64 MiB，合计 512 MiB，单条目压缩比至多 200:1 |
+| DOCX XML | 单部件 32 MiB、250,000 个元素、深度 256 |
+| Markdown | 16 MiB，`.md` 或 `.markdown`，严格 UTF-8，拒绝 NUL 等控制字符 |
+| Markdown 本地图片 | 单图 12 MiB，每份文档合计 128 MiB，格式限 PNG、JPEG、WebP、GIF |
 
-预检先只读中央目录：大小、压缩方式和名称都以它为准，不先解压。随后在声明大小的硬上限内解压每个条目并核对长度与 CRC。以下情况返回 `CORRUPT_DOCUMENT`：
+[导入器](../../electron/documentImport.ts) 在目标库内按类型、哈希和大小匹配，文件名不决定身份。
 
-- 条目名是绝对路径、含反斜杠、盘符、NUL、空段、`.` 或 `..`，或者仅大小写不同的重名；
-- 加密条目、deflate/stored 以外的压缩方式、ZIP64 或分卷、条目重叠、中央目录与本地头不一致、目录前后藏有数据、注释里藏第二个结束记录；
-- 缺少 `[Content_Types].xml` 或 `word/document.xml`；
-- 任何 `.xml`/`.rels` 部件，以及被文档、样式、编号、页眉页脚、脚注尾注、主题、设置、批注或属性类关系指向的部件（不论扩展名），含 DTD 或实体声明、不是 UTF-8、标签不配对；渲染库在解析前可能删去首个 `<?` 到同一行最后一个 `?>` 之间的内容，删去后的文本同样要通过检查；
-- 关系部件里除超链接和附加模板路径以外的 `TargetMode="External"`、未声明模式却指向 URL 或网络路径的目标、重复或带前缀重名的属性；
-- altChunk 关系、`altChunk` 元素，或 HTML/MHT/RTF 部件。
+- `created` 将新源文件和已接受的图片一起暂存并复验，再写入文档和资源行。跨库导入或同名不同内容都会获得新 ID。
+- `existing` 先复验已有源文件，再询问是否打开。已有文件校验失败时报告错误，保留原文件。
+- `repaired` 优先补回匹配记录中最早缺源的一份，保留原 ID、批注与会话。阅读器的 `document:repair` 同样要求类型、SHA-256 和大小完全一致，并在文件选择后复查文档身份。通过独占硬链接发布已验证的暂存源文件，不覆盖已有文件或重建资源目录。没有可信哈希时需使用含原件的备份。
 
-错误只带错误码，不含条目名、路径或内容片段。调用方可以收紧预算，但不能放宽。预算属于安全策略，修改时需要配套的边界测试。
+## 从受管字节到可读内容
 
-### DOCX 渲染
+每个 `userData/documents/<id>/` 目录中的源文件按类型命名为 `source.pdf`、`source.docx` 或 `source.md`。登记的 Markdown 图片位于 `resources/<resourceId>.<ext>`，扩展名由 MIME 白名单决定。更新元数据不能更改 ID、类型、源名称、大小或哈希。
 
-`DocxDocumentRenderer` 从 `papermind-document://<id>/source` 读取字节，核对 SHA-256 与大小后才渲染，因此显示的正是主进程预检过的那份内容。`docx-preview@0.4.1` 只通过公开的 `renderAsync` 调用，并固定关闭 altChunk、批注、修订、实验特性和 XML 声明裁剪，不加载内嵌字体。
+阅读器通过 `papermind-document://<documentId>/source` 或同一主机的 `/resources/<resourceId>` 读取，无需原始路径或受管绝对路径。[协议处理器](../../electron/documentProtocol.ts) 只接受能唯一还原文档 ID 的小写主机名，核对资源归属、路径边界、符号链接及打开后的文件身份。固定 MIME，支持 GET、HEAD、OPTIONS，GET 单段 Range 返回 206，无效或多段返回 416。PDF 索引和摘要另用 `document:readPdfSource` 读取 Base64 字节。
 
-渲染先写入不挂在任何文档上的游离节点。游离节点上样式不生效、处理器不运行，渲染库放入的图片只指向包内字节的 object URL：
+### DOCX 的两层检查
 
-- 样式表按解析后的规则重新序列化，只保留选择器限定在文档内容内的样式规则，丢弃 `@import`、`@font-face` 和其他 at 规则，去掉包内图片以外的 `url()`、转义和 `position: fixed/sticky`；
-- DOM 经 DOMPurify 处理并移除表单、脚本、iframe、`use`、`foreignObject`、所有 `on*` 与 `data-*` 属性；图片只接受包内生成的 `blob:` 或位图 `data:` 地址，否则替换为固定的“图片不可用”占位；表格跨行跨列、SVG 几何和 MathML 等不含 URL 的属性保留，属性里的 `url()` 只允许指向本文档内的片段；
-- 链接的 `href` 在净化前取出并移除：无凭据的 HTTPS 地址变成由点击或 Enter 触发、经 `document.openExternalUrl` 打开的标记，文内书签在阅读器内滚动，其余链接保持不可用。
+[主进程预检](../../electron/docxPreflight.ts) 先读 ZIP 中央目录，核对路径、重名、头部、条目范围和膨胀预算，再限量解压并核对长度及 CRC。必须有 `[Content_Types].xml` 和 `word/document.xml`。拒绝加密、越界、重叠、DTD、实体声明、altChunk 和外部资源关系。仅允许作为文本处理的外部超链接与附加模板关系。按关系指向解析的 XML 即便改名也要检查。超预算返回 `SIZE_LIMIT_EXCEEDED`，损坏包返回 `CORRUPT_DOCUMENT`。恢复备份时也预检 DOCX。
 
-净化后的节点和样式放进阅读器自有的 shadow root，文档样式不会影响应用界面。路由切换或卸载时终止 fetch、清空 shadow root 并撤销为图片创建的全部 object URL；渲染在适配器退役之后才完成时，结果不会写入 DOM。Word 中 HTML 无法等价表达的构造会被省略，不伪造内容。
+适配器核对哈希和大小后调用 `renderAsync`，关闭 altChunk、批注、修订和内嵌字体。先在游离节点上净化 DOM 与 CSS，去除脚本、事件、表单、外部样式资源和可能覆盖界面的定位规则，再把内容及限域样式放入自有 shadow root。释放时撤销图片 object URL。包结构安全仍不足以保证生成的 HTML 安全，因此这两层检查都要保留。
 
-Markdown 导入通过共享 Markdown parser 的图片 token 收集引用，保留原始 UTF-8 源字节及哈希；代码、链接、禁用的原始 HTML 和图片替代文本中的嵌套图片不作为资源。只接收原文件真实父目录内的相对 PNG/JPEG/WebP/GIF，拒绝绝对路径、任意层编码的父目录段、符号链接、非普通文件及签名不匹配；单图最多 12 MiB，单文档资源总计最多 128 MiB。路径按同一规则解码并去掉 `.` 段，同逻辑路径只复制一次；大小写或 Unicode 归一化有歧义的引用一起跳过。每张图的 ID 由文档 ID、逻辑路径及内容哈希确定，受管路径仅由 ID 和 MIME 白名单扩展名生成。读取源字节前同时固定源文件、真实父目录及原路径/真实路径的祖先身份，读前和读后核对源 inode、大小、时间戳及目录身份。资源检查沿用这份快照，不会在读取源字节后重新建立信任根；资源发现、暂存校验及 SQL 写入前后继续复查，持久目录替换使整个导入失败。图片使用文件描述符限量读取及目录身份复查；这不构成对恶意本地进程的操作系统级隔离。
+### Markdown 的资源归属
 
-源文件和已接受的图片在同一目录事务内暂存、校验，文档行和资源行在同一 SQL 回调内写入；任一必要写入失败会回滚，缺失或不安全的可选图片返回不含路径和原始错误的固定警告。`document:resources(id)` 只返回该文档已登记资源的 `{ id, logicalPath, mime, byteLength, contentHash, url }`，逻辑路径仅用于 token 映射，协议只按资源 ID 及归属读取。共享 `rewriteDocumentImageTokens` 用这些描述改写图片 token，正文源码和链接不变；渲染与净化由阅读器承担。HTTPS 图片保留为远程引用，不下载、不登记、不加入资源备份；原始 Markdown 中的 URL 文本照常保留。阅读器仅将同文档资源 URL 写入图片 token，禁用原始 HTML，并在渲染后净化；HTTPS 图片使用匿名 CORS 与 `no-referrer`，服务端未允许匿名跨域或加载失败时显示固定图片不可用提示。可打开的链接没有原生 `href`，由点击或 Enter 拦截后仅向主进程 `document.openExternalUrl` 传递经校验且不含凭据的 HTTPS URL。读取、资源请求和解析完成后均核对当前代次/身份，源码另以 SHA-256 和大小验证；退出时终止 fetch 并清理正文与能力。备份 v2 原样往返源字节、资源登记和资源字节。
+[主进程](../../electron/markdownDocument.ts) 仅从图片 token 收集相对引用，保留原始源码。在读源码前固定真实父目录及祖先身份，读取图片、暂存和写库时复查。拒绝绝对路径、编码后的父目录跳转、符号链接、非普通文件和签名不符的图片。相同逻辑路径去重，大小写或 Unicode 归一化有歧义时跳过。缺少可选图片只给出安全警告，信任目录被替换则中止导入。
 
-本地文献库使用 `document` store 管理全部格式、知识库、搜索、排序和元数据，原生导入队列通过 `document:selectAndImport` 导入，并在交互确认前以 `document:get` 统一核对成功项，不会自动索引或调用摘要/Docling。`document:update` 仅允许标题、创作者、描述、年份、标签、阅读状态和知识库变更，主进程验证字段及目标知识库；来源类型、ID、文件名、哈希和大小不可变。`pdfDocuments` 是同一 store 上的 PDF 子集，问答选择、侧栏“正在阅读”和阅读星图都从它取数，不存在第二份论文状态。本地 mutation generation 防止进行中的原生读取覆盖已完成的删除或修改，打开现有条目前再次核验元数据存在和受管来源可读性。
+渲染时只把本篇已登记的本地图片改写为协议 URL。HTTPS 外图可匿名跨域加载，使用 `no-referrer`，不复制到资源目录或备份。禁用原始 HTML，渲染后再净化。DOCX 和 Markdown 链接均移除原生 `href`，文档外链只能通过 `document:openExternalUrl` 校验无凭据 HTTPS 地址后交给系统浏览器。
 
-### PDF 专属能力的门禁
+## PDF 阅读与问答
 
-问答、索引、摘要、高亮和 Docling 解析只接受 PDF。renderer 在发起这些操作前用 `requirePdfDocument` 复查原生文档类型，以便尽早给出提示；真正的约束在主进程：`electron/db/index.ts` 的 `requirePdfDocument` 位于 `index`、`tree`、`highlight`、`docling`、`paperAbstract`、`abstractCheckpoint`、`documentSummary`（paper 来源）、`document:readPdfSource` 和会话文档列表的入口处，在读取源字节或写入任何行之前拒绝非 PDF 文档。批注删除先从缓存确定真实归属，再检查该归属的本地及原生类型，未知归属直接拒绝。
+PDF.js 优先渲染视口附近页面，回收远离视口的内容，保留最多 8 个已渲染页的缓存。跨页高亮分解为各页文本区间，扣除已高亮部分。笔记与覆盖层共享同一批注记录。笔记停输 600 毫秒后自动保存，失焦或离开面板时提交待写内容。同一条笔记串行写入，失败保留草稿以便重试。
 
-三种格式走同一条导入与打开路径：
+1. 发送时固定模型和所选文档 ID。先保存问题，再建立助手占位记录及运行状态。每个会话最多一个活动任务。重试或续写复用原轮次的论文范围并重新验证归属，旧回答缺少范围时只用可确认的来源。遇到已删除或无法确认的论文，保留原回答并提示重新提问。
+2. [SAG2 索引](../../src/utils/sag2/store.ts) 校验 `sag2-v1`、文档 ID、提取页文本哈希和页内切片。缺失或损坏时从原文重建，完成后再写回。每段限定在单页，保留页号和 UTF-16 偏移。没有可提取文本时显式失败。
+3. [多跳检索](../../src/utils/sag2/retrieve.ts) 默认按需改写追问，由对话模型双语扩词、筛选 BM25 候选并提出桥接词。启用 JEV 后先用原问题检索，仅在零命中、跨语言且未命中高区分度词或首批全落选时扩词。多篇论文共享这次扩词结果。System One 批量判定相关性，本地按篇内 IDF 提取桥接词，仅在还有下一批候选且已有可引用证据时判定充分性。决策失败显式报错，不切换到其他检索算法。
+4. 证据按页码和偏移排序，按句编号后合并。超出上下文预算或所有论文均无可引用证据时停止，不请求回答。普通聊天和划选原文提问跳过论文检索与证据门槛。
+5. 流式响应必须收到服务协议的结束信号。提前断流、服务错误或清理无效引用后没有新增正文都按失败处理。已写入的内容归原会话，续写保留旧来源。重启后未结束的会话任务标为 `interrupted`。
+6. 引用把证据句编号映射回原文和从 0 开始的页号，阅读器转换为从 1 开始的页码。原句在目标区域或页内唯一匹配时才高亮。歧义或未命中时提示原因，有有效区域则显示区域。历史消息发回模型前仅保留引用标签，完整跳转链接留在本地。
 
-```text
-renderer calls document:selectAndImport(knowledgeBaseId)
-  → native file picker selects PDF / DOCX / Markdown
-  → main process validates source and ownership
-  → stage managed file + write document metadata
-  → return path-free document results
-  → document store accepts the returned documents
-  → DocumentReaderView requests document:sourceUrl(documentId)
-  → DocumentReaderShell resolves the adapter registered for the document type
-       pdf      → PdfDocumentRenderer → PdfViewer (range requests)
-       docx     → DocxDocumentRenderer → sanitized shadow root
-       markdown → MarkdownDocumentRenderer → sanitized article
-```
+## PDF 论文摘要
 
-导入、替换、删除等选定操作使用 `documentFiles.ts` 暂存、回滚和启动恢复。文件按类型保存在 `userData/documents/<id>/source.pdf`（或 `source.docx`、`source.md`）。导入返回不含路径的安全元数据；源文件 URL 由主进程协议服务读取同一受管路径。删除在 SQLite 提交后移除受管目录。SQLite 与文件系统并没有共享事务管理器，因此异常恢复依赖显式状态和补偿逻辑。
+「论文摘要」面板展示模型、服务商和接收主机。用户生成或续写时，`chat` 按文档协调任务并固定配置，`visualSummary` 校验 OpenAI 兼容配置后读取 PDF。PDF.js 本地提取逐页文本、渲染全部整页 JPEG。材料以 PDF 的 Base64 字符串哈希和 `multimodal-pdf-v1` 标识，缓存通过资产 ID 关联页图，缺图时重建。
 
-批注经 `highlight` API 写入 SQLite，并由 `highlight` store 在阅读组件之间共享。当前阅读页码/位置由共享 reader controller 按 `documentId + sourceHash` 写入 `localStorage`，不会进入数据库或备份；PDF 适配器在成功加载后消费一次旧 ID-only 位置。恢复位置完成后才处理兼容的 `?page=` / 证据参数，页面为 1-based。源文件补回调用原生 `document:repair`，路由代次隔离迟到的文件补回、源 URL 和对话结果。三个显示适配器都不调用 Docling；问答与摘要仍由用户在 PDF 扩展面板中显式触发。
+`requestParsedSummary` 再次校验配置和[输入预算](./configuration.md)，将文本和全部页图发给所选模型，续写还会发送已有摘要。实际图片能力由服务端决定。返回的 `crop://` 引用在本地从原页裁剪，裁剪失败且页码有效时使用整页。校验允许的素材 ID 后保存报告。已保存的摘要可离线查看。图片归属校验无法证明模型论断正确。
 
-## 3. Production Paper QA
+## 实时网页记录
 
-```text
-user question + selected papers
-  → collectIndexedPapers
-  → load/validate SAG2 index
-  → chat mode: optional history rewrite + bilingual expansion + BM25 + chat model decision
-  → JEV mode: original query BM25 + conditional shared expansion + System One scoring
-  → when needed, retrieve unreviewed evidence using bridge terms
-  → sort selected evidence by page and offset
-  → number evidence sentences for the answer prompt
-  → provider request
-  → stream assistant message
-  → resolve sentence IDs to PDF page and exact quote links
-  → persist run/message terminal state
-```
+显式打开成功后按规范化的 `entry_url` 建立或更新记录，保留查询串和片段以区分单页应用路由。`last_final_url` 记录重定向结果。浏览站内链接不会逐个建档，提问或摘要时再为新地址匹配或创建记录。选择历史页会重新访问入口，加载失败仍保留问答和摘要。
 
-首答、重试和续写各自在 run 开始时快照决策配置，并把 run 的取消信号传给决策检索和回答请求。划选原文问答及无论文对话跳过 JEV。索引版本过期或校验失败时，索引服务从受管 PDF 重建并通过现有 `index` IPC 写入。
+- 每次顶层导航、刷新与页内导航更新 `navigationGeneration`。主进程等待内容和公式稳定，在读取前后核对最终 URL、代次和 DOM。虚拟列表、无限加载、范围不确定或超限时拒绝本次读取。临时 `LiveWebSource` 仅包含顶层 DOM，无法代表跨域 iframe 内部。来源指纹取自序列化 HTML 的 UTF-8 字节，历史比较不发起模型请求。
+- **每轮问答重新读取网页**。会话、提问、来源元数据和回答占位写入成功后才请求模型。网页 HTML 按不可信参考材料处理，历史只取同一会话已完成的问答。每条用户消息保存最终 URL、标题、哈希与读取时间。切换页面后，已有来源的任务仍写回原会话。
+- **每次重新生成摘要都会新增记录**。`preview:prepareSummary` 解析正文、公式与表格，借助同一 Chromium 会话取得候选图。图片不可用时记录限制。主进程将临时任务绑定到页面、摘要 ID 和来源元数据，渲染进程发起生成。完成时解析 Markdown 图片 token，核验归属、签名、大小与像素，仅将引用的素材和结果一同写入。取消、过期或完成时释放临时素材。
+- 删除网页级联删除所属问答和摘要。删除单份摘要仅连带其图片。启动或恢复备份会将未结束的网页任务标为中断。清空数据还会清理预览会话的浏览器数据。
 
-默认模式在历史轮次足够时改写问题，再扩词和筛选。JEV 模式先对原问题取 BM25 前 12 个候选，零命中、明显跨中英文脚本且未命中高区分度词，或首批评分全部落选时才扩词。一次问答中，各篇论文共用同一次双语扩词结果。首次评分全部落选时，扩词补救仅评审尚未评分的片段。
+## 启动迁移与备份 v3
 
-JEV 把候选编号为 `p_0` 等并一次提交。相关性 `noul >= 0.60` 的候选按分数降序保留，平分沿用 BM25 顺序。首跳最多保留四段，次跳使用每篇八段上限的剩余额度。桥接词从本跳保留段中提取，排除问题、扩词和已用词，过滤中英文停用词、数字和单字符，只保留能命中未审候选的词，按论文内 IDF 取最多四个。有下一跳且存在桥接词时，才提交已保留证据做充分性判断，`noul >= 0.85` 时停跳。末跳无需判断充分性。
+获取单实例锁后，主进程在打开窗口前初始化 SQLite，并处理遗留操作。
 
-JEV 模式的 `llmCalled` 和 `llmCalls` 只统计实际生成式调用，决策请求计入 `systemOneCalls`，并记录扩词和停跳原因。JEV 服务错误或无效响应使当前 run 失败。部分论文缺少证据时可基于其他论文回答，所有论文都无可引用证据时停止生成。
+- [本地文档迁移](../../electron/db/documentMigration.ts) 先由数据库初始化逻辑恢复旧 PDF 文件事务，保留原 ID 与关系。按 `.document-migration/` 阶段日志复制源文件、准备表、切换目录、经受管读取路径核验哈希与大小，最后提交版本并复验后清理旧件。中断后结合数据库阶段继续，准备阶段无法完成时仅在旧副本全部可信的条件下回滚。
+- [网页迁移](../../electron/db/webQaMigration.ts) 在 SQL 事务中保留页面、会话、消息、报告与引用素材，补齐来源元数据，校验数量、归属和外键，移除旧网页副本。提交后执行 `VACUUM` 和 `wal_checkpoint(TRUNCATE)`，完成标记缺失时下次启动重试清理。
 
-回答可使用 OpenAI、Anthropic 或 Ollama profile。每个会话同一时间最多有一个 active run，占位消息、分段持久化、取消、失败和 interrupted 状态都归原会话所有。
+导出版本为 **v3**。包含知识库、文档与可用源字节、登记资源、会话、高亮、索引、设置、论文摘要及其材料、历史树与解析数据。`liveWeb` 包含网页元数据、问答、历史摘要与实际引用的图片。已删除文档的聊天正文和来源标签保留，移除失效的结构化文档引用。默认清除模型密钥。不导出 `abstract_checkpoints`、渲染缓存、阅读位置、网页 DOM/MHTML/视觉 PDF、浏览器缓存、Cookie 或站点存储。
 
-SAG2 的证据段始终位于单页内。索引记录用提取文本的哈希和页内切片验证原文，`contextGroups` 和来源引用使用同一 0-based 页码。
+[恢复校验器](../../electron/db/backupValidation.ts) 接受 v1、v2、v3。v1 将旧论文映射为 PDF 文档，v2 沿用文档和资源结构。两种旧格式在内存中转换网页记录，舍弃原网页字节和未引用的解析素材。恢复会替换当前资料库。替换前核对版本、ID、引用、设置、消息顺序、规范 Base64、大小、哈希、资源逻辑路径和图片归属。解码字节及其他文本和结构开销合计上限为 1 GiB。缺源记录不会复用同 ID 的旧文件。
 
-每次回答单独为所选证据句编号，编号计入上下文预算。点击回答中的页码链接会在对应 PDF 中定位原句，跨文档跳转通过路由 query 传递原句。续写保留前文的链接，并将新检索到的来源与已有来源合并。
+## 文件与 SQL 的失败恢复
 
-## 4. Structured Summary
+[documentFiles.ts](../../electron/documentFiles.ts) 用补偿和启动恢复协调新增、删除、清空及整库替换。文件系统与 SQLite 之间没有统一的 ACID 事务。
 
-### PDF source
+1. 在 `.document-file-transactions/` 暂存新目录，发布 `manifest.json` 后才动原件。
+2. 在同步 SQL 事务中写入元数据，替换时保留旧目录并安装新目录，同一事务写入 `paper_file_transactions` 提交标记。纯删除推迟到提交成功后执行。
+3. 失败时尝试回滚。启动或下一次恢复时，无提交标记则还原旧目录或撤销新文件，有标记则核验替换文件存在并完成删除与清理。遇到损坏清单或无法确认的原件时停止并报告错误。
 
-```text
-PaperAbstractPanel
-  → visualSummary store
-  → document:readPdfSource
-  → PDF.js 提取每页文本并渲染整页 JPEG
-  → document_summary_records + document_summary_assets
-  → requestParsedSummary
-  → 在本地裁剪 crop:// 引用并校验 asset:ID
-  → persist task/report cache
-```
-
-摘要材料按 PDF 内容哈希和 `multimodal-pdf-v1` 复用，缓存仅记录图片资产 ID，生成时再加载原图。渲染限制为 120 页及总计 48 MiB 图片。坐标无法用于裁剪但页码有效时，使用对应整页原图。
-
-### Web source
-
-```text
-isolated preview
-  → read stable bounded LiveWebSource from current rendered DOM
-  → parse formulas/tables/image descriptors in task memory
-  → acquire candidate images through the same Chromium session
-  → requestParsedSummary
-  → validate asset:ID references
-  → web_summaries + referenced web_summary_assets only
-```
-
-`webSummaryCapture` 只准备瞬时材料和候选图片。模型生成在 renderer 的 parsed-summary client 中完成，当前只接受 OpenAI-compatible profile。网页 DOM、未引用候选图片和浏览器会话数据都不写入 SQLite 或备份。
-
-主进程按网页 ID、摘要 ID、来源 URL、标题、哈希和读取时间核对摘要任务。Markdown 解析器从图片 token 提取引用。历史摘要按摘要 ID 和素材 ID 读取已保存的原图。摘要读取与网络素材下载从准备阶段即可取消。主进程分块读取网络图片，每张限制 12 MiB，整组素材准备最多等待 30 秒。开始和失败回写均核对临时任务 ID 及来源。临时任务到期时核对同一条生成中记录，将其标记失败并释放候选素材。
-
-## 5. Web Preview and Web QA
-
-```text
-WebPreviewView
-  → window.preview command
-  → preview:* IPC handler
-  → webPreview controller
-  → isolated live WebContentsView
-  → controlled state events back to renderer
-```
-
-preview channel 在 `electron/ipc.ts` 注册，控制逻辑委托给 `webPreview.ts`。每次顶层导航都会更新 `navigationGeneration`，包含同地址刷新与页内导航。主进程在读取前后核对点击时的 `finalUrl` 和代次。`webQa` 只保存页面元数据、会话、消息以及每次用户提问的 URL、标题、哈希和读取时间；每次问答重新读取当前网页。外部网页不能直接获得主窗口 preload 能力。
-
-## 6. IPC Validation Flow
-
-```text
-renderer invoke
-  → ipcSecurity: trusted main-frame check
-  → channel-specific runtime validation
-  → repository / network / preview operation
-  → serializable result
-```
-
-TypeScript contract 不替代运行时校验。可信 frame 检查只回答“调用来自哪里”；URL、备份内容、枚举、ID、文件元数据和远程响应仍由各自 handler 或 validator 校验。
-
-## 7. Official Docling Service
-
-```text
-PDF parse → project-maintained official config → HTTPS official service
-          → normalized document → cache/summary
-```
-
-地址、认证、60 秒时限、OCR、公式、表格、布局和图片参数均由项目维护，不接受用户覆盖或凭据。`https://docling.example.com` 当前是占位地址；不可用时显式失败且不降级。连接测试与转换都禁止重定向，并限制响应大小和并发数。实时网页材料不发送给 Docling。
-
-## 8. Backup and Restore
-
-旧网页表迁移提交后，SQLite 执行 `VACUUM` 和 `wal_checkpoint(TRUNCATE)`。只有清理成功才写入完成标记，下次启动会重试未完成的清理。启动或恢复备份时，遗留的生成中问答和摘要会转为已中断。
-
-备份从 SQLite 和受管文件生成可校验的数据包。默认行为：
-
-- 新导出采用 `version: 3` 备份，包含本地文档、源字节、注册资源，以及网页页面元数据、全部问答、历史摘要和摘要引用图片；读取旧 `version: 1/2` 时迁移旧网页记录并丢弃网页源副本；
-- 从 settings 中移除明文 API Key。JEV 配置按白名单保留四个字段，清空 Key，丢弃损坏行。恢复允许旧备份缺少该设置以及脱敏配置缺少 Key；
-- 不导出 `abstract_checkpoints`；
-- 替换前完成版本、ID、类型、引用、规范 base64、SHA-256、大小和资源逻辑路径校验；聚合解码字节及其他 UTF-8 内容上限为 1 GiB，超限资料库不能通过此完整备份格式迁移；
-- 源文件与注册资源共同暂存并按文档目录替换，沿用 `createDocumentFiles` 的 SQLite 提交标记和可恢复日志；SQL 或文件失败时回滚，回滚未完成时由后续操作或启动恢复；
-- 资源位于 `documents/<documentId>/resources/<resourceId>.<safe-extension>`，扩展名仅由 PNG/JPEG/WebP/GIF MIME 白名单决定；备份只保存相对逻辑路径，不保存本机受管绝对路径；
-- 不导出文档渲染缓存、阅读位置、网页 DOM/MHTML/PDF、Cookie、HTTP 缓存或站点存储。删除文档后保留的聊天文字和来源标签继续导出，缺失目标的结构化文档引用会被移除。
-
-这不表示所有本地状态都会进入备份：renderer `localStorage` 阅读位置、生成目录、本地 benchmark 资产和未纳入 schema 的缓存不在保证范围内。
-
-## 9. Failure and Recovery Principles
-
-- run、summary 和 import 异步结果必须带所有权或 revision 检查；
-- stream 的错误、取消和 EOF 必须写入终态；
-- 远程服务失败应显式呈现，不能静默改变检索算法；
-- 文件/数据库组合操作依赖补偿和启动恢复，不宣称跨资源原子性；
-- 兼容表和兼容 API 的存在不代表当前产品路径正在使用它们。
-
-系统边界见 [overview.md](./overview.md)，模块归属见 [modules.md](./modules.md)。
+故障注入与验证步骤见[数据库恢复验收](../testing/database-recovery.md)。

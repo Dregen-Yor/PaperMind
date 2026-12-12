@@ -106,32 +106,63 @@ describe('SAG2 pipeline', () => {
     expect(llm).not.toHaveBeenCalled()
   })
 
-  it('blocks answer generation when all papers lack citable evidence', async () => {
+  it('blocks answer generation when JEV rejects all papers', async () => {
     const llm = vi.fn().mockResolvedValue('["laser","cavity","激光"]')
     const generate = vi.fn()
     const systemOne = jevDecision()
     systemOne.selectRelevant.mockResolvedValue([])
-    const opts = { retrievalMode: 'sag2' as const }
-    await expect(runRagPipeline([paper, paper], 'laser', [], llm, generate, 'system', opts, { systemOne }))
-      .rejects.toThrow('未找到可引用的论文证据')
-    expect(generate).not.toHaveBeenCalled()
-
-    systemOne.selectRelevant.mockImplementation(async (_query, candidates) => [...candidates])
-    const short = { pages: ['AI'], layoutLines: [], outline: [] }
-    await expect(retrieveRagContext(
-      [{ documentId: 'short', tree: singleLeafTree, pages: short.pages, sag2: buildSag2Index('short', short) }],
-      'AI', [], llm, opts, { systemOne },
+    await expect(runRagPipeline(
+      [paper, paper], 'laser', [], llm, generate, 'system', { retrievalMode: 'sag2' }, { systemOne },
     )).rejects.toThrow('未找到可引用的论文证据')
+    expect(generate).not.toHaveBeenCalled()
   })
 
-  it('counts both expansion and default decisions and keeps an evidence miss empty', async () => {
+  it('stops after expansion and the default decision when every candidate is rejected', async () => {
     const llm = vi.fn().mockResolvedValueOnce('["laser","cavity","激光"]')
       .mockResolvedValueOnce('{"selectedIds":[],"sufficient":false,"bridgeTerms":[]}')
-    const result = await retrieveRagContext(
-      [{ ...paper, paperLabel: 'Paper' }], '激光', [], llm, { retrievalMode: 'sag2' },
-    )
-    expect(result.context).toBe('')
-    expect(result.llmCalls).toBe(2)
+    const generate = vi.fn()
+    await expect(runRagPipeline(
+      [{ ...paper, paperLabel: 'Paper' }], '激光', [], llm, generate, 'system', { retrievalMode: 'sag2' },
+    )).rejects.toThrow(/未找到可引用的论文证据.*所选论文/)
+    expect(llm).toHaveBeenCalledTimes(2)
+    expect(generate).not.toHaveBeenCalled()
+  })
+
+  it('stops when query expansion finds no candidates in the selected PDF', async () => {
+    const llm = vi.fn().mockResolvedValue('["volcano","lava","火山"]')
+    const generate = vi.fn()
+    await expect(runRagPipeline(
+      [{ ...paper, documentId: 'paper' }], 'volcano', [], llm, generate, 'system', { retrievalMode: 'sag2' },
+    )).rejects.toThrow('未找到可引用的论文证据')
+    expect(llm).toHaveBeenCalledOnce()
+    expect(generate).not.toHaveBeenCalled()
+  })
+
+  it.each(['chat', 'jev'])('blocks %s generation when selected passages yield no citable sentences', async mode => {
+    const short = { pages: ['AI'], layoutLines: [], outline: [] }
+    const llm = vi.fn().mockResolvedValueOnce('["AI","intelligence","智能"]')
+      .mockResolvedValueOnce('{"selectedIds":["p0-0"],"sufficient":true,"bridgeTerms":[]}')
+    const generate = vi.fn()
+    await expect(runRagPipeline(
+      [{ documentId: 'short', paperLabel: 'Paper', tree: singleLeafTree, pages: short.pages, sag2: buildSag2Index('short', short) }],
+      'AI', [], llm, generate, 'system', { retrievalMode: 'sag2' }, mode === 'jev' ? { systemOne: jevDecision() } : {},
+    )).rejects.toThrow('未找到可引用的论文证据')
+    expect(generate).not.toHaveBeenCalled()
+  })
+
+  it('allows ordinary chat and selected text without retrieving paper evidence', async () => {
+    const llm = vi.fn()
+    const generate = vi.fn().mockResolvedValue('Answer')
+    const systemOne = jevDecision()
+    const opts = { retrievalMode: 'sag2' as const }
+    await expect(runRagPipeline([], 'hi', [], llm, generate, 'system', opts, { systemOne }))
+      .resolves.toMatchObject({ answer: 'Answer', context: '' })
+    await expect(runRagPipeline(
+      [paper], 'why?', [], llm, generate, 'system', { ...opts, externalContext: 'Selected text' }, { systemOne },
+    )).resolves.toMatchObject({ answer: 'Answer', context: 'Selected text' })
+    expect(generate).toHaveBeenCalledTimes(2)
+    expect(llm).not.toHaveBeenCalled()
+    expect(systemOne.selectRelevant).not.toHaveBeenCalled()
   })
 
   it('prompts with numbered evidence and returns only validated sentence links', async () => {

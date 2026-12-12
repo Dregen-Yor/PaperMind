@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({ GlobalWorkerOptions: { workerSrc: '' } }))
 vi.mock('../utils/transformersEmbedder', () => ({ createTransformersEmbedder: vi.fn().mockRejectedValue(new Error('offline test')) }))
@@ -20,11 +20,11 @@ const response = (content: string, reason = 'stop') => ({ ok: true, json: async 
 
 beforeEach(() => {
   setActivePinia(createPinia())
-  db().document.readPdfSource.mockResolvedValue('YQ==')
+  vi.mocked(renderSummaryPdf).mockClear()
+  db().document.readPdfSource.mockClear().mockResolvedValue('YQ==')
+  db().documentSummary.saveAsset.mockClear()
   db().documentSummary.get.mockReset().mockResolvedValue(null)
   db().documentSummary.save.mockReset().mockResolvedValue({})
-  db().documentSummary.parse.mockClear()
-  db().docling.convert.mockClear()
   db().settings.get.mockResolvedValue(null)
   db().chat.listConversations.mockResolvedValue([])
   db().index.list.mockResolvedValue([])
@@ -35,15 +35,59 @@ beforeEach(() => {
 
 })
 
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
 describe('paper summary tab generation', () => {
-  it('uses a saved report without invoking Docling or the model', async () => {
+  it.each([
+    { action: '生成', saved: false, force: false },
+    { action: '重新生成', saved: true, force: true },
+    { action: '续写', saved: true, force: false },
+  ])('blocks $action with missing credentials before PDF preparation', async ({ saved, force }) => {
+    const report = { documentId: 'paper', content: 'Old report', sources: [], truncated: !force, updatedAt: 1 }
+    if (saved) {
+      db().paperAbstract.get.mockResolvedValue(report)
+      db().documentSummary.get.mockResolvedValue({ sourceHash: 'visual-test-hash', payload: JSON.stringify(report) })
+    }
+    const store = useChatStore()
+    const generate = vi.spyOn(useVisualSummaryStore(), 'generatePaper')
+    vi.stubGlobal('fetch', vi.fn())
+    await expect(store.generatePaperAbstract('paper', force)).rejects.toThrow('API Key')
+    expect(store.paperAbstractStates.paper).toMatchObject({ generating: false, report: saved ? report : null })
+    expect(generate).not.toHaveBeenCalled()
+    expect(window.db.document.readPdfSource).not.toHaveBeenCalled()
+    expect(renderSummaryPdf).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.saveAsset).not.toHaveBeenCalled()
+    expect(window.db.paperAbstract.save).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('keeps the disclosed summary destination through cache reads and PDF preparation', async () => {
+    const store = useChatStore()
+    await store.updateProfile('default', { model: 'first', apiKey: 'first-key', baseUrl: 'https://first.example/v1' })
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response('Result')))
+    const pending = store.generatePaperAbstract('paper')
+    Object.assign(store.chatProfile, { model: 'other', apiKey: 'other-key', baseUrl: 'https://other.example/v1' })
+    expect(store.paperAbstractStates.paper.target).toBe('first · OpenAI 兼容 · first.example')
+    await pending
+    expect(fetch).toHaveBeenCalledExactlyOnceWith('https://first.example/v1/chat/completions', expect.objectContaining({
+      headers: expect.objectContaining({ Authorization: 'Bearer first-key' }),
+    }))
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body)).model).toBe('first')
+    expect(JSON.stringify(store.paperAbstractStates.paper)).not.toContain('first-key')
+    expect(JSON.stringify(db().documentSummary.save.mock.calls)).not.toContain('first-key')
+  })
+
+  it('uses a saved report without rendering the PDF or calling the model', async () => {
+    vi.stubGlobal('fetch', vi.fn())
     const saved = { documentId: 'paper', content: '# Cached', sources: [], truncated: false, updatedAt: 1 }
     db().paperAbstract.get.mockResolvedValue(saved)
     const store = useChatStore()
     await store.init()
     expect(await store.generatePaperAbstract('paper')).toEqual(saved)
-    expect(db().docling.convert).not.toHaveBeenCalled()
-    expect(db().documentSummary.parse).not.toHaveBeenCalled()
+    expect(renderSummaryPdf).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalled()
     expect(db().paperAbstract.save).not.toHaveBeenCalled()
   })
 
@@ -56,8 +100,8 @@ describe('paper summary tab generation', () => {
     const result = await store.generatePaperAbstract('paper', true)
     expect(result.content).toContain('New report')
     expect(result.content).not.toContain('Old report')
-    expect(db().docling.convert).not.toHaveBeenCalled()
-    expect(db().documentSummary.parse).not.toHaveBeenCalled()
+    expect(renderSummaryPdf).toHaveBeenCalledOnce()
+    expect(global.fetch).toHaveBeenCalledOnce()
   })
 
   it('reads parsed materials on demand and saves a report without creating a chat message', async () => {
@@ -72,8 +116,7 @@ describe('paper summary tab generation', () => {
     const body = JSON.parse(request!.body as string)
     expect(body.messages[1].content).toContainEqual({ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,/9j/' } })
     expect(body.messages[1].content[0].text).toContain('Original evidence')
-    expect(db().docling.convert).not.toHaveBeenCalled()
-    expect(db().documentSummary.parse).not.toHaveBeenCalled()
+    expect(global.fetch).toHaveBeenCalledOnce()
     expect(db().paperAbstract.save).toHaveBeenCalledWith(expect.objectContaining({ documentId: 'paper', truncated: false }))
     expect(db().chat.addMessage).not.toHaveBeenCalled()
     expect(store.abstractProgress['paper-abstract:paper']).toBeUndefined()

@@ -1,8 +1,8 @@
 # PaperMind Benchmark
 
-当前产品算法入口为 `bench:product`，走 E-k5 与 Docling 图文摘要。原 `bench` 的平面索引/语义树/段落检索及 T5 摘要是 **legacy 历史对照协议**；旧结果保持原样，不能当作当前产品默认路径的性能或质量结果。
+本目录用于复现实验。`npm run bench:product` 保留历史 E-k5 检索与 Docling 摘要流程，`npm run bench` 提供基线和消融对照。桌面端已采用 SAG2、可选 JEV 与本地准备的多模态 PDF 摘要。两套评测都不能代表当前桌面端的效果，产品验收见[功能验收](../docs/testing/acceptance.md)。
 
-## 当前产品 E-k5 / Docling 算法评测
+## E-k5 与 Docling 历史评测
 
 无需凭据、远程服务或下载的离线检查：
 
@@ -11,9 +11,9 @@ npm run bench:product -- --smoke --out /tmp/papermind-product-smoke.json
 # 等价命令：npx tsx bench/src/productCli.ts --smoke
 ```
 
-这会生成有效的合成两页 PDF，通过生产 `extractPdfDocument` 与 Node PDF.js 适配器提取文本/布局/目录；调用真实 `buildEk5Index`、`retrieveRagContext`（`retrievalMode: 'ek5'`）、`generateRagAnswer` 和 `generateDoclingAbstract`。向量与模型回复是固定测试数据，JSON 必须标 `synthetic: true`，只能证明共享链路能执行，不能用于质量、真实模型速度或真实论文结论背书。`--smoke` 不可与真实输入参数混用。
+离线检查生成两页合成 PDF，通过 Node PDF.js 和 `extractPdfDocument` 提取文本、布局和目录，依次执行 `buildEk5Index`、`retrieveRagContext`（`ek5` 模式）、`generateRagAnswer` 和 `generateDoclingAbstract`。向量与模型回复使用固定数据。结果应为 `synthetic: true`，仅验证流程可执行。`--smoke` 不能与真实输入参数混用。
 
-真实运行仅使用提前配置的本地向量模型文件；入口设置 `allowRemoteModels=false`，不会自动下载模型，也不会创建 SSH 隧道。以下命令会调用你显式配置的 LLM；使用 `--docling-official` 时还会向项目固定的官方 Docling 地址发起转换请求：
+真实评测需要预置本地向量模型文件并配置 LLM。入口设置 `allowRemoteModels=false`。选择 `--docling-official` 时，CLI 会向项目指定的 HTTPS 服务发送 PDF。[服务配置](../config/docling-service.json)目前使用占位地址，尚未部署时请使用离线材料。
 
 ```bash
 export BENCH_LLM_PROVIDER=openai       # openai compatible | ollama
@@ -24,32 +24,32 @@ export BENCH_LLM_API_KEY=your-local-secret
 export BENCH_EMBEDDER_REVISION=0123456789abcdef0123456789abcdef01234567  # 替换为已预置权重的真实commit
 export BENCH_EMBEDDER_CACHE_DIR=/absolute/path/to/preprovisioned-model-cache
 # 可选 BENCH_PRODUCT_TEMPERATURE=0.7、BENCH_PRODUCT_MAX_TOKENS=0（0=省略上限）
-# 可选 BENCH_PRODUCT_SYSTEM_PROMPT；默认与应用初始profile一致
+# 可选 BENCH_PRODUCT_SYSTEM_PROMPT；默认使用评测内置提示词
 
 npm run bench:product -- --task qa --pdf /path/paper.pdf --question '研究采用什么方法？' --out /tmp/product-qa.json
 npm run bench:product -- --task all --pdf /path/paper.pdf --title '论文实际标题' --question '主要结论是什么？' --docling-json /path/paper.docling.json --out /tmp/product-all.json
 npm run bench:product -- --task summary --pdf /path/paper.pdf --docling-official --out /tmp/product-summary.json
 ```
 
-`BENCH_EMBEDDER_REVISION` 必须是不可变的 40 位 commit SHA；模型固定为产品的 `Xenova/bge-small-en-v1.5` / q8，Node 使用本地文件、ONNX backend。应用默认 revision 为 `main`、运行于浏览器 WASM；必须自行核对两侧实际权重，不能仅因模型名称相同就声称运行环境完全等价。`BENCH_LLM_REVISION` 是操作者声明的部署版本，入口不远程证明其真实性。summary-only 不加载向量模型。
+`BENCH_EMBEDDER_REVISION` 必须是 40 位 commit SHA。E-k5 使用本地 `Xenova/bge-small-en-v1.5` / q8 权重和 Node ONNX 后端。仅运行摘要时无需向量模型。`BENCH_LLM_REVISION` 由操作者声明，入口不会远程验证部署版本。
 
-输入 Docling JSON 使用 `{ "sourceSha256": "原始PDF字节SHA-256", "document": ... }` 封装；document 可以是原始 DoclingDocument 或应用的 version=1 归一化文档。入口校验声明的 hash 与当前 PDF 字节完全一致，记录输入 JSON 内容 hash；声明绑定本身不证明解析质量。`--docling-official` 与 `--docling-json` 互斥；远程转换复用 `electron/doclingClient.convertPdf`，固定使用官方 HTTPS 地址、认证、60 秒上限以及项目维护的 OCR/公式/表格配置，不接受 benchmark 侧凭据。
+输入 Docling JSON 使用 `{ "sourceSha256": "原始PDF字节SHA-256", "document": ... }` 封装；document 可以是原始 DoclingDocument 或应用的 version=1 归一化文档。入口校验声明的 hash 与当前 PDF 字节完全一致，记录输入 JSON 内容 hash；声明绑定本身不证明解析质量。`--docling-official` 与 `--docling-json` 互斥；远程转换调用 [convertPdf](../electron/doclingClient.ts)，使用项目维护的地址、60 秒时限和解析参数，不接受调用方传入的 Docling 凭据。
 
 可用 `--extracted-json FILE` 显式从已提取阶段进入，封装为 `{ "sourceSha256": "...", "document": { "pages": [...], "layoutLines": [...], "outline": [...] } }`；结果将标 `provided-extracted-document`，不将该次输入说成 PDF 解析测量。正常 `--pdf` 入口使用真实共享 PDF.js 提取，安装目录内 worker/fonts 由 Node 适配器解析。
 
-`--question` 可重复；`--history-json FILE` 接收 `[{role:"user"|"assistant",content:"..."}]`，交给产品的历史裁剪/查询改写。`--questions-json FILE` 接收问题数组，每项 `{question, history?, referenceAnswers?, referencePages?}`，页码为 **0 基**；可计算可选答案 token F1、证据页 recall。`--reference-summary FILE` 是 UTF-8 参考摘要，额外计算 ROUGE-L。这些词面指标不替代人工质量判断，中文分词边界也限制其解释。只提供参考答案/页码时才出现相应指标。
+`--question` 可重复；`--history-json FILE` 接收 `[{role:"user"|"assistant",content:"..."}]`，交给评测管线的历史裁剪与查询改写。`--questions-json FILE` 接收问题数组，每项 `{question, history?, referenceAnswers?, referencePages?}`，页码为 **0 基**；可计算可选答案 token F1、证据页 recall。`--reference-summary FILE` 是 UTF-8 参考摘要，额外计算 ROUGE-L。这些词面指标不替代人工质量判断，中文分词边界也限制其解释。只提供参考答案/页码时才出现相应指标。
 
-结果记录原始 PDF SHA-256、提取文本 hash、Git SHA/dirty、包版本、Node/模型/revision、向量身份、摘要 v6 和输入/提示词/profile绑定的 runKey、命中来源页与具体叶组、可检索叶组覆盖比例（selected/total）、未定位/模糊/fallback节点、排除字符数、实际上下文字符数与预算。默认上下文上限 **120000 characters**，采用产品“整组超预算报错”语义，不偷偷截断或改走 legacy。冷索引时间包含分组与向量化，向量模型初始化时间另列；warmQueryMs 表示已建索引上的查询（包含产品条件改写与首次BM25 scorer构建），不是模型加载或UI端到端时延。生成失败时保留已完成的检索记录；遇到任何阶段错误写 errors 且 CLI 返回非零。
+结果记录原始 PDF SHA-256、提取文本 hash、Git SHA/dirty、包版本、Node/模型/revision、向量身份、摘要 v6 和输入/提示词/profile绑定的 runKey、命中来源页与具体叶组、可检索叶组覆盖比例（selected/total）、未定位/模糊/fallback节点、排除字符数、实际上下文字符数与预算。默认上下文上限 **120000 characters**，整组超预算时返回错误。冷索引时间包含分组与向量化，向量模型初始化时间另列；warmQueryMs 表示已建索引上的查询（包含条件改写与首次BM25 scorer构建），不是模型加载或UI端到端时延。生成失败时保留已完成的检索记录；遇到任何阶段错误写 errors 且 CLI 返回非零。
 
-LLM 请求复用既有 bench client，但产品入口显式传递应用 profile 默认温度0.7、0=不限制输出、system/user/history角色及真实生产提示词；摘要额外前置同一个系统提示词并观察finish_reason/ done_reason截断。OpenAI 普通兼容模型和 Ollama 可用；native Anthropic、o系列、gpt-5及更新推理协议在本入口明确拒绝，避免将旧兼容路径说成产品协议。暂固定topK=0、单串行、无响应缓存、无transport重试；摘要内部重试仍由生产函数控制。
+评测入口默认温度 0.7、输出上限 0（省略可选上限）。摘要请求前置系统提示词，依据服务的结束原因标记截断。支持普通 OpenAI 兼容模型与 Ollama，明确拒绝原生 Anthropic、o 系列、gpt-5 及更新推理协议。请求串行发送，不缓存响应或自动重试传输错误。
 
-这测量的是共享**算法链路**，不覆盖 Electron IPC、SQLite/索引持久化、PDF渲染/截图补图、浏览器WASM环境、实时流传输或UI TTFT；不能把非流式bench client的时间称作产品界面完整响应时间。没有修改旧bench行为或重标旧结果。
+评测使用非流式客户端，不包含 Electron IPC、SQLite 持久化、PDF 显示和用户界面首字延迟。对照实验应分别报告模型初始化、索引、检索与生成时间。
 
 ## Legacy 历史协议
 
 以下准备、运行与比较命令针对原 `npm run bench`，用于保留历史实验和消融对照。
 
-设计文档：[docs/superpowers/specs/2026-09-02-benchmark-design.md](../docs/superpowers/specs/2026-09-02-benchmark-design.md)
+桌面端与评测的职责划分见[模块与接口](../docs/architecture/modules.md#评测边界)。
 
 ## 准备
 
@@ -91,9 +91,9 @@ QASPER_LIMIT=60 npx tsx bench/datasets/qasper/fetch.ts
 # 冒烟集：见 datasets/smoke/README.md 自行准备 PDF 与标注
 ```
 
-> 端到端评测尚未真实运行过（需要真实凭据）；`bench/datasets/smoke/` 的 PDF（放入 `papers/`，已 git-ignore）与标注需按指南自行准备。
+[冒烟集](datasets/smoke/README.md)已包含一份可复现的合成 PDF 及标注。新增真实样本请遵循该指南，避免提交用户文档。
 
-旧 `bench/datasets/qasper/qasper.jsonl` 若缺 `qualityAnswers` / `qualityDefinition`，加载器会拒绝；上面的命令会覆盖本地归一化数据集，需留存旧文件时先自行备份。正式运行前核对冻结切片确为 60 篇 / 179 题。旧结果无法只补版本标签或参考答案来参与 Q，必须用同一新协议重跑全文参考和候选方法。
+旧 QASPER 本地输出文件 `qasper.jsonl` 若缺 `qualityAnswers` / `qualityDefinition`，加载器会拒绝；上面的命令会覆盖本地归一化数据集，需留存旧文件时先自行备份。正式运行前核对冻结切片确为 60 篇 / 179 题。旧结果无法只补版本标签或参考答案来参与 Q，必须用同一新协议重跑全文参考和候选方法。
 
 ## 运行
 
@@ -147,7 +147,7 @@ npm run bench -- --compare bench/results/full-context.json bench/results/rag.jso
 
 第一份输入必须是全文直投参考，第二份是候选；有无 `--out` 都是离线对比，不调用模型或要求 API key。省略 `--out` 只打印报表；使用时父目录须已存在，目标必须是新路径，已有文件（含符号链接、硬链接）不会被覆盖，也没有强制覆盖选项。
 
-配置 `configs/scoring/q-score.json` 使用 schema 1、`weighted-geometric-relative-v1`，当前默认权重为回答质量 0.6、TTFT P50 0.2、TTFT P95 0.2。设 `F=answerF1AllQuestions`，`T50/T95=timeToFirstTokenP50Ms/P95Ms`，下标 `ref` 表示第一份全文参考，则
+配置 `bench/configs/scoring/q-score.json` 使用 schema 1、`weighted-geometric-relative-v1`，当前默认权重为回答质量 0.6、TTFT P50 0.2、TTFT P95 0.2。设 `F=answerF1AllQuestions`，`T50/T95=timeToFirstTokenP50Ms/P95Ms`，下标 `ref` 表示第一份全文参考，则
 
 ```text
 Q = 100 × (F/Fref)^wF × (T50ref/T50)^w50 × (T95ref/T95)^w95
@@ -189,7 +189,7 @@ Q 要求两侧都是 schema 2 / `query-timeline-v2`，并逐项核对同一数�
 
 **摘要** —— `rouge1` / `rouge2` / `rougeL`、`compressionRatio`、`emptyRate`
 
-`emptyRate` 高意味着 HF 端点在返回空串，而非模型质量差 —— 这两种情况必须分开看。注意：生产 `callAbstractModel` 对空返回会抛错，真实跑分时空串多落在 errors[] 而非 emptyRate；emptyRate 主要捕捉「返回了空白串」的场景。
+`emptyRate` 高意味着 HF 端点在返回空串，而非模型质量差 —— 这两种情况必须分开看。注意：历史评测函数 `callAbstractModel` 对空返回会抛错，真实跑分时空串多落在 errors[] 而非 emptyRate；emptyRate 主要捕捉「返回了空白串」的场景。
 
 **语义树** —— `treeUsedRate`、`treeDegradationRate`、`selectedNodeCount`、`avgTreeNodeCount`、`avgTreeDepth`、`treeEvidenceCoverage`、`treeSharedBlockRate`、`treeCrossSectionNodeRate`、`treeBuildFailureRate`、`treeBuildLatencyP50/P95`、`avgTreeBuildInputTokens` / `avgTreeBuildOutputTokens`
 
@@ -203,24 +203,24 @@ Q 要求两侧都是 schema 2 / `query-timeline-v2`，并逐项核对同一数�
 
 `latencyP50` / `latencyP95` 是**已废弃**的旧字段（下一发布周期删除）：无请求完成时仍按历史契约写 `0` 而非缺字段，所以「耗时与缓存」区块显示 `—` 的同时，某张表可能显示 `0.000`——不能把这个 `0` 读成瞬时完成。新口径认 `*LatencyP50Ms` / `*P95Ms`（无真实请求则不产生字段，报表渲染 `—`）。
 
-## 基线分组（2026-09-08 强基线矩阵）
+## 基线分组
 
 | 组 | 行 | 说明 |
 |---|---|---|
 | Classic | jaccard / bm25 / cosine | 既有检索对照组，口径见上文 |
-| Ceiling | `--mode full-context` | 报表沿用**生成上限**标签，指全文直投参考而非理论质量上限；它不是检索选手：无检索、全文直投，预算不受 4096 约束，故 `comparisonEligible: false`，只进「生成上限」表、不进检索排名。注意它是 `--mode` 取值而**不是**配置名——没有 `configs/full-context.json`，结果文件里的 `config.name` 仍是 `default`，不要去找一个不存在的配置 |
-| Strong | `hybrid-rerank`、`long-section-rag` | 强基线组（计划 §0）：成熟检索栈、结构化阅读 |
-| Primary | PaperMind legacy 管线 | 历史主对照方法，不代表当前 E-k5 产品默认路径 |
-| Hybrid | `papermind-hybrid`、`papermind-hybrid-m3` | 段落级混合检索（方案 `docs/superpowers/specs/2026-09-23-hybrid-passage-retrieval-design.md`）：BM25 + 段落向量 + 结构卡片先验三路加权 RRF，回答前零 LLM 调用；冷启动成本单独成表、不进 Q。任一题降级为 `bm25*` 检索（向量模型加载失败或单篇向量失败）整轮标 `comparisonEligible: false`。`-m3` 变体向量模型为 `Xenova/bge-m3`（`BAAI/bge-m3` 官方仓库无 q8 ONNX 权重，pin 到 revision `4de13258`），查询不加 bge v1.5 的检索指令前缀 |
+| Ceiling | `--mode full-context` | 全文直投参考，跳过检索和 4096 token 预算。`comparisonEligible: false` 表示不参与检索排名，结果中的 `config.name` 仍为 `default`。 |
+| Strong | `hybrid-rerank`、`long-section-rag` | 混合召回重排与章节检索 |
+| Primary | PaperMind legacy 管线 | 历史主对照方法 |
+| Hybrid | `papermind-hybrid`、`papermind-hybrid-m3` | 段落级混合检索：BM25 + 段落向量 + 结构卡片先验三路加权 RRF，回答前零 LLM 调用；冷启动成本单独成表、不进 Q。任一题降级为 `bm25*` 检索（向量模型加载失败或单篇向量失败）整轮标 `comparisonEligible: false`。`-m3` 变体向量模型为 `Xenova/bge-m3`（`BAAI/bge-m3` 官方仓库无 q8 ONNX 权重，pin 到 revision `4de13258`），查询不加 bge v1.5 的检索指令前缀 |
 | Tree | `semantic-tree` | Primary 的变体：同一条分阶段管线（`retrieveRagContext` → `generateRagAnswer`；`runRagPipeline` 仅是向后兼容的组合封装），仅把平面 `scoreAndSelect` 换成单轮树路由——树的收益是唯一变量 |
 
-**强基线共同契约**（计划 `docs/superpowers/plans/2026-09-08-baseline-matrix.md` §1 冻结）：与所有基线同一份数据集/原文/原始问题/最终作答模型/4096 token 上下文预算/指标与错误口径；无查询改写。最终预算由**共用物化器**施加——它把候选逐段填入 4096 token 上限，允许在预算边界**截断最后一段**（部分进入的页仍计入页序）并以 `truncated` 标记；多段之间用 `\n\n---\n\n` 分组分隔符连接，且「分隔符 + 至少一个内容 token」都放不下时整组不进入，避免留下吃掉剩余预算的尾部分隔符。因此不存在「单个候选不截断、预算不足整段停止」的旧行为。
+**强基线共同契约**：与所有基线同一份数据集/原文/原始问题/最终作答模型/4096 token 上下文预算/指标与错误口径；无查询改写。最终预算由**共用物化器**施加——它把候选逐段填入 4096 token 上限，允许在预算边界**截断最后一段**（部分进入的页仍计入页序）并以 `truncated` 标记；多段之间用 `\n\n---\n\n` 分组分隔符连接，且「分隔符 + 至少一个内容 token」都放不下时整组不进入，避免留下吃掉剩余预算的尾部分隔符。因此不存在「单个候选不截断、预算不足整段停止」的旧行为。
 
 **hybrid-rerank**：512/128 分块 → BM25(top20) 与 BGE-M3(top20) 独立召回 → RRF(k=60) 融合 top40 → 交叉编码器重排 → 预算内选 ≤5 段。MRR 不再按「重排前缀 + 融合尾部」的候选次序计算，而是取**最终物化上下文页序中首个落在 gold evidence 上的页**（见上文 context-page-v1）。重排器权重为 `BAAI/bge-reranker-v2-m3`；官方仓库无 ONNX 权重，配置 pin 的是其 ONNX 转换 `rozgo/bge-reranker-v2-m3`（revision `fbd57b17`，单 logit 输出与原模型一致；权重在仓库根目录、>2GB 外部数据文件，provider 已按此加载）——这是**打包来源差异**，不是换模型，报表与结果 JSON 如实记录。**已验证**（2026-09-08，`bench/scripts/verifyReranker.ts`）：模型加载、句对编码、相关对得分 +5.54 > 无关对 −10.98。
 
 **long-section-rag**：确定性章节边界（标题正则，无 LLM，保留页号映射）→ BM25 锚点段(top10) → 最高排名锚点在所属章节内以锚点为中心连续扩展至 4096 token，绝不跨章节；最佳锚点不可用时按名次取下一个（确定性 fallback）。连续区域是单一上下文单元。
 
-**模型下载**：所有 Hugging Face 下载必须 `HF_ENDPOINT=https://hf-mirror.com`（见「准备」；transformers.js 不读该环境变量，bench 在加载点显式设置 `env.remoteHost`，见 `bench/src/hub.ts`）。镜像失败时不得静默换模型/revision。模型缓存于 `bench/cache/models/`（BGE-M3 与重排器的 2.3GB 外部数据权重已下载并经 SHA-256 对齐 LFS OID 验证；`verifyTokenizer.ts` / `verifyEmbedding.ts` / `verifyReranker.ts` 可复验）。
+**模型下载**　配置 `HF_ENDPOINT=https://hf-mirror.com`，加载器通过 `bench/src/hub.ts` 设置 `env.remoteHost`。下载失败时不要静默更换模型或 revision。可用 `bench/scripts/verifyTokenizer.ts`、`bench/scripts/verifyEmbedding.ts` 和 `bench/scripts/verifyReranker.ts` 复验本地模型。
 
 ## 已知局限
 
@@ -232,15 +232,15 @@ Q 要求两侧都是 schema 2 / `query-timeline-v2`，并逐项核对同一数�
 - **语义树结构在本数据集上只能部分可信**：QASPER 的伪页是按字符数切的，`detectSectionBoundaries` 的章节边界因此不准，证据块的边界与树的一/二级模块划分都受此影响；树的**规模与成本**指标（节点数、token、时延、失败率）可信，**结构语义**的可读性主要在冒烟集（真实 PDF）上评估。此外 `maxInputChars` 默认 12 万字符，超出即整篇 `input-too-large` 放弃建树（计入失败率），长论文上会看到失败的集中
 - **`unanswerableAccuracy` 有两种口径**：默认正则模式匹配（`REFUSAL_PATTERN_VERSION`），`--judge` 时用 judge 判定；judge 不可用时会回落到正则并如实记为 `pattern`。结果 JSON 的 `meta.unanswerableMethod` 标注了实际口径，跨口径的数字不可直接对比
 - **`llmEndpointIdentity` 只在断点签名里，不在 `BenchResult.meta` 里**：它参与「是否复用旧断点」的判定，却**不参与横向比较门禁**。两次跑在不同端点、但共享同一 `model` 名的运行，仍能通过 `retrievalComparisonIssues` 的比较门——门禁覆盖不到端点差异，读数前须自行确认端点一致
-- **`sliceText` 与 `tokenRangeToPieces` 的空白分歧**：两者对「仅含空白的页边界」处理不同——`pieces` 可能为空、`pieces[0].page` 可能大于区间起始页号、`join(pieces)` 可能带一个 `sliceText` 整段 `trim()` 已吃掉的**前导 `\n`**（`bench/src/tests/strongBaselines.test.ts:62` 已钉住）。页序与指标一律以 `pieces` / 物化页序为准，勿用 `sliceText` 反推
+- **`sliceText` 与 `tokenRangeToPieces` 的空白分歧**：两者对「仅含空白的页边界」处理不同——`pieces` 可能为空、`pieces[0].page` 可能大于区间起始页号、`join(pieces)` 可能带一个 `sliceText` 整段 `trim()` 已吃掉的**前导 `\n`**（`bench/src/tests/strongBaselines.test.ts` 已钉住）。页序与指标一律以 `pieces` / 物化页序为准，勿用 `sliceText` 反推
 - **`meta.completed` 只数走完**生成**阶段的样本**，而 `meta.total` 是**本轮尝试执行的全部样本**（含生成前失败的题）；两者差额是**索引失败 + 检索失败 + 生成失败**三者之和，而非「生成失败数」，更不是「没这题」——`total` 在检索阶段之前就已自增，索引/检索阶段失败的题同样进了 `total` 却到不了 `completed`。检索已完成的观测在生成失败时照常留在指标分母里
-- **4096-token 预算是 legacy bench 专属**：该历史协议注入 `materialize`，沿用旧 token 物化和截断规则。当前产品与新 `bench:product` 均显式指定 `retrievalMode: 'ek5'`，默认 `maxContextChars=120000`，整组超过字符预算即报错；不能拿历史平面路径未传预算或语义树24000字符默认值来描述当前产品。
+- **上下文预算**　历史基线用 `materialize` 按 4096 token 物化。`bench:product` 的 E-k5 和桌面端的 SAG2 均使用字符预算，默认 120,000 字符，超限时返回错误。
 
 ## 缓存
 
 LLM 响应缓存 key 是 `provider`、`baseUrl`、`model`、序列化的 `messages` 与生成参数对象的 `\0` 分隔串的 SHA-256；生成参数包含 `maxTokens`、`temperature`、`topP`、`thinking`、`stop`。不同采样、thinking 或停止设置不会串用缓存；这让配置矩阵可行：不同 `topK` 共享同一份索引构建结果，只有评分调用需要重发。失败请求也计入 misses，故 `hits/(hits+misses)` 在有错误时会偏低；runner 为纯串行，无并发去重需求——若未来并行跑样本需加 in-flight 去重，否则命中率会塌。
 
-`--no-cache` 当前只跳过**读**缓存、不覆写已有缓存文件（与 spec §8 的「强制重跑并覆写」有差距），`meta.cacheMode` 如实记录实际口径（`normal` / `bypass`）。summary 任务走 HuggingFace 摘要模型、不经过 LLM 缓存，`cacheMode` 仅做口径统一，`--no-cache` 对它无实际作用。
+`--no-cache` 当前只跳过**读**缓存、不覆写已有缓存文件，`meta.cacheMode` 如实记录实际口径（`normal` / `bypass`）。summary 任务走 HuggingFace 摘要模型、不经过 LLM 缓存，`cacheMode` 仅做口径统一，`--no-cache` 对它无实际作用。
 
 改动 judge rubric 需 bump `RUBRIC_VERSION`（版本号嵌在 prompt 里，而缓存 key 按 prompt 哈希，所以会自动使缓存失效）。
 

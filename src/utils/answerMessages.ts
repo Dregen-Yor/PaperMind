@@ -1,5 +1,5 @@
 import type { ChatMessage } from './llm'
-import type { ChatTurn } from './queryRewrite'
+import { toModelTurn, type ChatTurn } from './queryRewrite'
 
 /** 数学公式格式约束，追加在 system 提示词之后。 */
 export const MATH_FORMAT_INSTRUCTION =
@@ -34,7 +34,7 @@ export function buildAnswerMessages(
         + (context ? `\n\n参考内容：\n${context}\n\n${GROUNDING_INSTRUCTION}` : '')
         + (options.sentenceCitations ? `\n\n${SENTENCE_CITATION_INSTRUCTION}` : ''),
     },
-    ...history.slice(-GENERATE_HISTORY_WINDOW),
+    ...history.slice(-GENERATE_HISTORY_WINDOW).map(toModelTurn),
     { role: 'user', content: query },
   ]
 }

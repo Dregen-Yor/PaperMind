@@ -299,17 +299,84 @@ describe('capability-driven reader shell', () => {
     expect(wrapper.get('[data-outline-item]').text()).toBe('Heading')
   })
 
-  it('closes active reader controls and focuses recovery when search fails', async () => {
-    const adapter = renderer({ capabilities: { search: true }, search: async () => { throw new Error('private search failure') } })
+  it('restores the reading position and shows the text even while the outline is pending or fails', async () => {
+    const pending = deferred<Awaited<ReturnType<DocumentRendererExpose['outline']>>>()
+    const position = { mode: 'flow', scrollRatio: 0.3 }
+    localStorage.setItem(`document-position:doc-a:${'a'.repeat(64)}`, JSON.stringify(position))
+    const adapter = renderer({ capabilities: { outline: true }, outline: () => pending.promise })
     const wrapper = shell({ document: source(), registry: registry(adapter.component) })
     await flushPromises()
+    expect(wrapper.attributes('data-state')).toBe('ready')
+    expect(adapter.restore).toHaveBeenCalledWith(position)
+    const body = wrapper.get('article').element
+    await wrapper.get('[data-action="outline"]').trigger('click')
+    expect(wrapper.get('nav').text()).toContain('正在加载目录')
+    pending.reject(new Error('/private/outline'))
+    await flushPromises()
+    expect(wrapper.get('nav [role="alert"]').text()).toContain('目录加载失败')
+    expect(wrapper.text()).not.toContain('/private')
+    expect(wrapper.attributes('data-state')).toBe('ready')
+    expect(wrapper.get('article').element).toBe(body)
+    expect(adapter.dispose).not.toHaveBeenCalled()
+    await wrapper.get('.close-panel').trigger('click')
+    expect(wrapper.text()).not.toContain('目录加载失败')
+  })
+
+  it('keeps the search form focused and the same content mounted for another search after a failure', async () => {
+    const adapter = renderer({
+      capabilities: { search: true },
+      async search(query) {
+        if (query === 'query') throw new Error('private search failure')
+        return [{ id: 'match', text: 'Recovered result', location: { position: { mode: 'flow', scrollRatio: 0.5 } } }]
+      },
+    })
+    const wrapper = shell({ document: source(), registry: registry(adapter.component) })
+    await flushPromises()
+    const body = wrapper.get('article').element
     await wrapper.get('[data-action="search"]').trigger('click')
     await wrapper.get('input[type="search"]').setValue('query')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(wrapper.attributes('data-state')).toBe('error')
-    expect(wrapper.find('form').exists()).toBe(false)
-    expect(document.activeElement).toBe(wrapper.get('[data-action="retry"]').element)
+    expect(wrapper.attributes('data-state')).toBe('ready')
+    expect(wrapper.get('.reader-navigation [role="alert"]').text()).toContain('搜索失败')
+    expect(wrapper.text()).not.toMatch(/private|0 个结果/)
+    expect(document.activeElement).toBe(wrapper.get('input[type="search"]').element)
+    await wrapper.get('input[type="search"]').setValue('another')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[data-search-result]').text()).toBe('Recovered result')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.get('article').element).toBe(body)
+    expect(adapter.dispose).not.toHaveBeenCalled()
+    expect(adapter.navigate).not.toHaveBeenCalled()
+  })
+
+  it('ignores a failed outline from another document and a failed search from an older query', async () => {
+    const pending = deferred<[]>()
+    const oldSearch = deferred<[]>()
+    const first = renderer({ capabilities: { outline: true }, outline: () => pending.promise })
+    const second = renderer({
+      capabilities: { outline: true, search: true },
+      search: async query => query === 'old' ? oldSearch.promise : [],
+    })
+    const wrapper = shell({ document: source(), registry: registry(first.component, { pdf: async () => second.component }) })
+    await flushPromises()
+    await wrapper.setProps({ document: source('pdf-b', 'pdf') })
+    await flushPromises()
+    pending.reject(new Error('obsolete outline'))
+    await wrapper.get('[data-action="outline"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-outline-item]').text()).toBe('Heading')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    await wrapper.get('[data-action="search"]').trigger('click')
+    for (const query of ['old', 'new']) {
+      await wrapper.get('input[type="search"]').setValue(query)
+      await wrapper.get('form').trigger('submit')
+    }
+    oldSearch.reject(new Error('obsolete search'))
+    await flushPromises()
+    expect(wrapper.get('.reader-navigation [role="status"]').text()).toBe('0 个结果')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 
   it('ignores stale searches on a new query and route', async () => {
@@ -359,6 +426,7 @@ describe('capability-driven reader shell', () => {
     ['DOCUMENT_NOT_FOUND', 'back'], ['SOURCE_FILE_MISSING', 'repair'],
     ['UNSUPPORTED_FORMAT', 'back'], ['INVALID_SIGNATURE', 'reimport'],
     ['CORRUPT_DOCUMENT', 'reimport'], ['ACCESS_DENIED', 'open-external'],
+    ['PDF_PASSWORD_PROTECTED', 'open-external'],
     ['SIZE_LIMIT_EXCEEDED', 'reimport'], ['RENDERER_FAILED', 'retry'],
   ])('maps %s to safe recovery %s without exposing error payloads', async (code, action) => {
     const adapter = renderer({ load: async () => { throw { code, message: '/Users/private fragment api_key=secret', stack: 'internal', recoverable: true } } })

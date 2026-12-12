@@ -1,6 +1,6 @@
 import { retrieveEk5, type Ek5Index } from './ek5/index'
 import type { Sag2Index } from './sag2'
-import { buildSentenceCitationPool, materializeSentenceCitations, type SentenceCitation } from './sag2/citations'
+import { buildSentenceCitationPool, renderAnswer, type SentenceCitation } from './sag2/citations'
 import { expandSag2Query, retrieveSag2, type Sag2DecisionFn, type Sag2Diagnostics } from './sag2/retrieve'
 import type { SystemOneDecision } from './sag2/systemOneDecision'
 import { collectLeafNodes, scoreAndSelect, type IndexNode, type RetrievalResult, type ScoreOptions } from './pageIndex'
@@ -258,7 +258,8 @@ export async function retrieveRagContext(
   }
   let llmCalls = 0
   const skipRetrieval = externalContext !== undefined && externalContext !== ''
-  const systemOne = retrievalMode === 'sag2' && !skipRetrieval && papers.length > 0 ? deps.systemOne : undefined
+  const requiresPaperEvidence = retrievalMode === 'sag2' && !skipRetrieval && papers.length > 0
+  const systemOne = requiresPaperEvidence ? deps.systemOne : undefined
 
   // 检索阶段起点放在改写之前：改写 + 逐篇评分 + 上下文合并/截断都计入
   // retrievalLatencyMs，保证「首次提问热路径」口径包含改写开销。
@@ -365,7 +366,9 @@ export async function retrieveRagContext(
     contextTruncated = maxContextChars !== undefined && unboundedContext.length > maxContextChars
     context = contextTruncated ? unboundedContext.slice(0, maxContextChars) : unboundedContext
   }
-  if (systemOne && !context.trim()) throw new Error('未找到可引用的论文证据。')
+  if (requiresPaperEvidence && (!retrievals.some(r => r.selected.length) || !context.trim())) {
+    throw new Error('未找到可引用的论文证据。请换一种问法，或检查所选论文是否与问题相关。')
+  }
   const sources = retrievals.flatMap(r => r.sources)
   const retrievalLatencyMs = Math.max(0, now() - retrievalStartedAt)
 
@@ -413,8 +416,7 @@ export async function generateRagAnswer(
   const answerGenerationLatencyMs = Math.max(0, now() - generationStartedAt)
 
   return {
-    answer: retrieval.sentenceCitations
-      ? materializeSentenceCitations(rawAnswer, retrieval.sentenceCitations) : rawAnswer,
+    answer: renderAnswer(rawAnswer, retrieval.sentenceCitations, 'final'),
     answerGenerationLatencyMs,
     // 总计时直接量测起止，不要以子阶段相加替代：本地消息组装的差异留给总账
     queryEndToEndLatencyMs: Math.max(0, now() - retrieval.pipelineStartedAt),

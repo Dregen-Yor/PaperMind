@@ -30,6 +30,21 @@ export function evidenceHref(documentId: string, page: number, region?: Evidence
   return `${base}:${box}:${encodedQuote}`
 }
 
+/** 仅用于模型输入，保留引用标签。旧版链接的原句中可能有未编码的圆括号。 */
+export function compactSourceLinks(content: string): string {
+  return content.replace(/\]\(paper-source:[^\s[\]]*/gi, fragment => {
+    let depth = 0
+    for (let i = 1; i < fragment.length; i++) {
+      if (fragment[i] === '(') depth++
+      if (fragment[i] === ')') {
+        depth--
+        if (!depth) return ']' + fragment.slice(i + 1)
+      }
+    }
+    return fragment
+  })
+}
+
 export function parseEvidenceHref(href: string): Pick<SourceRef, 'documentId' | 'startPage' | 'endPage' | 'region' | 'quote'> | null {
   const match = /^paper-source:([^:]+):(\d+(?:-\d+)?)(?::([\d.,-]+):([^:]*))?$/.exec(href)
   if (!match) return null
@@ -92,12 +107,69 @@ export function normalizeSourceList(raw: unknown): SourceRef[] {
       })
     }
   }
-  return refs
+  return dedupeSourceRefs(refs)
 }
 
 /** 芯片是否可跳页。 */
 export function isJumpable(ref: SourceRef): boolean {
   return typeof ref.documentId === 'string' && typeof ref.startPage === 'number'
+}
+
+interface SourceIdentity {
+  ref: SourceRef
+  label: string
+  quote: string
+  region?: string
+}
+
+function uniqueEvidence(refs: readonly SourceRef[]): SourceIdentity[] {
+  const normalize = (text: string) => text.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
+  const unique = new Map<string, SourceIdentity>()
+  const preciseByPage = new Map<string, SourceIdentity>()
+  for (const ref of refs) {
+    const label = normalize(ref.label)
+    const quote = normalize(ref.quote ?? '')
+    const box = ref.region
+    const region = box && [box.x, box.y, box.width, box.height].join(',')
+    const page = JSON.stringify([label, ref.documentId, ref.startPage, ref.endPage ?? ref.startPage])
+    const key = quote || region ? JSON.stringify([page, quote, region]) : page
+    if (unique.has(key)) continue
+    const source = { ref, label, quote, region }
+    unique.set(key, source)
+    if (isJumpable(ref) && (quote || region) && !preciseByPage.has(page)) {
+      preciseByPage.set(page, source)
+    }
+  }
+
+  // Upgrade page-only copies in place before counting possible destinations for older labels.
+  const sources = new Set<SourceIdentity>()
+  for (const [key, source] of unique) sources.add(preciseByPage.get(key) ?? source)
+  return [...sources]
+}
+
+export function dedupeSourceRefs(refs: readonly SourceRef[]): SourceRef[] {
+  const sources = uniqueEvidence(refs)
+  const targets = sources.filter(source => isJumpable(source.ref))
+  if (!targets.length || targets.length === sources.length) return sources.map(source => source.ref)
+
+  const byLabel = Map.groupBy(targets, source => source.label)
+  const resolved = sources.map(({ label, ref, quote, region }) => {
+    if (isJumpable(ref)) return ref
+    const matches = byLabel.get(label)?.filter(candidate => (
+      (ref.documentId === undefined || ref.documentId === candidate.ref.documentId)
+      && (ref.startPage === undefined || ref.startPage === candidate.ref.startPage)
+      && (ref.endPage === undefined || ref.endPage === (candidate.ref.endPage ?? candidate.ref.startPage))
+      && (!quote || !candidate.quote || quote === candidate.quote)
+      && (!region || !candidate.region || region === candidate.region)
+    ))
+    if (matches?.length !== 1) return ref
+    const target = matches[0]
+    if ((!quote || target.quote) && (!region || target.region)) return target.ref
+    // Inherit the page only. A quote and a region from separate sources may be unrelated.
+    const { label: originalLabel, documentId, startPage, endPage } = target.ref
+    return { ...ref, label: originalLabel, documentId, startPage, endPage }
+  })
+  return uniqueEvidence(resolved).map(source => source.ref)
 }
 
 /** Normalize structured legacy references without editing free-form text or unrelated keys. */

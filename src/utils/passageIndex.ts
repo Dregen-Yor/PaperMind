@@ -286,8 +286,3 @@ export function parsePassageIndex(raw: unknown): PassageIndex | undefined {
   }
   return index
 }
-
-/** 便捷包装：直接吃 `window.db.index.get` 返回的记录。 */
-export function passageIndexOf(record: { indexJson: string } | undefined): PassageIndex | undefined {
-  return record ? parsePassageIndex(record.indexJson) : undefined
-}
