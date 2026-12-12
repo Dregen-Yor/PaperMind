@@ -10,6 +10,12 @@ export interface ScoredDoc {
   score: number
 }
 
+interface Bm25Scorer {
+  (query: string): ScoredDoc[]
+  idf(term: string): number
+  documentTerms(index: number): IterableIterator<string>
+}
+
 export interface Bm25Options {
   k1?: number
   b?: number
@@ -19,7 +25,7 @@ export interface Bm25Options {
  * 返回一个查询函数：对给定 query 给**全部文档**打分（不做截断，
  * 名次由融合层决定）。统计量现算不落盘（方案 §4.2）。
  */
-export function buildBm25Scorer(texts: string[], options: Bm25Options = {}): (query: string) => ScoredDoc[] {
+export function buildBm25Scorer(texts: string[], options: Bm25Options = {}): Bm25Scorer {
   const k1 = options.k1 ?? 1.2
   const b = options.b ?? 0.75
   const docs = texts.map(text => lexicalTokenize(text))
@@ -36,18 +42,22 @@ export function buildBm25Scorer(texts: string[], options: Bm25Options = {}): (qu
     for (const token of frequencies.keys()) docFreqs.set(token, (docFreqs.get(token) ?? 0) + 1)
   }
 
-  return (query: string): ScoredDoc[] => {
+  const idf = (term: string) => {
+    const n = docFreqs.get(term) ?? 0
+    return n === 0 ? 0 : Math.log(1 + (docCount - n + 0.5) / (n + 0.5))
+  }
+
+  const score = (query: string): ScoredDoc[] => {
     const terms = lexicalTokenize(query)
     return texts.map((_, index) => {
       let score = 0
       for (const term of terms) {
         const tf = termFreqs[index].get(term) ?? 0
         if (tf === 0 || avgdl === 0) continue
-        const n = docFreqs.get(term) ?? 0
-        const idf = Math.log(1 + (docCount - n + 0.5) / (n + 0.5))
-        score += (idf * tf * (k1 + 1)) / (tf + k1 * (1 - b + (b * lengths[index]) / avgdl))
+        score += (idf(term) * tf * (k1 + 1)) / (tf + k1 * (1 - b + (b * lengths[index]) / avgdl))
       }
       return { id: index, score: Number.isFinite(score) ? score : 0 }
     })
   }
+  return Object.assign(score, { idf, documentTerms: (index: number) => termFreqs[index].keys() })
 }

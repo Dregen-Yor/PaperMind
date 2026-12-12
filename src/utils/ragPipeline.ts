@@ -1,7 +1,8 @@
 import { retrieveEk5, type Ek5Index } from './ek5/index'
 import type { Sag2Index } from './sag2'
 import { buildSentenceCitationPool, materializeSentenceCitations, type SentenceCitation } from './sag2/citations'
-import { retrieveSag2, type Sag2DecisionFn, type Sag2Diagnostics } from './sag2/retrieve'
+import { expandSag2Query, retrieveSag2, type Sag2DecisionFn, type Sag2Diagnostics } from './sag2/retrieve'
+import type { SystemOneDecision } from './sag2/systemOneDecision'
 import { collectLeafNodes, scoreAndSelect, type IndexNode, type RetrievalResult, type ScoreOptions } from './pageIndex'
 import { rewriteQuery, type ChatTurn } from './queryRewrite'
 import {
@@ -123,6 +124,7 @@ export interface PipelineTiming {
  */
 export interface RagPipelineDeps {
   sag2Decision?: Sag2DecisionFn
+  systemOne?: SystemOneDecision
   now?: () => number
   materialize?: (groups: ContextGroup[]) => MaterializedContext
   /**
@@ -256,6 +258,7 @@ export async function retrieveRagContext(
   }
   let llmCalls = 0
   const skipRetrieval = externalContext !== undefined && externalContext !== ''
+  const systemOne = retrievalMode === 'sag2' && !skipRetrieval && papers.length > 0 ? deps.systemOne : undefined
 
   // 检索阶段起点放在改写之前：改写 + 逐篇评分 + 上下文合并/截断都计入
   // retrievalLatencyMs，保证「首次提问热路径」口径包含改写开销。
@@ -266,7 +269,7 @@ export async function retrieveRagContext(
   const recentHistory = history.slice(-REWRITE_HISTORY_WINDOW)
   let retrievalQuery = query
   let rewritten = false
-  if (!skipRetrieval && enableRewrite && recentHistory.length >= REWRITE_MIN_HISTORY) {
+  if (!skipRetrieval && !systemOne && enableRewrite && recentHistory.length >= REWRITE_MIN_HISTORY) {
     llmCalls++
     const rewriteStartedAt = now()
     retrievalQuery = await rewriteQuery(query, recentHistory, llm)
@@ -275,6 +278,7 @@ export async function retrieveRagContext(
   }
 
   // Call 2（每篇论文，段落索引 / 单叶节点 / 单节点树时短路不发请求）：评分多选
+  let sharedExpansion: Promise<string[]> | undefined
   const retrievals: PipelineRetrieval[] = []
   let treeRouted = false
   if (!skipRetrieval) {
@@ -285,7 +289,11 @@ export async function retrieveRagContext(
         const result = await retrieveSag2(paper.sag2, retrievalQuery, prompt => {
           llmCalls++
           return llm(prompt)
-        }, { decision: deps.sag2Decision })
+        }, {
+          decision: deps.sag2Decision,
+          systemOne,
+          ...(systemOne ? { expand: (expandLlm: LLMFn) => sharedExpansion ??= expandSag2Query(retrievalQuery, expandLlm) } : {}),
+        })
         retrievals.push(result)
         continue
       }
@@ -357,6 +365,7 @@ export async function retrieveRagContext(
     contextTruncated = maxContextChars !== undefined && unboundedContext.length > maxContextChars
     context = contextTruncated ? unboundedContext.slice(0, maxContextChars) : unboundedContext
   }
+  if (systemOne && !context.trim()) throw new Error('未找到可引用的论文证据。')
   const sources = retrievals.flatMap(r => r.sources)
   const retrievalLatencyMs = Math.max(0, now() - retrievalStartedAt)
 

@@ -3,6 +3,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { isProxy } from 'vue'
 import { evidenceHref } from '../utils/sourceRef'
+import { DEFAULT_SAG2_DECISION_CONFIG, SAG2_DECISION_CONFIG_KEY } from '../utils/sag2/decisionConfig'
 
 // pageIndex.ts (imported by chat.ts) pulls in pdfjs-dist which needs DOMMatrix — mock it in Node
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({
@@ -152,6 +153,127 @@ describe('useChatStore', () => {
     expect(reply).toBe('Answer')
     expect(conv.messages).toHaveLength(2)
     expect(conv.messages[1].role).toBe('assistant')
+  })
+
+  const jevConfig = { ...DEFAULT_SAG2_DECISION_CONFIG, mode: 'jev' as const, apiKey: 'jev-key' }
+
+  it('defaults old libraries to chat mode without writing a decision setting', async () => {
+    vi.mocked(window.db.settings.set).mockClear()
+    const store = useChatStore()
+    await store.init()
+    expect(store.sag2DecisionConfig).toEqual(DEFAULT_SAG2_DECISION_CONFIG)
+    expect(store.sag2DecisionStatus).toBe('missing')
+    expect(window.db.settings.set).not.toHaveBeenCalledWith(SAG2_DECISION_CONFIG_KEY, expect.anything())
+  })
+
+  it.each([
+    [{ ...jevConfig, apiKey: '' }, 'missing-key', 'API Key'],
+    [{ ...jevConfig, baseUrl: 'bogus' }, 'invalid', '配置损坏'],
+    [new SyntaxError('corrupt secret'), 'invalid', '配置损坏'],
+  ])('distinguishes unready configurations for paper retrieval', async (config, status, message) => {
+    vi.mocked(window.db.settings.get).mockImplementation(async key => {
+      if (key !== SAG2_DECISION_CONFIG_KEY) return null
+      if (config instanceof Error) throw config
+      return config
+    })
+    const requests = vi.fn(async () => sse(['Answer']))
+    global.fetch = requests as unknown as typeof fetch
+    const store = useChatStore()
+    await store.init()
+    await store.updateProfile(store.chatProfile.id, { apiKey: 'chat-key' })
+    expect(store.sag2DecisionStatus).toBe(status)
+    const conv = await store.newConversation('test', ['paper-1'])
+    await expect(store.sendMessage(conv.id, 'lasers')).rejects.toThrow(message)
+    expect(requests).not.toHaveBeenCalled()
+    await expect(store.sendMessage(conv.id, 'lasers', 'Selected excerpt')).resolves.toBe('Answer')
+    const general = await store.newConversation('general', [])
+    await expect(store.sendMessage(general.id, 'hi')).resolves.toBe('Answer')
+    expect(requests).toHaveBeenCalledTimes(2)
+  })
+
+  it('waits for the persisted decision mode before starting a paper run during initialization', async () => {
+    let restore!: (value: typeof jevConfig) => void
+    const saved = new Promise<typeof jevConfig>(resolve => { restore = resolve })
+    vi.mocked(window.db.settings.get).mockClear()
+    vi.mocked(window.db.settings.get).mockImplementation(async key => key === SAG2_DECISION_CONFIG_KEY ? saved : null)
+    const requests = vi.fn(async (url: string, init: RequestInit) => {
+      if (!url.endsWith('/systemone')) return sse(['Answer'])
+      const { questions } = JSON.parse(init.body as string)
+      const answers = Object.fromEntries(Object.keys(questions).map(key => [key, { type: 'noul', noul: 1 }]))
+      return new Response(JSON.stringify({ answers }))
+    })
+    global.fetch = requests as unknown as typeof fetch
+    const store = useChatStore()
+    const initialization = store.init()
+    await vi.waitFor(() => expect(window.db.settings.get).toHaveBeenCalledWith(SAG2_DECISION_CONFIG_KEY))
+    await store.updateProfile(store.chatProfile.id, { apiKey: 'chat-key' })
+    const conv = await store.newConversation('test', ['paper-1'])
+    const pending = store.sendMessage(conv.id, 'lasers')
+    const outcome = pending.catch(error => error)
+    let requestsBeforeRestore: number
+    try {
+      await vi.waitFor(() => expect(conv.messages[0]?.role).toBe('user'))
+      requestsBeforeRestore = requests.mock.calls.length
+    } finally {
+      restore(jevConfig)
+      await initialization
+    }
+    expect(requestsBeforeRestore).toBe(0)
+    expect(await outcome).toBe('Answer')
+    expect(requests.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/api/v1/systemone', '/v1/chat/completions'])
+    expect(vi.mocked(window.db.settings.get).mock.calls.filter(([key]) => key === SAG2_DECISION_CONFIG_KEY)).toHaveLength(1)
+  })
+
+  it('snapshots JEV settings per first answer, retry and continuation', async () => {
+    const store = useChatStore()
+    await store.init()
+    await store.updateProfile(store.chatProfile.id, { apiKey: 'chat-key' })
+    await store.setSag2DecisionConfig({ ...jevConfig, baseUrl: jevConfig.baseUrl + '/' })
+    expect(window.db.settings.set).toHaveBeenLastCalledWith(SAG2_DECISION_CONFIG_KEY, jevConfig)
+    const conv = await store.newConversation('test', ['paper-1', 'paper-2'])
+    let runs = 0
+    const requests = vi.fn(async (url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string)
+      if (!url.endsWith('/systemone')) {
+        expect(body.stream).toBe(true)
+        return sse(['Answer'], 'length')
+      }
+      if (runs++ === 0) await store.setSag2DecisionConfig({ ...jevConfig, model: 'next-model' })
+      const answers = Object.fromEntries(Object.keys(body.questions).map(key => [key, { type: 'noul', noul: 1 }]))
+      return new Response(JSON.stringify({ answers }))
+    })
+    global.fetch = requests as unknown as typeof fetch
+    await store.sendMessage(conv.id, 'lasers')
+    const target = conv.messages.at(-1)!
+    await store.retryMessage(conv.id, target.id)
+    await store.continueMessage(conv.id, target.id)
+    const models = requests.mock.calls.filter(([url]) => url.endsWith('/systemone'))
+      .map(([, init]) => JSON.parse(init.body as string).model)
+    expect(models).toEqual([
+      jevConfig.model, jevConfig.model, 'next-model', 'next-model', 'next-model', 'next-model',
+    ])
+    expect(requests).toHaveBeenCalledTimes(9)
+  })
+
+  it('aborts pending System One I/O with the conversation run', async () => {
+    let notifyStarted!: () => void
+    const started = new Promise<void>(resolve => { notifyStarted = resolve })
+    const requests = vi.fn((_url: string, _init: RequestInit) => {
+      notifyStarted()
+      return new Promise<Response>(() => {})
+    })
+    global.fetch = requests as unknown as typeof fetch
+    const store = useChatStore()
+    await store.init()
+    await store.setSag2DecisionConfig(jevConfig)
+    const conv = await store.newConversation('test', ['paper-1'])
+    const pending = store.sendMessage(conv.id, 'lasers')
+    await started
+    expect(await store.stopConversationRun(conv.id)).toBe(true)
+    await expect(pending).resolves.toBe('')
+    expect(requests.mock.calls[0][1].signal?.aborted).toBe(true)
+    expect(conv.messages.at(-1)?.runStatus).toBe('cancelled')
+    expect(requests).toHaveBeenCalledOnce()
   })
 
   it('uses SAG2 for paper questions and rewrites only after the first turn', async () => {

@@ -12,6 +12,7 @@ import { chatApi, exportAll, importAll, initDb, settingsApi } from '../../electr
 import { pdfLibrary } from './fixtures/pdfLibrary'
 import { normalizeBackupToDocuments } from '../../electron/db/backupValidation'
 import { docx, documentXml } from './fixtures/docxPackage'
+import { DEFAULT_SAG2_DECISION_CONFIG, SAG2_DECISION_CONFIG_KEY } from '../utils/sag2/decisionConfig'
 
 const root = mkdtempSync(join(tmpdir(), 'papermind-document-backup-'))
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
@@ -234,6 +235,30 @@ describe('portable document backups', () => {
     settingsApi.set('huggingface_token', 'private-token')
     expect(JSON.stringify(exportAll())).not.toContain('private-')
     expect(JSON.stringify(exportAll({ includeApiKey: true }))).toContain('private-token')
+  })
+
+  it('validates JEV settings writes and round-trips a redacted configuration', () => {
+    const key = SAG2_DECISION_CONFIG_KEY
+    const config = { ...DEFAULT_SAG2_DECISION_CONFIG, mode: 'jev', apiKey: 'private-jev-key' }
+    expect(settingsApi.get(key)).toBeNull()
+    settingsApi.set(key, { ...config, baseUrl: config.baseUrl + '/', ignored: 'private-extra' })
+    expect(() => settingsApi.set(key, { ...config, baseUrl: 'http://remote.example/v1' })).toThrow('HTTPS')
+    expect(settingsApi.get(key)).toEqual(config)
+    const saved = exportAll()
+    expect(JSON.stringify(saved)).not.toContain('private-')
+    expect(exportAll({ includeApiKey: true }).settings.find(row => row.key === key)?.value).toContain('private-jev-key')
+    importAll(saved)
+    expect(settingsApi.get(key)).toEqual({ ...config, apiKey: '' })
+  })
+
+  it('reports damaged local JEV settings without leaking raw text and drops them from default exports', () => {
+    const key = SAG2_DECISION_CONFIG_KEY
+    const insert = direct.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    for (const raw of ['{"apiKey":"broken-secret"', 'null']) {
+      insert.run(key, raw)
+      expect(() => settingsApi.get(key)).toThrow(/^JEV 决策配置损坏。$/)
+      expect(exportAll().settings.some(row => row.key === key)).toBe(false)
+    }
   })
 
   it('drops obsolete Docling credentials restored from an older backup', () => {

@@ -16,34 +16,45 @@ export function validateServiceUrl(value: string): string {
   return value
 }
 
+export class ServiceResponseSizeError extends Error {
+  constructor() {
+    super('服务响应超过大小上限')
+  }
+}
+
 /** Limits bytes after fetch decompression, including chunked responses without Content-Length. */
-export async function readBoundedText(response: Response, limit = MAX_SERVICE_JSON_BYTES): Promise<string> {
+export async function readBoundedText(response: Response, limit = MAX_SERVICE_JSON_BYTES, signal?: AbortSignal): Promise<string> {
   const declared = Number(response.headers?.get('content-length'))
   if (Number.isFinite(declared) && declared > limit) {
-    await response.body?.cancel()
-    throw new Error('服务响应超过大小上限')
+    void response.body?.cancel().catch(() => {})
+    throw new ServiceResponseSizeError()
   }
+  signal?.throwIfAborted()
   if (!response.body) return response.text()
   const reader = response.body.getReader()
+  const cancel = () => { void reader.cancel().catch(() => {}) }
+  signal?.addEventListener('abort', cancel, { once: true })
   const decoder = new TextDecoder()
   let bytes = 0
   let text = ''
   try {
     for (;;) {
       const { done, value } = await reader.read()
+      signal?.throwIfAborted()
       if (done) break
       bytes += value.byteLength
-      if (bytes > limit) throw new Error('服务响应超过大小上限')
+      if (bytes > limit) throw new ServiceResponseSizeError()
       text += decoder.decode(value, { stream: true })
     }
     return text + decoder.decode()
   } finally {
-    void reader.cancel().catch(() => {})
+    signal?.removeEventListener('abort', cancel)
+    cancel()
     reader.releaseLock()
   }
 }
 
-export async function readBoundedJson(response: Response, limit = MAX_SERVICE_JSON_BYTES): Promise<any> {
+export async function readBoundedJson(response: Response, limit = MAX_SERVICE_JSON_BYTES, signal?: AbortSignal): Promise<any> {
   if (!response.body) return response.json()
-  return JSON.parse(await readBoundedText(response, limit))
+  return JSON.parse(await readBoundedText(response, limit, signal))
 }

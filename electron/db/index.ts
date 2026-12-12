@@ -1,3 +1,4 @@
+import { SAG2_DECISION_CONFIG_KEY, validateSag2DecisionConfig } from '../../src/utils/sag2/decisionConfig'
 import Database from 'better-sqlite3'
 import { createDocumentRepository } from './document'
 import { app } from 'electron'
@@ -248,11 +249,18 @@ export const highlightApi = {
 export const settingsApi = {
   get: (key: string) => {
     const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as any
-    return row ? JSON.parse(row.value) : null
+    if (!row) return null
+    if (key !== SAG2_DECISION_CONFIG_KEY) return JSON.parse(row.value)
+    try {
+      return validateSag2DecisionConfig(JSON.parse(row.value))
+    } catch {
+      throw new Error('JEV 决策配置损坏。')
+    }
   },
   set: (key: string, value: unknown) => {
+    const setting = key === SAG2_DECISION_CONFIG_KEY ? validateSag2DecisionConfig(value) : value
     db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-      .run(key, JSON.stringify(value))
+      .run(key, JSON.stringify(setting))
   },
 }
 
