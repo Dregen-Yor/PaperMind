@@ -1,5 +1,5 @@
 <template>
-  <PdfViewer ref="viewer" :src="source.sourceUrl" :document-id="source.id" managed @select-text="select" @position-change="positionChanged" />
+  <PdfViewer ref="viewer" :src="source.sourceUrl" :document-id="source.id" @select-text="select" @position-change="positionChanged" />
 </template>
 
 <script setup lang="ts">

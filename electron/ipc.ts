@@ -3,12 +3,13 @@ import { pathToFileURL } from 'node:url'
 import { isTrustedApplicationFrame } from './ipcSecurity'
 import { writeFileSync } from 'fs'
 import { join } from 'path'
-import { kbApi, chatApi, highlightApi, settingsApi, indexApi, treeApi, readPdfSource, requirePdfDocument, getDoclingRepository, getAbstractCheckpointRepository, getPaperAbstractRepository, getWebQaRepository, getWebSummaryRepository, exportAll, clearAll, importAll } from './db'
-import { createDoclingFacade } from './docling'
-import { getDocumentSummaryRepository, getDocumentRepository, getDocumentFiles, getDocumentsRoot } from './db'
+import {
+  kbApi, chatApi, highlightApi, settingsApi, indexApi, readPdfSource, requirePdfDocument,
+  getDoclingRepository, getPaperAbstractRepository, getWebQaRepository, getWebSummaryRepository,
+  getDocumentSummaryRepository, getDocumentRepository, getDocumentFiles, getDocumentsRoot,
+  exportAll, clearAll, importAll,
+} from './db'
 import { createDocumentImporter, safeDocumentError } from './documentImport'
-import { convertPdfForSummary, testDoclingConnection } from './doclingClient'
-import { createSummaryParser } from './summaryParsing'
 import { backupFileName } from '../src/utils/exportSanitize'
 import { clearPreviewData, previewControllerForSender } from './webPreview'
 import type { IpcHandlers } from '../src/types/ipcContract'
@@ -31,26 +32,11 @@ export function registerIpc() {
     openPath: path => shell.openPath(path),
     openExternal: url => shell.openExternal(url),
   })
-  const docling = createDoclingFacade({
-    repository: getDoclingRepository(),
-    readPaper: id => {
-      const source = readPdfSource(id, '解析')
-      return source ? { bytes: source.bytes, name: source.document.sourceName || 'paper.pdf' } : null
-    },
-  })
-  const abstractCheckpoint = getAbstractCheckpointRepository()
+  const docling = getDoclingRepository()
   const paperAbstract = getPaperAbstractRepository()
   const webQa = getWebQaRepository()
   const webSummary = getWebSummaryRepository()
   const documentSummary = getDocumentSummaryRepository()
-  const summaryParser = createSummaryParser({
-    repository: documentSummary,
-    readPaper: id => {
-      const source = readPdfSource(id, '摘要')
-      return source ? { base64: source.bytes.toString('base64'), title: source.document.title, name: source.document.sourceName || 'paper.pdf' } : null
-    },
-    convertPdf: convertPdfForSummary,
-  })
   // The document summary namespace is PDF-only; live webpages use prepareSummary.
   const summarySource = <T extends string>(kind: T, sourceId: string, mode: 'write' | 'read' = 'write') => {
     if (kind !== 'paper') throw new Error('网页摘要使用独立的实时网页接口')
@@ -69,7 +55,6 @@ export function registerIpc() {
     'document:repair': (_e, id) => documents.repair(id),
     'document:openSource': (_e, id) => documents.openSource(id),
     'document:openExternalUrl': (_e, url) => documents.openExternalUrl(url),
-    'documentSummary:parse': (_e, kind, sourceId) => summaryParser.parse(kind, summarySource(kind, sourceId)),
     'documentSummary:get': (_e, kind, sourceId, slot) => documentSummary.get(kind, summarySource(kind, sourceId, 'read'), slot),
     'documentSummary:save': (_e, record) => {
       summarySource(record?.kind, record?.sourceId)
@@ -135,12 +120,7 @@ export function registerIpc() {
       webSummary.remove(id)
     },
     'webSummary:readAsset': (_e, id, summaryId) => webSummary.readAsset(id, summaryId),
-    'docling:convert': (_e, id) => docling.convert(requirePdfDocument(id, '解析')),
-    'docling:save': (_e, id, record) => docling.save(requirePdfDocument(id, '解析'), record),
     'docling:readAsset': (_e, id) => docling.readAsset(id),
-    'docling:testConnection': () => testDoclingConnection(),
-    'abstractCheckpoint:get': (_e, documentId, runKey, stage, position) => abstractCheckpoint.get(requirePdfDocument(documentId, '摘要', 'read'), runKey, stage, position),
-    'abstractCheckpoint:save': (_e, documentId, runKey, stage, position, content) => abstractCheckpoint.save(requirePdfDocument(documentId, '摘要'), runKey, stage, position, content),
     'paperAbstract:get': (_e, documentId) => paperAbstract.get(requirePdfDocument(documentId, '摘要', 'read')),
     'paperAbstract:save': (_e, report) => {
       requirePdfDocument(report?.documentId, '摘要')
@@ -200,11 +180,6 @@ export function registerIpc() {
     'index:list': () => indexApi.list(),
     'index:get': (_e, documentId) => indexApi.get(documentId),
     'index:set': (_e, documentId, indexJson, pagesJson) => indexApi.set(documentId, indexJson, pagesJson),
-    // PDF semantic trees (lightweight semantic index)
-    'tree:list': (_e, filter) => treeApi.list(filter),
-    'tree:get': (_e, documentId) => treeApi.get(documentId),
-    'tree:set': (_e, documentId, record) => treeApi.set(documentId, record),
-    'tree:remove': (_e, documentId) => { treeApi.remove(documentId) },
   } satisfies IpcHandlers<Electron.IpcMainInvokeEvent>
 
   for (const [channel, fn] of Object.entries(handlers)) {

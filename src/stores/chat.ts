@@ -12,22 +12,8 @@ import { createSag2Store } from '../utils/sag2/store'
 import { defineStore } from 'pinia'
 import { useChatDraftStore } from './chatDrafts'
 import { ref, computed } from 'vue'
-import { extractPages, type IndexNode } from '../utils/pageIndex'
-import { generateRagAnswer, retrieveRagContext, buildAnswerMessages, type IndexedPaper, type RagRetrievalStage, type SemanticPaperIndex } from '../utils/ragPipeline'
+import { generateRagAnswer, retrieveRagContext, buildAnswerMessages, type IndexedPaper, type RagRetrievalStage } from '../utils/ragPipeline'
 import { renderAnswer, type SentenceCitation } from '../utils/sag2/citations'
-import { buildEvidenceBlocks, hasExactPagePartition, DEFAULT_EVIDENCE_OPTIONS } from '../utils/evidenceBlock'
-import {
-  buildSemanticTree,
-  validateSemanticTree,
-  hashTreeSource,
-  semanticTreeConfigHash,
-  SemanticTreeBuildError,
-  SEMANTIC_TREE_SCHEMA_VERSION,
-  SEMANTIC_TREE_PROMPT_VERSION,
-  DEFAULT_MAX_INPUT_CHARS,
-  type SemanticTreeBuildConfig,
-} from '../utils/semanticTree'
-import type { PaperTreeRecord } from '../types/db'
 import { compactSourceLinks, dedupeSourceRefs, type SourceRef } from '../utils/sourceRef'
 import { isLegacyAbstractContext, LEGACY_ABSTRACT_NOTICE, paperQaContext, replayDocumentIds } from '../utils/chatContext'
 import type { ChatRunStatus } from '../types/chatRun'
@@ -36,9 +22,6 @@ import type { PaperAbstractReport, PaperAbstractState } from '../utils/paperAbst
 import { parsedSummaryProfileError, summaryModelLabel } from '../utils/parsedSummary'
 import { useVisualSummaryStore } from './visualSummary'
 import { hashVisualSource } from '../utils/visualSummary'
-import {
-  ABSTRACT_MODEL,
-} from '../utils/abstractSummarizer'
 
 export interface LLMProfile {
   id: string
@@ -193,37 +176,8 @@ function generationParams(model: string, maxTokens: number, temperature: number)
   return { temperature, ...(maxTokens > 0 ? { max_tokens: maxTokens } : {}) }
 }
 
-/** 单篇建树结果：失败必须带可展示的原因（#13）。 */
-export interface TreeBuildOutcome {
-  ok: boolean
-  reason?: string
-}
-
-/** 兼容旧版调用方。SAG2 在索引完整构建后返回。 */
-export interface IndexPaperOptions {
-  /** @deprecated SAG2 has no partial indexing stage. */
-  syncStage1Only?: boolean
-}
-
-/** 强制重建的结果摘要。分开计数是为了不让「全部失败」在 UI 上退化成「没有论文」。 */
-export interface TreeRebuildSummary {
-  /** 真正尝试建树的篇数（不含跳过） */
-  attempted: number
-  rebuilt: number
-  failed: number
-  /** 总开关关闭，或该篇已在建树中 */
-  skipped: number
-  /** 首个失败原因（人类可读），供设置页展示（#13） */
-  firstReason?: string
-}
-
 const NEW_CONVERSATION_TITLE = '新对话'
 const LEGACY_CONVERSATION_TITLE = /^对话\s+\d+$/
-/**
- * 语义树开关的持久化键。语义树自方案 §6.3 起**默认关闭**（退出默认检索路径）：
- * 只有显式存过「开」才开启；设置页开关与建树代码保留，是否删除另议。
- */
-const TREE_ENABLED_KEY = 'semantic_tree_enabled'
 
 function isUntitledConversation(title: string): boolean {
   return title === NEW_CONVERSATION_TITLE || LEGACY_CONVERSATION_TITLE.test(title)
@@ -283,29 +237,6 @@ export { PROMPT_TEMPLATES }
 /** 流式请求整体上限（#6）：流式回答比非流式长，给更宽的预算。 */
 const LLM_STREAM_TIMEOUT_MS = 300_000
 
-/** 本地推理端点通常不需要 API Key（LM Studio / vLLM / llama.cpp 等）。 */
-function isLocalEndpoint(baseUrl: string): boolean {
-  try {
-    const host = new URL(baseUrl).hostname
-    return host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '::1'
-  } catch {
-    return false
-  }
-}
-
-/** 建树失败原因分类（#13）。 */
-function treeFailureReason(error: unknown): string {
-  if (error instanceof SemanticTreeBuildError) {
-    switch (error.reason) {
-      case 'no-evidence': return '没有可用的原文证据块'
-      case 'input-too-large': return '论文过长，超出单次建树输入上限'
-      case 'llm-failed': return `请求失败：${error.message.slice(0, 80)}`
-      default: return `输出不合规：${error.message.slice(0, 80)}`
-    }
-  }
-  return error instanceof Error ? `未知错误：${error.message.slice(0, 80)}` : '未知错误'
-}
-
 export const useChatStore = defineStore('chat', () => {
   const draftStore = useChatDraftStore()
   const conversations = ref<Conversation[]>([])
@@ -315,11 +246,9 @@ export const useChatStore = defineStore('chat', () => {
   const sag2DecisionConfig = computed(() => decisionSetting.value.config)
   const sag2DecisionStatus = computed(() => decisionSetting.value.status)
   const chatProfileId = ref<string>('default')
-  const indexProfileId = ref<string>('default')
   const loaded = ref(false)
   const indexingPapers = ref<Set<string>>(new Set())
   const indexedPapers = ref<Set<string>>(new Set())
-  const abstractToken = ref('')
   const abstractProgress = ref<Record<string, string>>({})
   const paperAbstractStates = ref<Record<string, PaperAbstractState>>({})
   const paperAbstractJobs = new Map<string, Promise<PaperAbstractReport>>()
@@ -327,28 +256,9 @@ export const useChatStore = defineStore('chat', () => {
   const activeChatRuns = new Map<string, ActiveChatRun>()
   const startingChatRuns = new Set<string>()
   const titlingConversations = new Set<string>()
-  /**
-   * 轻量语义树总开关；默认关闭（方案 §6.3：语义树退出默认检索路径）。
-   * 仅保留旧数据维护 API，不参与产品检索，设置页不再提供开关。
-   */
-  const treeEnabled = ref(false)
-  /** 已有可用语义树的论文 */
-  const treeReadyPapers = ref<Set<string>>(new Set())
-  /** 正在后台建树的论文 */
-  const treeIndexingPapers = ref<Set<string>>(new Set())
-  /**
-   * 每篇论文的建树代次。后台任务在写入前比对代次，
-   * 代次已变（被取消或重新建树）即丢弃结果，不写入过期语义树。
-   */
-  const treeBuildTokens = new Map<string, number>()
-  /** 就绪集合刷新的代次；并发刷新时只让最新一次的结果落地 */
-  let treeReadyToken = 0
 
   const chatProfile = computed(() =>
     profiles.value.find(p => p.id === chatProfileId.value) ?? profiles.value[0],
-  )
-  const indexProfile = computed(() =>
-    profiles.value.find(p => p.id === indexProfileId.value) ?? profiles.value[0],
   )
 
   // Electron IPC uses structured clone and cannot serialize Vue reactive proxies.
@@ -432,13 +342,6 @@ export const useChatStore = defineStore('chat', () => {
       chatProfileId.value = profiles.value[0].id
     }
 
-    const savedIndexId = await window.db.settings.get('llm_profile_index')
-    if (savedIndexId && profiles.value.some(p => p.id === savedIndexId)) {
-      indexProfileId.value = savedIndexId
-    } else {
-      indexProfileId.value = profiles.value[0].id
-    }
-
     await loadSag2DecisionSetting()
 
     const ids = await window.db.index.list()
@@ -450,17 +353,6 @@ export const useChatStore = defineStore('chat', () => {
       } catch { /* Legacy or damaged indexes are rebuilt on first use. */ }
     }
     indexedPapers.value = new Set(currentIds)
-    abstractToken.value = (await window.db.settings.get('huggingface_token')) ?? ''
-    // 语义树默认关闭（方案 §6.3）：只有显式存过「开」才开启，未存过一律保持关闭。
-    // 值经 IPC 边界 JSON 往返（settings.get 是 JSON.parse(row.value)），设置页写入的是
-    // 布尔、历史或外部来源可能是字符串，两种编码都认——只认其中一种会把用户的开启吞掉
-    const storedTreeEnabled = await window.db.settings.get(TREE_ENABLED_KEY)
-    if (storedTreeEnabled !== undefined) {
-      treeEnabled.value = storedTreeEnabled === true || storedTreeEnabled === 'true'
-    }
-    // 只把「当前构建配置下能直接复用」的记录算作已就绪：模型或提示词换过之后
-    // 仍留在集合里，UI 会谎报可用树的篇数（真正的校验在 parseTreeRecord）
-    await refreshTreeReadyPapers()
     const contextChars = await window.db.settings.get('ek5_context_chars')
     if (typeof contextChars === 'number' && Number.isInteger(contextChars) && contextChars >= 4000 && contextChars <= 1_000_000) retrievalContextChars.value = contextChars
     loaded.value = true
@@ -503,20 +395,10 @@ export const useChatStore = defineStore('chat', () => {
     return newProfile
   }
 
-  /**
-   * 能改变建树指纹的字段（`modelIdentity` 的三要素）。改这些之外的东西
-   * （温度、输出上限、名称…）不会让任何一棵树失效，不必重查树表。
-   */
-  const TREE_CONFIG_PATCH_KEYS = ['provider', 'model', 'baseUrl'] as const
-
   async function updateProfile(id: string, patch: Partial<Omit<LLMProfile, 'id'>>) {
     const idx = profiles.value.findIndex(p => p.id === id)
     if (idx === -1) return
     await saveProfile({ ...profiles.value[idx], ...patch }, idx)
-    // 仅刷新旧语义树维护状态；SAG2 索引与聊天 LLM 配置无关。
-    if (id === indexProfileId.value && TREE_CONFIG_PATCH_KEYS.some(key => key in patch)) {
-      await refreshTreeReadyPapers()
-    }
   }
 
   async function removeProfile(id: string) {
@@ -524,7 +406,6 @@ export const useChatStore = defineStore('chat', () => {
     profiles.value = profiles.value.filter(p => p.id !== id)
     // 若删除的是当前选中项，自动切换到第一个
     if (chatProfileId.value === id) await setChatProfileId(profiles.value[0].id)
-    if (indexProfileId.value === id) await setIndexProfileId(profiles.value[0].id)
     await persistProfiles()
   }
 
@@ -533,30 +414,9 @@ export const useChatStore = defineStore('chat', () => {
     await window.db.settings.set('llm_profile_chat', id)
   }
 
-  async function setIndexProfileId(id: string) {
-    indexProfileId.value = id
-    await window.db.settings.set('llm_profile_index', id)
-    // 保留旧配置兼容接口，不重建 SAG2 索引。
-    await refreshTreeReadyPapers()
-  }
-
-  async function setAbstractToken(token: string) {
-    abstractToken.value = token.trim()
-    await window.db.settings.set('huggingface_token', abstractToken.value)
-  }
-
-  async function setTreeEnabled(enabled: boolean) {
-    treeEnabled.value = enabled
-    await window.db.settings.set(TREE_ENABLED_KEY, enabled)
-  }
-
   // ---------- LLM Call ----------
 
-  /**
-   * 解析本次调用用哪份配置。
-   * 接受 profile 对象而不只是 id：建树这类含 await 的长流程需要「开始时的快照」，
-   * 否则中途切换配置会让请求体里的模型与落库元数据对不上。
-   */
+  /** 接受配置快照，避免对话过程中切换模型影响已发起的请求。 */
   function resolveLlmProfile(target?: string | LLMProfile): LLMProfile {
     if (target && typeof target !== 'string') return target
     return (target ? profiles.value.find(p => p.id === target) : undefined) ?? chatProfile.value
@@ -695,7 +555,7 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  /** 只要文本的调用路径（索引、标题、查询改写等）继续走这个薄包装。 */
+  /** 标题生成和查询改写只需返回文本。 */
   async function callLLM(
     messages: { role: string; content: string }[],
     profileOrId?: string | LLMProfile,
@@ -746,8 +606,6 @@ export const useChatStore = defineStore('chat', () => {
 
   // ---------- SAG2 indexes ----------
 
-  /** @deprecated Kept for callers of the previous store API. SAG2 leaves it idle. */
-  const vectorModelState = ref<'idle' | 'loading' | 'ready' | 'failed'>('idle')
   const sag2Store = createSag2Store()
   const retrievalContextChars = ref(120_000)
   async function setRetrievalContextChars(value: number) {
@@ -755,7 +613,7 @@ export const useChatStore = defineStore('chat', () => {
     await window.db.settings.set('ek5_context_chars', value)
     retrievalContextChars.value = value
   }
-  async function indexPaper(documentId: string, _opts: IndexPaperOptions = {}): Promise<void> {
+  async function indexPaper(documentId: string): Promise<void> {
     await requirePdfDocument(documentId)
     indexingPapers.value.add(documentId)
     try {
@@ -781,227 +639,6 @@ export const useChatStore = defineStore('chat', () => {
       }
     }
     return { rebuilt, errors }
-  }
-
-  // ---------- Semantic Tree (Stage C) ----------
-
-  /**
-   * 建树配置（§10.3）。指纹与实际传给 buildEvidenceBlocks / buildSemanticTree 的
-   * 参数取自同一个对象，避免「改了参数但指纹没跟上」的静默失效。
-   */
-  const TREE_BUILD_CONFIG = {
-    evidence: DEFAULT_EVIDENCE_OPTIONS,
-    maxInputChars: DEFAULT_MAX_INPUT_CHARS,
-  } as const
-
-  /** 模型身份（含端点）：同名模型换端点未必是同一个模型，端点必须进指纹。 */
-  function modelIdentity(profile: LLMProfile): string {
-    return `${profile.provider}:${profile.model}@${profile.baseUrl}`
-  }
-
-  /** 建树配置指纹。传入 profile 快照而非实时读取，调用方才能保证「建树用的配置」与「指纹」是同一份。 */
-  function semanticTreeConfig(profile: LLMProfile): SemanticTreeBuildConfig {
-    return {
-      schemaVersion: SEMANTIC_TREE_SCHEMA_VERSION,
-      promptVersion: SEMANTIC_TREE_PROMPT_VERSION,
-      evidence: TREE_BUILD_CONFIG.evidence,
-      maxInputChars: TREE_BUILD_CONFIG.maxInputChars,
-      model: modelIdentity(profile),
-    }
-  }
-
-  /** 「现在」这一份索引配置对应的建树指纹（每条路径都按它判断新旧）。 */
-  function currentTreeConfigHash(): string {
-    return semanticTreeConfigHash(semanticTreeConfig(indexProfile.value))
-  }
-
-  /**
-   * 按当前建树配置重新统计可用语义树。索引模型或端点一换，旧树在
-   * `parseTreeRecord` 处就会被拒，这个集合必须跟着变——否则设置页会继续
-   * 显示一批其实已经用不上的树（§10.3）。
-   *
-   * 刷新是异步的，而配置可以被连续切换，因此用代次 + 返回后复核配置双重把关：
-   * 只有「最后一次发起」且「配置至今没再变」的结果才允许落地。
-   */
-  async function refreshTreeReadyPapers(): Promise<void> {
-    const token = ++treeReadyToken
-    const configHash = currentTreeConfigHash()
-    const ids = await window.db.tree.list({
-      schemaVersion: SEMANTIC_TREE_SCHEMA_VERSION,
-      buildConfigHash: configHash,
-    })
-    if (token !== treeReadyToken || configHash !== currentTreeConfigHash()) return
-    treeReadyPapers.value = new Set(ids)
-  }
-
-  /**
-   * 标记某篇已有可用语义树。`configHash` 是这棵树实际所属的配置：
-   * 建树期间用户可能已经切换索引配置，那这棵树就属于旧配置，
-   * 不能计入当前配置的就绪集合（否则设置页又显示一份用不上的数量）。
-   */
-  function markTreeReady(documentId: string, configHash: string): void {
-    if (configHash !== currentTreeConfigHash()) return
-    treeReadyPapers.value = new Set([...treeReadyPapers.value, documentId])
-  }
-
-  /**
-   * 把持久化记录还原成可用索引。内容不可信：schema 过期、构建配置指纹不匹配、
-   * 块为空、树结构非法一律返回 undefined，由调用方回落平面检索（§9 / §13）。
-   *
-   * `expectedConfigHash` 由调用方给出，两条路径的判断标准不同：
-   * 复用判断比的是**本次建树的配置快照**（记录只要对这个快照有效就该复用），
-   * 检索载入比的是**当前配置**（配置变过的树一律不许参与回答）。
-   * 若在这里统一读实时 profile，`tree.get` 等待期间切换配置会把一份
-   * 对快照完全匹配的有效缓存误判为失效，白白重建。
-   */
-  function parseTreeRecord(
-    record: PaperTreeRecord,
-    expectedConfigHash: string,
-  ): SemanticPaperIndex | undefined {
-    try {
-      if (record.schemaVersion !== SEMANTIC_TREE_SCHEMA_VERSION) return undefined
-      if (record.buildConfigHash !== expectedConfigHash) return undefined
-      const blocks = JSON.parse(record.blocksJson)
-      if (!Array.isArray(blocks) || blocks.length === 0) return undefined
-      // schema v2 的块必须带精确逐页分区：缺件或拼不回原文一律整树作废（§13）
-      if (!blocks.every(hasExactPagePartition)) return undefined
-      // 坏树整体作废而非局部修补
-      const validation = validateSemanticTree(JSON.parse(record.treeJson), blocks)
-      if (!validation.ok || !validation.tree) return undefined
-      return { tree: validation.tree, blocks }
-    } catch {
-      return undefined
-    }
-  }
-
-  /**
-   * 后台构建单篇论文的轻量语义树（§8.2）。
-   *
-   * 每篇论文恰好一次 LLM 调用；任何失败都带原因返回并保持平面路径可用，
-   * 不写入半成品树。原文指纹与构建配置指纹都未变、且记录内容校验通过时
-   * 直接复用已存树（§10.3）；`force` 无条件重建。
-   */
-  async function buildPaperTree(
-    documentId: string,
-    providedPages?: string[],
-    opts: { force?: boolean } = {},
-  ): Promise<TreeBuildOutcome> {
-    try { await requirePdfDocument(documentId) } catch { return { ok: false, reason: '此功能仅支持 PDF 文档' } }
-    if (!treeEnabled.value) return { ok: false, reason: '语义树总开关已关闭' }
-    if (treeIndexingPapers.value.has(documentId)) return { ok: false, reason: '该论文正在建树中' }
-    treeIndexingPapers.value.add(documentId)
-    // 递增代次：内容变更后旧任务的结果会被丢弃，避免写入过期树
-    const token = (treeBuildTokens.get(documentId) ?? 0) + 1
-    treeBuildTokens.set(documentId, token)
-
-    try {
-      // 建树是一条含 await 的长流程，期间用户可能切换索引配置。开始时一次性快照，
-      // 后续指纹、LLM 调用与落库元数据全部取自这一份——否则会出现
-      // 「用模型 B 建树，却按模型 A 的指纹保存」，以后切回 A 会错误复用这棵树。
-      const buildProfile: LLMProfile = { ...indexProfile.value }
-      const configHash = semanticTreeConfigHash(semanticTreeConfig(buildProfile))
-
-      let pages = providedPages
-      if (!pages) {
-        const stored = await window.db.index.get(documentId)
-        // 没有平面索引就没有可靠原文，不做无根据的建树
-        if (!stored) return { ok: false, reason: '缺少可用原文（请先建立索引）' }
-        pages = JSON.parse(stored.pagesJson)
-      }
-      if (!Array.isArray(pages) || pages.length === 0) {
-        return { ok: false, reason: '缺少可用原文（请先建立索引）' }
-      }
-
-      const sourceHash = hashTreeSource(JSON.stringify(pages))
-      // 缓存键必须同时覆盖原文与构建配置：只比内容指纹会让提示词/模型/分块的
-      // 变更永远不生效，同一篇论文一直复用提示词时代产出的旧树（§10.3）
-      const existing = opts.force ? null : await window.db.tree.get(documentId)
-      if (existing && existing.sourceHash === sourceHash && existing.buildConfigHash === configHash) {
-        // 键相同不等于内容可用：损坏的记录当作没有树，走重建（§13 不猜测修复）
-        if (parseTreeRecord(existing, configHash)) {
-          markTreeReady(documentId, configHash)
-          return { ok: false, reason: '已有可复用的语义树' }
-        }
-      }
-
-      // 没配模型就不必发这一次注定失败的请求：直接给出可执行的原因（#13）。
-      // 本地端点（LM Studio / vLLM 等）免 Key，照常请求，真失败由 treeFailureReason 归类。
-      if (buildProfile.provider !== 'ollama' && !buildProfile.apiKey.trim() && !isLocalEndpoint(buildProfile.baseUrl)) {
-        return { ok: false, reason: '未配置模型（请在设置中填写 API Key）' }
-      }
-
-      const blocks = buildEvidenceBlocks(pages, TREE_BUILD_CONFIG.evidence)
-      const llmFn = (prompt: string) =>
-        callLLM([{ role: 'user', content: prompt }], buildProfile)
-      const { tree, meta } = await buildSemanticTree(blocks, llmFn, {
-        maxInputChars: TREE_BUILD_CONFIG.maxInputChars,
-      })
-
-      // 期间发生了重新建树，本次结果已过期
-      if (treeBuildTokens.get(documentId) !== token) {
-        return { ok: false, reason: '建树任务已被更新的任务取代' }
-      }
-
-      await window.db.tree.set(documentId, {
-        treeJson: JSON.stringify(tree),
-        blocksJson: JSON.stringify(blocks),
-        schemaVersion: tree.schemaVersion,
-        promptVersion: tree.promptVersion,
-        buildModel: buildProfile.model,
-        sourceHash,
-        buildConfigHash: configHash,
-        inputTokens: meta.inputTokens,
-        outputTokens: meta.outputTokens,
-        buildLatencyMs: meta.latencyMs,
-      })
-      markTreeReady(documentId, configHash)
-      return { ok: true }
-    } catch (error) {
-      // 建树是可选的增强：失败即降级，不向导入/提问路径抛错
-      return { ok: false, reason: treeFailureReason(error) }
-    } finally {
-      treeIndexingPapers.value.delete(documentId)
-    }
-  }
-
-  /**
-   * 载入已持久化的语义树，供检索使用。
-   * 任何一步不对（无记录、schema 变更、结构非法）都返回 undefined，
-   * 由调用方回落到平面检索（§9）。
-   */
-  async function loadSemanticIndex(documentId: string): Promise<SemanticPaperIndex | undefined> {
-    if (!treeEnabled.value) return undefined
-    try {
-      const record = await window.db.tree.get(documentId)
-      // 构建配置变过的树在这里就被判为不可用，不会带着旧提示词/旧模型的树继续答题
-      return record ? parseTreeRecord(record, currentTreeConfigHash()) : undefined
-    } catch {
-      return undefined
-    }
-  }
-
-  /**
-   * 旧语义树维护接口，仅用于兼容旧数据；不参与当前问答。
-   * 缓存键已覆盖构建配置，这里服务的是「配置没变但就是想换一棵树」：
-   * 只重建树（每篇一次调用），不必连带重跑成本更高的平面索引。逐篇串行，避免同时打出 N 个请求。
-   * 失败篇数之外还回收首个可展示的原因，否则设置页只能报「失败」而说不出为什么（#13）。
-   */
-  async function rebuildAllTrees(): Promise<TreeRebuildSummary> {
-    const summary: TreeRebuildSummary = { attempted: 0, rebuilt: 0, failed: 0, skipped: 0 }
-    for (const documentId of await window.db.index.list()) {
-      if (!treeEnabled.value || treeIndexingPapers.value.has(documentId)) {
-        summary.skipped++
-        continue
-      }
-      summary.attempted++
-      const outcome = await buildPaperTree(documentId, undefined, { force: true })
-      if (outcome.ok) summary.rebuilt++
-      else {
-        summary.failed++
-        if (!summary.firstReason && outcome.reason) summary.firstReason = outcome.reason
-      }
-    }
-    return summary
   }
 
   // ---------- Conversation CRUD ----------
@@ -1513,19 +1150,15 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   return {
-    retrievalContextChars, setRetrievalContextChars, rebuildAllIndexes, vectorModelState,
-    rebuildEk5Indexes: rebuildAllIndexes,
-    conversations, profiles, chatProfileId, indexProfileId,
-    chatProfile, indexProfile,
+    retrievalContextChars, setRetrievalContextChars, rebuildAllIndexes,
+    conversations, profiles, chatProfileId, chatProfile,
     sag2DecisionConfig, sag2DecisionStatus, setSag2DecisionConfig,
-    loaded, indexingPapers, indexedPapers, abstractToken, abstractProgress, paperAbstractStates,
-    treeEnabled, treeReadyPapers, treeIndexingPapers,
+    loaded, indexingPapers, indexedPapers, abstractProgress, paperAbstractStates,
     init,
     addProfile, updateProfile, removeProfile, probeLlmProvider,
-    setChatProfileId, setIndexProfileId, setAbstractToken, setTreeEnabled,
+    setChatProfileId,
     newConversation, addMessage, updateMessage, removeConversation, discardEmptyConversation, syncDocumentIds, autoTitleConversation,
     sendMessage, retryMessage, continueMessage, stopConversationRun, generatePaperAbstract, stopPaperAbstract, requestCompletion,
-    collectIndexedPapers, indexPaper, buildPaperTree, rebuildAllTrees, loadSemanticIndex,
-    ABSTRACT_MODEL,
+    collectIndexedPapers, indexPaper,
   }
 })

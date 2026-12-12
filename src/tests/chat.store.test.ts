@@ -5,7 +5,7 @@ import { isProxy } from 'vue'
 import { evidenceHref } from '../utils/sourceRef'
 import { DEFAULT_SAG2_DECISION_CONFIG, SAG2_DECISION_CONFIG_KEY } from '../utils/sag2/decisionConfig'
 
-// pageIndex.ts (imported by chat.ts) pulls in pdfjs-dist which needs DOMMatrix — mock it in Node
+// pdfjs-dist requires DOMMatrix in Node.
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({
   default: {},
   GlobalWorkerOptions: { workerSrc: '' },
@@ -16,13 +16,6 @@ vi.mock('../utils/visualSummaryPdf', () => ({
 
 import { useChatStore, CAPPED_MAX_TOKENS_DEFAULT } from '../stores/chat'
 vi.mock('../utils/transformersEmbedder', () => ({ createTransformersEmbedder: vi.fn() }))
-
-// 段落管线整篇替换了平面索引：extractPages 给出确定的页面文本（含标题行与小节），
-// 让切段、卡片与落盘都用真实实现跑
-vi.mock('../utils/pageIndex', async importOriginal => ({
-  ...(await importOriginal<typeof import('../utils/pageIndex')>()),
-  extractPages: async () => ['Abstract\nA short abstract.', 'Methods\nWe use BM25.'],
-}))
 
 import { createTransformersEmbedder } from '../utils/transformersEmbedder'
 
@@ -50,6 +43,9 @@ describe('useChatStore', () => {
     expect(store.profiles).toHaveLength(1)
     expect(store.chatProfile.provider).toBe('openai')
     expect(store.loaded).toBe(true)
+    expect(window.db.settings.get).not.toHaveBeenCalledWith('huggingface_token')
+    expect(window.db.settings.get).not.toHaveBeenCalledWith('llm_profile_index')
+    expect(window.db.settings.get).not.toHaveBeenCalledWith('semantic_tree_enabled')
     expect(createTransformersEmbedder).not.toHaveBeenCalled()
   })
 
@@ -62,7 +58,6 @@ describe('useChatStore', () => {
     ;(globalThis as any).mockDb.settings.get.mockImplementation((key: string) => {
       if (key === 'llm_profiles') return Promise.resolve(savedProfiles)
       if (key === 'llm_profile_chat') return Promise.resolve('p1')
-      if (key === 'llm_profile_index') return Promise.resolve('p1')
       return Promise.resolve(null)
     })
     const store = useChatStore()

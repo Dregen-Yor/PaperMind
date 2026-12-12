@@ -112,8 +112,7 @@ describe('PDF document adapter', () => {
     expect(getDocument).toHaveBeenCalledWith({ url: 'papermind-document://pdf-a/source' })
     expect(wrapper!.find('.pdf-toolbar').exists()).toBe(false)
     expect(window.db.document.readPdfSource).not.toHaveBeenCalled()
-    expect(window.db.docling.convert).not.toHaveBeenCalled()
-    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.get).not.toHaveBeenCalled()
   })
   it('exposes nested outline and searchable text using 1-based page locations', async () => {
     const adapter = await open()

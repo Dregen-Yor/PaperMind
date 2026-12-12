@@ -1,8 +1,7 @@
 /**
  * 真实向量模型：`Xenova/bge-small-en-v1.5`（int8 量化，384 维）。
  *
- * 与 bench 共用同一份权重与接口：渲染层由 Vite 解析到 web 构建（WASM），
- * bench 在 Node 下解析到 node 构建（onnxruntime-node）。
+ * bench 在 Node 下使用 onnxruntime-node。桌面端 SAG2 检索不加载向量模型。
  * 动态 import 让 jsdom 单测永远不加载这个模块。
  */
 import type { DataType } from '@huggingface/transformers'
@@ -61,7 +60,7 @@ export interface TransformersEmbedderOptions {
    * 输出宽度与它不符即抛错，pin 才真的是一道断言而不是一行说明。
    */
   dim?: number
-  /** onnxruntime-web 的 wasm 资源目录；产品传 './ort/'，bench 走 node 后端时不传 */
+  /** 浏览器调用方可指定 onnxruntime-web 的 WASM 资源目录，Node 评测无需设置。 */
   wasmPaths?: string
   /** 模型文件缓存；缺省用 IndexedDB */
   cache?: ModelFileCache
@@ -114,7 +113,6 @@ export async function createTransformersEmbedder(options: TransformersEmbedderOp
 
   const wasm = (env.backends as { onnx?: { wasm?: { wasmPaths?: string; numThreads?: number; proxy?: boolean } } } | undefined)?.onnx?.wasm
   if (wasm && options.wasmPaths) {
-    // 资源随包发布在 ./ort/（vite.config.ts 启动时拷贝）：打包后是 file:// 页面，不能走 CDN
     wasm.wasmPaths = options.wasmPaths
     // 多线程 wasm 需要 SharedArrayBuffer，而页面没有 crossOriginIsolated；强制单线程
     wasm.numThreads = 1

@@ -26,7 +26,7 @@ const pdf = {
   restorePosition: vi.fn(async () => {}), setZoom: vi.fn(async () => {}), fitToWidth: vi.fn(async () => {}), getPageCount: () => 8,
   pageState: reactive({ page: 1, total: 8, scale: 1 }),
 }
-const PdfStub = defineComponent({ name: 'PdfViewer', props: ['src', 'documentId', 'managed'], emits: ['select-text', 'position-change'], setup: () => pdf, template: '<div class="pdf-viewport" />' })
+const PdfStub = defineComponent({ name: 'PdfViewer', props: ['src', 'documentId'], emits: ['select-text', 'position-change'], setup: () => pdf, template: '<div class="pdf-viewport" />' })
 const addContext = vi.fn()
 const ChatStub = defineComponent({ name: 'ChatPanel', props: ['conversation'], emits: ['open-source', 'create'], setup: () => ({ addContext }), template: '<div class="chat-panel" />' })
 const documents: LocalDocument[] = ['a', 'b'].map(id => ({
@@ -386,8 +386,8 @@ describe('Markdown route registration', () => {
     expect(wrapper!.find('[data-action="typography"]').exists()).toBe(true)
     expect(wrapper!.find('[data-reader-extensions]').exists()).toBe(false)
     expect(wrapper!.findComponent(PdfViewer).exists()).toBe(false)
-    expect(window.db.docling.convert).not.toHaveBeenCalled()
-    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
+    expect(window.db.document.readPdfSource).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.get).not.toHaveBeenCalled()
     chats.loaded = true
     await router.push('/library/b')
     await flushPromises()
@@ -412,8 +412,8 @@ describe('DOCX route registration', () => {
     expect(wrapper!.find('[data-action="typography"]').exists()).toBe(true)
     expect(wrapper!.find('[data-reader-extensions]').exists()).toBe(false)
     expect(wrapper!.findComponent(PdfViewer).exists()).toBe(false)
-    expect(window.db.docling.convert).not.toHaveBeenCalled()
-    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
+    expect(window.db.document.readPdfSource).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.get).not.toHaveBeenCalled()
     chats.loaded = true
     await router.push('/library/b')
     await flushPromises()

@@ -30,7 +30,7 @@ describe('首次启用默认对话配置', () => {
     vi.clearAllMocks()
   })
 
-  it('未填写凭据时保留出厂选项，补齐后持久化对话选择并保留索引配置', async () => {
+  it('未填写凭据时保留出厂选项，补齐后持久化对话选择', async () => {
     const store = useChatStore()
     const draft = await store.addProfile({ ...remote, apiKey: '  ' })
     expect(store.chatProfileId).toBe('default')
@@ -39,7 +39,17 @@ describe('首次启用默认对话配置', () => {
     await store.updateProfile(draft.id, { apiKey: remote.apiKey })
     expect(store.chatProfileId).toBe(draft.id)
     expect(window.db.settings.set).toHaveBeenCalledWith('llm_profile_chat', draft.id)
-    expect(store.indexProfileId).toBe('default')
+  })
+
+  it('删除当前配置时切换到剩余配置，不写入旧索引配置', async () => {
+    const store = useChatStore()
+    const draft = await store.addProfile({ ...remote, apiKey: '' })
+    await store.removeProfile('default')
+
+    expect(store.profiles).toEqual([draft])
+    expect(store.chatProfileId).toBe(draft.id)
+    expect(window.db.settings.set).toHaveBeenCalledWith('llm_profile_chat', draft.id)
+    expect(window.db.settings.set).not.toHaveBeenCalledWith('llm_profile_index', expect.anything())
   })
 
   it.each([

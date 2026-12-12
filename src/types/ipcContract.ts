@@ -1,5 +1,4 @@
 import type { DocumentImportResult, DocumentResourceDescriptor, LocalDocument, DocumentMetadataPatch, KnowledgeBase, Highlight } from './document'
-import type { DoclingRecord } from '../utils/doclingDocument'
 import type { PaperAbstractReport } from '../utils/paperAbstract'
 import type { ChatMessageWrite, ChatMessagePatch } from './chatRun'
 import type { LiveWebReadRequest, LiveWebSource, LiveWebSummaryRequest, PreviewBounds, WebOpenResult } from './webPreview'
@@ -50,14 +49,7 @@ export interface DbApi {
     readAsset: (id: string, summaryId: string) => Promise<string | null>
   }
   docling: {
-    convert: (documentId: string) => Promise<DoclingRecord>
-    save: (documentId: string, record: DoclingRecord) => Promise<DoclingRecord>
     readAsset: (id: string) => Promise<string | null>
-    testConnection: () => Promise<string>
-  }
-  abstractCheckpoint: {
-    get: (documentId: string, runKey: string, stage: string, position: number) => Promise<string | null>
-    save: (documentId: string, runKey: string, stage: string, position: number, content: string) => Promise<void>
   }
   paperAbstract: {
     get: (documentId: string) => Promise<PaperAbstractReport | null>
@@ -98,13 +90,6 @@ export interface DbApi {
     get: (documentId: string) => Promise<{ indexJson: string; pagesJson: string } | null>
     set: (documentId: string, indexJson: string, pagesJson: string) => Promise<void>
   }
-  tree: {
-    /** 传 filter 时只返回当前建树配置下可直接复用的论文 id（不拖 tree_json 过 IPC）。 */
-    list: (filter?: { schemaVersion: number; buildConfigHash: string }) => Promise<string[]>
-    get: (documentId: string) => Promise<PaperTreeRecord | null>
-    set: (documentId: string, record: PaperTreeRecordInput) => Promise<void>
-    remove: (documentId: string) => Promise<void>
-  }
 }
 
 export interface PreviewInvokeApi {
@@ -141,25 +126,4 @@ export type IpcResult<C extends IpcChannel> = ChannelFunction<C> extends (...arg
 export type TypedInvoke = <C extends IpcChannel>(channel: C, ...args: IpcArgs<C>) => Promise<IpcResult<C>>
 export type IpcHandlers<Event> = {
   [C in IpcChannel]: (event: Event, ...args: IpcArgs<C>) => IpcResult<C> | Promise<IpcResult<C>>
-}
-
-/** 轻量语义树的持久化记录（主进程 snake_case → 渲染层 camelCase）。 */
-export interface PaperTreeRecord extends PaperTreeRecordInput {
-  documentId: string
-  /** 由主进程写入 */
-  createdAt: number
-}
-
-export interface PaperTreeRecordInput {
-  treeJson: string
-  blocksJson: string
-  schemaVersion: number
-  promptVersion: string
-  buildModel: string
-  sourceHash: string
-  /** 建树配置指纹（schema / 提示词 / 模型端点 / 分块与输入上限），见 `semanticTreeConfigHash` */
-  buildConfigHash: string
-  inputTokens: number
-  outputTokens: number
-  buildLatencyMs: number
 }

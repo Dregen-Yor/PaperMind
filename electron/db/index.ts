@@ -9,7 +9,6 @@ import { migrateLocalDocuments, recoverDocumentMigration } from './documentMigra
 import { createDocumentFiles, documentSourcePath, documentResourcePath, checkedManagedPath, assertSafeTree, sourceHash, fileStat, type DocumentFileChange } from '../documentFiles'
 import { createDoclingRepository } from './docling'
 import { createDocumentSummaryRepository } from './documentSummary'
-import { createAbstractCheckpointRepository } from './abstractCheckpoint'
 import { createPaperAbstractRepository, PAPER_ABSTRACT_PIPELINE_VERSION } from './paperAbstract'
 import { createWebQaRepository } from './webQa'
 import { createWebSummaryRepository } from './webSummary'
@@ -277,73 +276,12 @@ export const indexApi = {
   },
 }
 
-// ---------- Paper Semantic Trees ----------
-// 轻量语义树（方案 2026-09-15）：tree_json 保存导航结构，blocks_json 保存原文证据块。
-// 建树元信息（模型 / 提示版本 / 指纹 / token / 时延）随行保存，供判断是否需要重建（§10.3）。
-function deserializeTree(row: any) {
-  return {
-    documentId: row.document_id,
-    treeJson: row.tree_json,
-    blocksJson: row.blocks_json,
-    schemaVersion: row.schema_version,
-    promptVersion: row.prompt_version,
-    buildModel: row.build_model,
-    sourceHash: row.source_hash,
-    buildConfigHash: row.build_config_hash ?? '',
-    inputTokens: row.input_tokens,
-    outputTokens: row.output_tokens,
-    buildLatencyMs: row.build_latency_ms,
-    createdAt: row.created_at,
-  }
-}
-
-export const treeApi = {
-  /**
-   * 传 filter 时只返回「当前建树配置下可直接复用」的论文：
-   * 配置变过或结构过期的树不能在 UI 里报成可用（§10.3）。
-   * 只查 id，不把 tree_json 拖过 IPC。
-   */
-  list: (filter?: { schemaVersion?: number; buildConfigHash?: string }) => {
-    const rows = (filter
-      ? db.prepare('SELECT document_id FROM document_trees WHERE schema_version = ? AND build_config_hash = ?')
-          .all(filter.schemaVersion, filter.buildConfigHash)
-      : db.prepare('SELECT document_id FROM document_trees').all()) as any[]
-    return rows.map(r => r.document_id as string)
-  },
-  get: (documentId: string) => {
-    const row = db.prepare('SELECT * FROM document_trees WHERE document_id = ?').get(requirePdfDocument(documentId, '索引', 'read')) as any
-    return row ? deserializeTree(row) : null
-  },
-  set: (documentId: string, record: any) => {
-    requirePdfDocument(documentId, '索引')
-    db.prepare(`INSERT INTO document_trees
-      (document_id, tree_json, blocks_json, schema_version, prompt_version, build_model,
-       source_hash, build_config_hash, input_tokens, output_tokens, build_latency_ms, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(document_id) DO UPDATE SET
-        tree_json=excluded.tree_json, blocks_json=excluded.blocks_json,
-        schema_version=excluded.schema_version, prompt_version=excluded.prompt_version,
-        build_model=excluded.build_model, source_hash=excluded.source_hash,
-        build_config_hash=excluded.build_config_hash,
-        input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens,
-        build_latency_ms=excluded.build_latency_ms, created_at=excluded.created_at`)
-      .run(
-        documentId, record.treeJson, record.blocksJson, record.schemaVersion, record.promptVersion,
-        record.buildModel, record.sourceHash, record.buildConfigHash ?? '',
-        record.inputTokens ?? 0, record.outputTokens ?? 0,
-        record.buildLatencyMs ?? 0, Date.now(),
-      )
-  },
-  remove: (documentId: string) => db.prepare('DELETE FROM document_trees WHERE document_id = ?').run(requirePdfDocument(documentId, '索引', 'read')),
-}
-
 export const getDocumentRepository = () => createDocumentRepository(db)
 export const getDocumentFiles = () => documentFiles
 export const getDocumentsRoot = () => documentsRoot
 
 export const getDoclingRepository = () => createDoclingRepository(db)
 export const getDocumentSummaryRepository = () => createDocumentSummaryRepository(db)
-export const getAbstractCheckpointRepository = () => createAbstractCheckpointRepository(db)
 export const getPaperAbstractRepository = () => createPaperAbstractRepository(db)
 export const getWebQaRepository = () => createWebQaRepository(db)
 export const getWebSummaryRepository = () => createWebSummaryRepository(db)

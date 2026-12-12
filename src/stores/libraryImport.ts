@@ -3,7 +3,7 @@ import { computed, reactive, ref } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { useDocumentStore } from './document'
 
-export type ImportStatus = 'pending' | 'parsing' | 'saving' | 'done' | 'error' | 'skipped'
+export type ImportStatus = 'pending' | 'parsing' | 'done' | 'error' | 'skipped'
 export interface ImportItem {
   id: string
   name: string

@@ -6,6 +6,7 @@ import { createTransformersEmbedder } from '../utils/transformersEmbedder'
 import { ek5Doc, ek5Embedder } from './fixtures/ek5'
 import { buildEk5Index } from '../utils/ek5/index'
 import { buildSag2Index } from '../utils/sag2'
+import { createSag2Store } from '../utils/sag2/store'
 
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({ GlobalWorkerOptions: {} }))
 vi.mock('../utils/pdfDocument', () => ({ extractPdfDocument: vi.fn() }))
@@ -325,17 +326,19 @@ describe('SAG2 product index lifecycle', () => {
   })
 })
 
-it('a requested forced rebuild waits for the in-flight build and then rebuilds', async () => {
-  const { createEk5Store } = await import('../utils/ek5/store')
+it('waits for the in-flight SAG2 build before forcing a fresh index', async () => {
   let release!: (doc: typeof ek5Doc) => void
   vi.mocked(extractPdfDocument).mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
-  const service = createEk5Store(async () => ek5Embedder)
+  const service = createSag2Store()
   const initial = service.load('p')
   await vi.waitFor(() => expect(extractPdfDocument).toHaveBeenCalledTimes(1))
   const forced = service.load('p', true)
+  expect(window.db.document.readPdfSource).toHaveBeenCalledTimes(1)
   release(ek5Doc)
-  await Promise.all([initial, forced])
+  const [first, rebuilt] = await Promise.all([initial, forced])
+  expect(rebuilt.index).not.toBe(first.index)
   expect(extractPdfDocument).toHaveBeenCalledTimes(2)
+  expect(window.db.index.set).toHaveBeenCalledTimes(2)
 })
 
 it('keeps sources bound to the submitted paper selection while indexing is pending', async () => {

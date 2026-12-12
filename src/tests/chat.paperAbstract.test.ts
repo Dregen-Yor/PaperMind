@@ -25,8 +25,6 @@ beforeEach(() => {
   db().documentSummary.saveAsset.mockClear()
   db().documentSummary.get.mockReset().mockResolvedValue(null)
   db().documentSummary.save.mockReset().mockResolvedValue({})
-  db().documentSummary.parse.mockClear()
-  db().docling.convert.mockClear()
   db().settings.get.mockResolvedValue(null)
   db().chat.listConversations.mockResolvedValue([])
   db().index.list.mockResolvedValue([])
@@ -81,14 +79,15 @@ describe('paper summary tab generation', () => {
     expect(JSON.stringify(db().documentSummary.save.mock.calls)).not.toContain('first-key')
   })
 
-  it('uses a saved report without invoking Docling or the model', async () => {
+  it('uses a saved report without rendering the PDF or calling the model', async () => {
+    vi.stubGlobal('fetch', vi.fn())
     const saved = { documentId: 'paper', content: '# Cached', sources: [], truncated: false, updatedAt: 1 }
     db().paperAbstract.get.mockResolvedValue(saved)
     const store = useChatStore()
     await store.init()
     expect(await store.generatePaperAbstract('paper')).toEqual(saved)
-    expect(db().docling.convert).not.toHaveBeenCalled()
-    expect(db().documentSummary.parse).not.toHaveBeenCalled()
+    expect(renderSummaryPdf).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalled()
     expect(db().paperAbstract.save).not.toHaveBeenCalled()
   })
 
@@ -101,8 +100,8 @@ describe('paper summary tab generation', () => {
     const result = await store.generatePaperAbstract('paper', true)
     expect(result.content).toContain('New report')
     expect(result.content).not.toContain('Old report')
-    expect(db().docling.convert).not.toHaveBeenCalled()
-    expect(db().documentSummary.parse).not.toHaveBeenCalled()
+    expect(renderSummaryPdf).toHaveBeenCalledOnce()
+    expect(global.fetch).toHaveBeenCalledOnce()
   })
 
   it('reads parsed materials on demand and saves a report without creating a chat message', async () => {
@@ -117,8 +116,7 @@ describe('paper summary tab generation', () => {
     const body = JSON.parse(request!.body as string)
     expect(body.messages[1].content).toContainEqual({ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,/9j/' } })
     expect(body.messages[1].content[0].text).toContain('Original evidence')
-    expect(db().docling.convert).not.toHaveBeenCalled()
-    expect(db().documentSummary.parse).not.toHaveBeenCalled()
+    expect(global.fetch).toHaveBeenCalledOnce()
     expect(db().paperAbstract.save).toHaveBeenCalledWith(expect.objectContaining({ documentId: 'paper', truncated: false }))
     expect(db().chat.addMessage).not.toHaveBeenCalled()
     expect(store.abstractProgress['paper-abstract:paper']).toBeUndefined()

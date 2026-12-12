@@ -1,145 +1,119 @@
 # Repository Guidelines
 
-## Baseline and Architecture
+## Architecture and ownership
 
-This branch is based on `a9651fd` (PR #14) plus the unified local document
-reader. PaperMind is a TypeScript, Vue 3, Pinia, and Electron desktop
-application.
+PaperMind uses TypeScript, Vue 3, Pinia, Electron and SQLite. Start with the
+[architecture overview](docs/architecture/overview.md) and
+[module map](docs/architecture/modules.md). Keep `docs/architecture/` in sync
+with runtime boundaries, product flows, IPC and data model changes.
 
-- `src/views/` contains six route screens; reusable UI belongs in
-  `src/components/`. `src/components/document/` holds the shared
-  `DocumentReaderShell`, `RendererHost`, and the PDF, DOCX, and Markdown
-  renderer adapters.
-- `src/stores/` contains seven Pinia stores. `document.ts` owns every local
-  document and knowledge base; `highlight.ts` owns PDF highlights. `chat.ts`
-  is still the main orchestration store for chat, providers, E-k5 retrieval,
-  and standalone paper summary state.
-- `src/types/` and selected pure modules under `src/utils/` are shared by the
-  renderer, preload, Electron main process, and benchmark. Do not describe all
-  of `src/` as renderer-only.
-- `electron/` contains the main process, preload bridge, typed IPC handlers,
-  the `papermind-document` protocol, native document import, DOCX preflight,
-  Docling client, web capture, and SQLite layer.
-- `bench/` is a Node/tsx evaluation project. Its product runner reuses
-  production E-k5/Docling code; other runners are explicit baselines or
-  historical experiments.
-- `docs/architecture/` is the current architecture map. Update it when a
-  runtime boundary, product path, IPC surface, or data model changes.
+- `src/views/` contains six route screens. Reusable UI lives in
+  `src/components/`. `src/types/` and selected pure modules under `src/utils/`
+  are shared with Electron and the Node benchmark.
+- `src/stores/` contains 8 Pinia stores. `document.ts` owns all local documents
+  and knowledge bases. `highlight.ts` owns PDF highlights and notes. `chat.ts`
+  orchestrates profiles, conversations, SAG2 and paper summary actions.
+  `visualSummary.ts` prepares PDF materials and manages generation.
+- `electron/` owns application lifecycle, preload, IPC, managed files,
+  import and recovery, the document protocol, isolated web preview and SQLite.
+- `bench/` hosts separate evaluation CLIs. `npm run bench:product` exercises
+  the historical E-k5 and Docling pipeline. Only that CLI can request the
+  fixed conversion service in `config/docling-service.json`. Keep Docling
+  settings and credentials out of the desktop UI. Desktop Docling IPC is
+  limited to `docling:readAsset` for historical images.
 
-Local PDF, DOCX, and Markdown documents share one `documents` domain, one
-managed file layout, one route (`/library/:documentId`), and one reader shell.
-The shell renders controls from the capabilities an adapter declares; it never
-branches on a file extension. Displaying a document is local-only and makes no
-Docling or other conversion request. Binary `.doc` is rejected with conversion
-guidance. Web preview, snapshots, web QA, and web summaries are a separate
-path and do not enter the renderer registry.
+## Product boundaries
 
-QA, E-k5 indexing, summaries, highlights, and notes are PDF-only. Do not add
-or document these features for DOCX or Markdown without a design change.
+- PDF, DOCX and Markdown share the `documents` domain, `/library/:documentId`
+  and `DocumentReaderShell`. The shell owns the toolbar and shows controls
+  based on adapter capabilities. Keep display parsing local. Markdown HTTPS
+  images may load over the network. Reject binary `.doc` with conversion guidance.
+- Local document QA, indexing, summaries, highlights and notes are PDF-only.
+  The application uses SAG2 with local BM25 and the chat model for evidence
+  decisions by default. Optional JEV / System One receives queries and
+  candidate passages. The chat model writes the answer. Do not silently
+  fall back to legacy retrieval or switch a failed JEV run to another service.
+- The reader's 论文摘要 panel prepares PDF text and full-page images locally.
+  `requestParsedSummary` sends text and images for all pages to the selected
+  OpenAI-compatible multimodal model, plus prior output for continuation.
+  `documentSummary` stores materials, assets, task state and reports.
+- Web pages stay outside the local renderer registry. Read the live page
+  for each question or summary. Keep page metadata, conversation history,
+  source metadata, summaries and their referenced images. Never archive
+  the page body, HTML snapshots or transient summary candidates.
+- The renderer calls providers directly. LLM and JEV credentials are stored
+  in plaintext SQLite settings and are visible to the renderer. Keep them
+  out of logs, fixtures and repository files.
 
-The production paper-QA path is E-k5. It does not silently fall back to the
-legacy PageIndex, passage, or semantic-tree paths. The production parsed
-summary path uses `documentSummary` plus `requestParsedSummary` and currently
-requires an OpenAI-compatible API.
+## Database and IPC changes
 
-## Database and IPC Changes
+The current schema has 22 tables. `window.db` exposes 12 namespaces with 58
+invoke channels. `window.preview` adds 9 invoke channels for 67 total.
+`preview:state` is a separate one-way event. See the
+[IPC inventory](docs/architecture/modules.md#ipc-surface).
 
-The current application schema has 22 tables. When changing a database or IPC API, check
-all affected layers rather than treating TypeScript types as runtime
-validation:
+Check all affected layers for each change.
 
-1. `electron/db/schema.ts` and the owning repository/API implementation.
-2. `src/types/ipcContract.ts`, the shared channel/argument/result contract.
+1. `electron/db/schema.ts` and the owning repository or service.
+2. `src/types/ipcContract.ts` and its shared argument and result types.
 3. `electron/ipc.ts` and `electron/preload.ts`.
-4. `src/types/db.d.ts` and `src/types/webPreview.d.ts` global declarations.
-5. `src/tests/setup.ts` plus focused runtime-validation tests.
+4. `src/types/db.d.ts` and `src/types/webPreview.d.ts`.
+5. `src/tests/setup.ts`, `src/tests/ipcContract.types.ts` and focused runtime tests.
 
-`electron/ipcSecurity.ts` validates the caller frame only. Payload validation
-is distributed across handlers, repositories, and shared validators.
+`electron/ipcSecurity.ts` checks the caller frame. Validate payloads in
+handlers, repositories and shared validators. For PDF-only operations,
+including conversation attachments, enforce the document type through
+`requirePdfDocument` in `electron/db/index.ts` before reading source bytes
+or writing records. Cover new channels directly in
+`src/tests/ipcContract.scenario.test.ts`, including rejection of other formats.
 
-Every handler that indexes, summarizes, highlights, parses, or attaches a
-conversation to a local document must pass the ID through
-`requirePdfDocument` in `electron/db/index.ts` before it reads source bytes or
-writes a row. A renderer-side type check or a hidden control is not
-enforcement; add a direct-handler test in
-`src/tests/ipcContract.scenario.test.ts` for any new PDF-only channel.
+## Storage and recovery
 
-## Build, Test, and Development Commands
+- Native pickers own import and repair. Never accept renderer-supplied paths
+  or bytes for those operations. Keep sources and registered Markdown images
+  under `userData/documents/<id>/`. Expose managed content for display through
+  `papermind-document://` URLs. `document:readPdfSource` returns base64 PDF
+  bytes for indexing and summary preparation. Keep managed paths private.
+- Source limits are PDF 256 MiB, DOCX 64 MiB and Markdown 16 MiB. Enforce
+  the [resource budgets](docs/architecture/data-flow.md) on import and
+  restore. Changes to `electron/docxPreflight.ts` limits or the exact pins for
+  `docx-preview` and `jszip` require fixture and security regression tests.
+- Treat document content as untrusted. Sanitize detached DOCX output before
+  mounting it in a shadow root. Disable raw Markdown HTML. Route validated
+  document links through the main process without a native `href`.
+- `electron/documentFiles.ts` coordinates staging, rollback and startup
+  recovery across files and SQLite. Do not assume cross-resource atomicity.
+  `electron/db/documentMigration.ts` journals legacy migration phases.
+  Preserve the last verified source copy throughout recovery.
+- Export v3 and validate v1/v2/v3 imports before replacing current data.
+  Default exports redact configured keys and tokens. Preserve legacy trees
+  and summary data. Exclude `abstract_checkpoints`, display caches and
+  `localStorage` reading positions keyed by document ID and source hash.
 
-Ordinary development supports Node `>=24.22.1 <25` and npm `>=10.9.4 <12`.
-The reproducible baseline for `.nvmrc`, lockfile maintenance, CI, and release is
-Node `24.22.1` with npm `10.9.4`.
+## Build, test and development
 
-- `npm ci` installs the exact locked dependency graph and prepares the verified
-  Electron/native runtime.
-- `npm run verify:toolchain` checks the supported local range;
-  `npm run verify:toolchain:exact` checks the reproducible baseline.
-- `npm run dev` starts Vite and Electron.
-- `npm run typecheck` runs strict Vue/TypeScript checks.
-- `npm test` runs Vitest and script-level checks.
-- `npm run build` checks icons, type-checks, bundles, and creates installers.
-- `npm run bench` and `npm run bench:product` run evaluation CLIs.
+Development supports Node `>=24.22.1 <25` and npm `>=10.9.4 <12`.
+Use Node `24.22.1` with npm `10.9.4` for `.nvmrc`, lockfile changes, CI and release.
 
-Do not bypass the toolchain or `scripts/check-runtime.mjs` gates to make an
-unsupported runtime pass.
+- Run `npm run verify:toolchain` and `npm ci` for a locked install. Use
+  `npm run verify:toolchain:exact` for the reproducible baseline. Never bypass
+  the toolchain or `scripts/check-runtime.mjs` gates.
+- `npm run dev` starts Vite and Electron. `npm run build` checks icons and
+  types, bundles and creates installers.
+- Run `npm test` and `npm run typecheck` for code changes. For documentation,
+  run `npm run test:architecture`, `npm run test:install` and `git diff --check`.
+  Check Markdown structure, links and paths. Report only actual verification.
+- Use two spaces, single quotes, no semicolons, multiline trailing commas,
+  Vue `<script setup lang="ts">` and explicit shared interfaces. Use PascalCase
+  components, camelCase utilities and focused `*.test.ts` Vitest cases under
+  `src/tests/` or `bench/src/tests/`. Mock `window.db` and `window.preview`
+  through `src/tests/setup.ts`. Follow neighboring code for formatting.
 
-## Coding and Testing Conventions
+## Git delivery
 
-Use two-space indentation, single quotes, no semicolons, and trailing commas in
-multiline structures. Prefer Vue `<script setup lang="ts">`, Composition API,
-and explicit shared-data interfaces. Name components in PascalCase, utilities
-in camelCase, and tests `*.test.ts`.
-
-No standalone formatter or linter is configured. Match neighboring code.
-Add focused Vitest coverage under `src/tests/` or `bench/src/tests/`. Mock
-`window.db` and `window.preview` through `src/tests/setup.ts`.
-
-For code changes, run `npm test` and `npm run typecheck`. For documentation-only
-changes, validate links, referenced paths, Markdown structure, and
-`git diff --check`; do not claim product tests passed unless they were run on
-the supported runtime.
-
-## Product Boundaries
-
-- LLM credentials are stored locally in SQLite settings and exposed to the
-  renderer because chat and parsed-summary requests are sent directly to the
-  configured provider.
-- Docling requests run in the main process and use only the project-maintained
-  HTTPS contract in `config/docling-service.json`. Address, authentication and
-  parser options are not user-configurable; do not add credentials, URL,
-  timeout, OCR, formula, table, local-service, or SSH controls. The placeholder
-  endpoint is expected to fail until deployment.
-- Source files live under the managed `userData/documents/<id>/` directory as
-  `source.pdf`, `source.docx`, or `source.md`, with registered Markdown images
-  in `resources/`; metadata lives in SQLite. The renderer receives only
-  `papermind-document://` URLs, never a filesystem path, and cannot submit
-  bytes or paths for import or repair.
-- Import limits are security policy with boundary tests: PDF 256 MiB, DOCX
-  64 MiB, Markdown 16 MiB, plus the DOCX package budgets in
-  `electron/docxPreflight.ts`. `docx-preview` and `jszip` are exact-pinned and
-  checked by the install contract; upgrade them only with fixture and security
-  regression tests.
-- Document content is untrusted. DOCX output is sanitized in a detached tree
-  before it enters the renderer-owned shadow root; Markdown keeps raw HTML
-  disabled. Document links never carry a native `href`.
-- Reading position is renderer `localStorage` state keyed by document ID and
-  source hash, not a SQLite record.
-- `electron/documentFiles.ts` provides staging, rollback, and startup recovery
-  for selected cross-resource operations; it is not a filesystem/SQLite ACID
-  transaction. `electron/db/documentMigration.ts` migrates pre-document
-  libraries with a phase journal and never deletes the last verified copy of
-  a source file.
-- Backups use schema version 2 (documents, source bytes, Markdown resources)
-  and still import version-1 paper backups. They exclude plaintext API keys by
-  default and do not export `abstract_checkpoints`, render caches, or reading
-  positions.
-
-Never commit real credentials, user PDFs, databases, benchmark caches/results,
-or generated bundles.
-
-## Git Delivery
-
-Use task branches and Conventional Commits. Preserve unrelated working-tree
-changes. Stage explicit paths, inspect `git diff --cached`, and record only
-verification actually performed. Commit, push, rewrite history, or force-push
-only when explicitly authorized.
+Follow the [contribution guide](docs/guides/contributing.md). Use task
+branches and Conventional Commits. Preserve unrelated work. Stage explicit
+paths and inspect `git diff --cached` before any authorized commit. Commit,
+push, rewrite history or force-push only with explicit authorization.
+Never commit real credentials, user PDFs, databases, benchmark caches or
+results, or generated bundles.

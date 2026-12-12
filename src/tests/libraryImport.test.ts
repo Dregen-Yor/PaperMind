@@ -6,7 +6,6 @@ import { useDocumentStore } from '../stores/document'
 import { useLibraryImportStore } from '../stores/libraryImport'
 import type { DocumentImportResult, LocalDocument, LocalDocumentType } from '../types/document'
 
-vi.mock('../utils/ek5/store', () => ({ createEk5Store: () => ({ load: vi.fn().mockResolvedValue({ index: {}, pages: [] }) }) }))
 vi.mock('element-plus', () => ({ ElMessageBox: { confirm: vi.fn().mockRejectedValue('cancel') } }))
 const document = (id: string, type: LocalDocumentType = 'pdf', knowledgeBaseId = 'default'): LocalDocument => ({
   id, type, knowledgeBaseId, title: id, creators: [], description: '', year: 2026, tags: [],
@@ -45,7 +44,7 @@ describe('native local-document library', () => {
     expect(store.pdfDocuments.map(row => row.id)).toEqual(['PDF-ID'])
     expect(store.knowledgeBases[0].id).toBe('default')
   })
-  it('keeps successful entries when a result fails and never starts remote conversion', async () => {
+  it('keeps successful entries when a result fails without reading PDFs or starting summaries', async () => {
     vi.mocked(window.db.document.selectAndImport).mockResolvedValue([
       imported('PDF-ID'),
       { success: false, sourceName: 'bad.doc', error: { code: 'UNSUPPORTED_FORMAT', message: '请转换为 DOCX', recoverable: true } },
@@ -58,8 +57,8 @@ describe('native local-document library', () => {
     expect(queue.items.map(item => item.status)).toEqual(['done', 'error', 'done', 'done'])
     expect(queue.items[1].error).toContain('DOCX')
     expect(queue.percent).toBe(100)
-    expect(window.db.docling.convert).not.toHaveBeenCalled()
-    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
+    expect(window.db.document.readPdfSource).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.get).not.toHaveBeenCalled()
   })
   it('serializes native batches and retains the accepted knowledge-base destinations', async () => {
     const store = useDocumentStore(); await store.init()
@@ -139,8 +138,8 @@ describe('PDF intelligence capability boundary', () => {
     await expect(papers.loadHighlights('Not-PDF')).rejects.toThrow('PDF')
     await expect(papers.addHighlight({ documentId: 'Not-PDF', text: 'Selection', pageNum: 0, color: '', note: '', startOffset: 0, endOffset: 1 })).rejects.toThrow('PDF')
     await expect(papers.updateHighlight('note', { note: 'Text' }, 'Not-PDF')).rejects.toThrow('PDF')
-    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
-    expect(window.db.docling.convert).not.toHaveBeenCalled()
+    expect(window.db.document.readPdfSource).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.save).not.toHaveBeenCalled()
     expect(window.db.chat.createConversation).not.toHaveBeenCalled()
     expect(window.db.highlight.create).not.toHaveBeenCalled()
     expect(window.db.highlight.update).not.toHaveBeenCalled()

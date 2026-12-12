@@ -22,7 +22,6 @@ beforeEach(() => {
   vi.mocked(db.documentSummary.get).mockReset().mockResolvedValue(null)
   vi.mocked(db.documentSummary.save).mockReset().mockImplementation(async row => ({ ...row, updatedAt: 1 }))
   vi.mocked(db.documentSummary.saveAsset).mockReset().mockResolvedValue('a'.repeat(64))
-  vi.mocked(db.documentSummary.parse).mockClear()
   vi.mocked(renderSummaryPdf).mockReset().mockResolvedValue([
     { page: 0, width: 640, height: 1280, text: 'Full source', data: 'data:image/jpeg;base64,/9j/' },
   ])
@@ -41,12 +40,12 @@ describe('parsed material summaries', () => {
     expect(vi.mocked(requestParsedSummary).mock.calls[0][0].document.items[0].text).toBe('Full source')
     expect(window.db.documentSummary.save).toHaveBeenCalledWith(expect.objectContaining({ slot: 'report', sourceHash: 'hash' }))
   })
-  it('renders the PDF once for concurrent preparations without a model or Docling request', async () => {
+  it('renders the PDF once for concurrent preparations without a model request', async () => {
     const store = useVisualSummaryStore()
     await Promise.all([store.preparePaper('p', profile), store.preparePaper('p', profile)])
     expect(window.db.document.readPdfSource).toHaveBeenCalledOnce()
     expect(renderSummaryPdf).toHaveBeenCalledOnce()
-    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.saveAsset).toHaveBeenCalledOnce()
     expect(requestParsedSummary).not.toHaveBeenCalled()
     expect(store.states['paper:p'].preparing).toBe(false)
   })
@@ -166,7 +165,7 @@ describe('parsed material summaries', () => {
 
     expect(window.db.documentSummary.get).not.toHaveBeenCalled()
     expect(window.db.documentSummary.save).not.toHaveBeenCalled()
-    expect(window.db.documentSummary.parse).not.toHaveBeenCalled()
+    expect(window.db.documentSummary.saveAsset).not.toHaveBeenCalled()
     expect(requestParsedSummary).not.toHaveBeenCalled()
   })
   it('regenerates after model changes but does not need to reparse', async () => {

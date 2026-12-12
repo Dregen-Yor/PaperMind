@@ -6,12 +6,6 @@
         <p class="header-description">收藏值得细读的文档，留下自己的思考。<span class="paper-count tabular-nums">{{ allPapers.length }} 份文档</span></p>
       </div>
       <div class="header-actions">
-          <div v-if="chatStore.profiles.length > 1" class="index-model-select">
-            <span class="index-label">索引模型</span>
-            <el-select :model-value="chatStore.indexProfileId" @update:model-value="chatStore.setIndexProfileId($event)" size="small" aria-label="索引模型" style="width:140px">
-              <el-option v-for="p in chatStore.profiles" :key="p.id" :label="p.name" :value="p.id" />
-            </el-select>
-          </div>
         <el-button @click="showNewKbDialog = true">
           <el-icon aria-hidden="true"><FolderAdd /></el-icon> 新建知识库
         </el-button>
@@ -246,14 +240,12 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { FolderAdd, Upload, Close, MoreFilled, Document, Search, Reading } from '@element-plus/icons-vue'
 import { useDocumentStore } from '../stores/document'
 import type { LocalDocument } from '../types/document'
-import { useChatStore } from '../stores/chat'
 import { useLibraryImportStore, type ImportStatus } from '../stores/libraryImport'
 import PaperMetadataEditor from '../components/PaperMetadataEditor.vue'
 import { useLibraryWorkspaceStore } from '../stores/libraryWorkspace'
 import { filterLibraryDocuments, formatAuthors } from '../utils/libraryFilters'
 
 const store = useDocumentStore()
-const chatStore = useChatStore()
 const importStore = useLibraryImportStore()
 const router = useRouter()
 const workspace = useLibraryWorkspaceStore()
@@ -296,7 +288,6 @@ function clearFilters() {
 const stageLabel: Record<ImportStatus, string> = {
   pending: '等待中',
   parsing: '选择并导入文档…',
-  saving:  '写入中…',
   done:    '完成',
   error:   '失败',
   skipped: '已跳过',
@@ -395,7 +386,6 @@ async function confirmMove() {
 .paper-count { white-space: nowrap; }
 .header-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
 .header-actions .el-button { height: 36px; font-size: 12px; }
-.file-input { display: none; }
 .library-body { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
 .kb-tabs { display: flex; gap: 20px; margin: 0 40px; border-bottom: 1px solid var(--border); flex-shrink: 0; overflow-x: auto; }
 .kb-tab-wrap { display: flex; align-items: stretch; position: relative; flex-shrink: 0; }
@@ -449,8 +439,6 @@ async function confirmMove() {
 .card-menu-btn { display: flex; align-items: center; justify-content: center; width: 30px; height: 30px; border: 0; border-radius: 5px; background: transparent; color: var(--text-muted); cursor: pointer; }
 .card-menu-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
 .library-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 2px 0; font-size: 11px; color: var(--text-muted); }
-.index-model-select { display: flex; align-items: center; gap: 8px; }
-.index-label { font-size: 11px; white-space: nowrap; }
 .empty-state { height: 100%; min-height: 320px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; text-align: center; padding: 30px 20px; }
 .empty-visual { display: flex; align-items: center; justify-content: center; width: 90px; height: 96px; margin-bottom: 8px; color: var(--accent); background: var(--bg-surface); border: 1px solid var(--border); border-radius: 5px 12px 12px 5px; box-shadow: -5px 4px 0 var(--bg-elevated), -6px 4px 0 var(--border); }
 .empty-state h2 { font-size: 25px; font-weight: 500; }
@@ -493,7 +481,6 @@ button:focus-visible, .card-link:focus-visible { outline: 2px solid var(--accent
   .view-header h1 { font-size: 27px; }
   .header-description { gap: 5px 12px; }
   .header-actions { width: 100%; flex-wrap: wrap; }
-  .header-actions .index-model-select { width: 100%; justify-content: flex-end; margin-bottom: 2px; }
   .header-actions .el-button { flex: 1; }
   .kb-tabs { margin: 0 20px; gap: 16px; }
   .library-toolbar { padding: 16px 20px; gap: 12px; }
@@ -586,8 +573,7 @@ button:focus-visible, .card-link:focus-visible { outline: 2px solid var(--accent
 }
 .import-item[data-status='done'] .import-item-icon  { color: var(--success); }
 .import-item[data-status='error'] .import-item-icon { color: var(--danger); }
-.import-item[data-status='parsing'] .import-item-icon,
-.import-item[data-status='saving'] .import-item-icon  { color: var(--accent); }
+.import-item[data-status='parsing'] .import-item-icon { color: var(--accent); }
 .import-item[data-status='pending'] .import-item-icon { color: var(--text-muted); }
 
 .import-item-name {
@@ -617,8 +603,7 @@ button:focus-visible, .card-link:focus-visible { outline: 2px solid var(--accent
 .import-item[data-status='done'] .import-item-stage   { color: var(--success); }
 .import-item[data-status='error'] .import-item-stage  { color: var(--danger); }
 .import-item[data-status='skipped'] .import-item-stage { color: var(--text-muted); }
-.import-item[data-status='parsing'] .import-item-stage,
-.import-item[data-status='saving']  .import-item-stage { color: var(--accent); }
+.import-item[data-status='parsing'] .import-item-stage { color: var(--accent); }
 
 .import-item-error {
   grid-column: 2 / 4;

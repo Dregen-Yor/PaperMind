@@ -30,7 +30,6 @@ describe('official Docling settings', () => {
     expect(wrapper.find('[data-test="docling-table"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="docling-api-key"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="docling-save"]').exists()).toBe(false)
-    expect(window.db.docling.testConnection).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })

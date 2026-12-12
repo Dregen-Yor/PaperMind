@@ -782,7 +782,7 @@ async function clearData() {
   transition: border-color 0.15s var(--ease-out);
 }
 .profile-row:hover { border-color: var(--border-light); }
-.profile-row.is-chat, .profile-row.is-index { border-color: var(--border-light); background: var(--bg-base); box-shadow: inset 3px 0 0 var(--accent); }
+.profile-row.is-chat { border-color: var(--border-light); background: var(--bg-base); box-shadow: inset 3px 0 0 var(--accent); }
 .profile-info { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; flex: 1; }
 .profile-name { font-size: 14px; font-weight: 600; color: var(--text-primary); }
 .profile-sub { font-size: 12px; color: var(--text-muted); }
@@ -795,7 +795,6 @@ async function clearData() {
   letter-spacing: 0.3px;
 }
 .badge-chat { background: var(--accent-dim); color: var(--accent); }
-.badge-index { background: var(--gold-dim); color: var(--gold); }
 .profile-actions { display: flex; gap: 6px; flex-shrink: 0; }
 .tooltip-wrap { display: inline-flex; }
 
@@ -808,16 +807,7 @@ async function clearData() {
 }
 .setting-row label { width: 80px; font-size: 13px; color: var(--text-secondary); flex-shrink: 0; }
 
-.card-desc.inline-hint { margin-bottom: 0; font-size: 12px; }
-
 .action-row { display: flex; gap: 8px; flex-wrap: wrap; }
-.abstract-token-row { display: flex; gap: 8px; }
-.card-desc code {
-  color: var(--accent);
-  background: var(--bg-elevated);
-  padding: 1px 5px;
-  border-radius: 4px;
-}
 
 /* About */
 .about { display: flex; align-items: center; gap: 14px; }
@@ -831,11 +821,6 @@ async function clearData() {
 }
 
 /* Dialog form */
-.profile-form .form-row-two {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 16px;
-}
 .slider-row { display: flex; align-items: center; gap: 10px; width: 100%; }
 .slider-val { font-size: 12px; color: var(--accent); min-width: 32px; text-align: right; }
 .slider-hint { font-size: 12px; color: var(--text-muted); margin: 4px 0 0; }
@@ -899,9 +884,6 @@ async function clearData() {
   .profile-badges { margin-left: 0; }
   .setting-row { flex-direction: column; align-items: flex-start; gap: 8px; }
   .setting-row :deep(.el-select) { max-width: 100%; width: 100% !important; }
-  .abstract-token-row { flex-direction: column; align-items: stretch; }
-  .profile-form .form-row-two { grid-template-columns: 1fr; gap: 0; }
   .action-row .el-button { font-size: 12px; }
-  .card-desc code { overflow-wrap: anywhere; }
 }
 </style>

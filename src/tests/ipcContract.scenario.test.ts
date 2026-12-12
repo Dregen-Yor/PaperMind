@@ -29,12 +29,9 @@ vi.mock('electron', () => ({
     }),
   },
 }))
-vi.mock('../../electron/doclingClient', async importOriginal => ({
-  ...await importOriginal<typeof import('../../electron/doclingClient')>(),
-  testDoclingConnection: vi.fn(async () => 'Docling 官方服务连接成功'),
-}))
 
 import { clearAll, exportAll, getWebQaRepository, getWebSummaryRepository, getDocumentSummaryRepository, getDocumentRepository, importAll, initDb } from '../../electron/db'
+import { imageIdentity } from '../../electron/db/docling'
 import { pdfLibrary } from './fixtures/pdfLibrary'
 import { webSummaryTaskRegistry, webSummaryAssetId } from '../../electron/webSummaryTasks'
 import { registerIpc } from '../../electron/ipc'
@@ -188,9 +185,17 @@ describe('same backup import task before and after IPC boundary changes', () => 
     expect(exportAll().conversations[0].messages[0].runStatus).toBe('cancelled')
   })
 
-  it('tests the fixed Docling service without renderer credentials', async () => {
-    const testConnection = appPath.handlers.get('docling:testConnection')!
-    await expect(testConnection(trustedEvent)).resolves.toContain('连接成功')
+  it('registers only summary storage and historical asset reads across the legacy namespaces', () => {
+    initDb()
+    registerIpc()
+    const channels = [...appPath.handlers.keys()].filter(channel =>
+      /^(tree|abstractCheckpoint|docling|paperAbstract|documentSummary):/.test(channel),
+    )
+    expect(channels.sort()).toEqual([
+      'docling:readAsset',
+      'documentSummary:get', 'documentSummary:readAsset', 'documentSummary:save', 'documentSummary:saveAsset',
+      'paperAbstract:get', 'paperAbstract:save',
+    ])
   })
 
   it('rejects every registered privileged channel before dispatch for unknown windows or child frames', () => {
@@ -265,6 +270,30 @@ describe('same backup import task before and after IPC boundary changes', () => 
     importAll(saved)
     expect(repo.readAsset(image)).toBe(png)
     expect(repo.get('paper', 'native-paper', 'report')?.payload).toContain(image)
+  })
+
+  it('preserves legacy trees and reads historical Docling images across v1, v2 and v3 restores', () => {
+    initDb()
+    registerIpc()
+    const id = 'legacy-paper'
+    const data = 'data:image/png;base64,aGVsbG8='
+    const assetId = imageIdentity(id, data)
+    const tree = { tree_json: '{"title":"Legacy"}', blocks_json: '[]', build_config_hash: 'legacy' }
+    importAll({
+      ...backup(id),
+      paperTrees: [{ paper_id: id, ...tree }],
+      docling: { assets: [{ paper_id: id, id: assetId, data }] },
+    })
+    const saved = exportAll()
+    expect(saved.version).toBe(3)
+    const { liveWeb: _liveWeb, ...local } = saved
+    for (const restored of [{ ...local, version: 2 }, saved]) {
+      clearAll()
+      importAll(restored)
+      expect(exportAll().documentTrees).toMatchObject([{ document_id: id, ...tree }])
+      expect(appPath.handlers.get('documentSummary:readAsset')!(trustedEvent, assetId)).toBeNull()
+      expect(appPath.handlers.get('docling:readAsset')!(trustedEvent, assetId)).toBe(data)
+    }
   })
 })
 
@@ -355,24 +384,18 @@ describe('PDF-only intelligence boundary', () => {
     registerIpc()
     clearAll()
     const id = seed(type)
-    const record = { treeJson: '{}', blocksJson: '[]', schemaVersion: 1, promptVersion: 'p', buildModel: 'm', sourceHash: 'h' }
     for (const [channel, ...args] of [
       ['index:get', id], ['index:set', id, '{}', '[]'],
-      ['tree:get', id], ['tree:set', id, record], ['tree:remove', id],
     ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow('仅 PDF 支持索引')
     for (const [channel, ...args] of [
-      ['documentSummary:parse', 'paper', id], ['documentSummary:get', 'paper', id, 'report'],
+      ['documentSummary:get', 'paper', id, 'report'],
       ['documentSummary:save', { kind: 'paper', sourceId: id, slot: 'report', payload: '{}', sourceHash: 'h', parserKey: 'k' }],
       ['documentSummary:saveAsset', 'paper', id, 'AAAA'],
-      ['abstractCheckpoint:get', id, 'run', 'stage', 0], ['abstractCheckpoint:save', id, 'run', 'stage', 0, 'text'],
       ['paperAbstract:get', id], ['paperAbstract:save', { documentId: id, content: 'text', sources: [], truncated: false }],
     ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow('仅 PDF 支持摘要')
     for (const [channel, ...args] of [
       ['highlight:listByDocument', id], ['highlight:create', highlight(id)],
     ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow('仅 PDF 支持高亮')
-    for (const [channel, ...args] of [
-      ['docling:convert', id], ['docling:save', id, { document: {}, sourceHash: 'h', configHash: 'c', cached: false }],
-    ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow('仅 PDF 支持解析')
     for (const [channel, ...args] of [
       ['document:readPdfSource', id],
       ['chat:createConversation', { id: `chat-${type}`, title: 'Chat', documentIds: [id], createdAt: 1 }],

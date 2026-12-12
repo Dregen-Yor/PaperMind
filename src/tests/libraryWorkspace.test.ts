@@ -7,7 +7,6 @@ import { useDocumentStore } from '../stores/document'
 import type { DocumentImportResult, LocalDocument } from '../types/document'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
-vi.mock('../utils/pdfUtils', () => ({ parsePdfMeta: vi.fn() }))
 vi.mock('element-plus', () => ({
   ElMessageBox: { confirm: vi.fn().mockResolvedValue('confirm') },
   ElMessage: { success: vi.fn(), error: vi.fn() },

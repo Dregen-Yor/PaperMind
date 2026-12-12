@@ -9,6 +9,12 @@ type DocumentListResult = Assert<Equal<IpcResult<'document:list'>, Awaited<Retur
 type DocumentHasNoPath = Assert<Equal<'filePath' extends keyof NonNullable<IpcResult<'document:get'>> ? true : false, false>>
 type NoPaperChannel = Assert<Equal<Extract<IpcChannel, `paper:${string}`>, never>>
 type NoPaperNamespace = Assert<Equal<'paper' extends keyof DbApi ? true : false, false>>
+type NoMaintenanceNamespaces = Assert<Equal<Extract<keyof DbApi, 'tree' | 'abstractCheckpoint'>, never>>
+type PdfSummaryChannels = Assert<Equal<
+  Extract<IpcChannel, `docling:${string}` | `paperAbstract:${string}` | `documentSummary:${string}`>,
+  'docling:readAsset' | 'paperAbstract:get' | 'paperAbstract:save'
+    | 'documentSummary:get' | 'documentSummary:save' | 'documentSummary:saveAsset' | 'documentSummary:readAsset'
+>>
 type LivePreviewChannels = Assert<Equal<
   Extract<IpcChannel, 'preview:readCurrentSource' | 'preview:prepareSummary'>,
   'preview:readCurrentSource' | 'preview:prepareSummary'
@@ -49,6 +55,8 @@ void (null as unknown as DocumentListResult)
 void (null as unknown as DocumentHasNoPath)
 void (null as unknown as NoPaperChannel)
 void (null as unknown as NoPaperNamespace)
+void (null as unknown as NoMaintenanceNamespaces)
+void (null as unknown as PdfSummaryChannels)
 void (null as unknown as LivePreviewChannels)
 void (null as unknown as WebSummaryChannels)
 void (null as unknown as NoSnapshotChannels)

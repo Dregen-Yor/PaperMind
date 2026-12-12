@@ -47,7 +47,7 @@
           <el-button @click="showParams = !showParams" aria-label="对话设置" :aria-expanded="showParams" title="对话设置"><el-icon aria-hidden="true"><Setting /></el-icon></el-button>
         </div>
       </header>
-      <ChatPanel ref="chatPanelRef" :conversation="activeConv" @create="startNewConv" @open-source="onOpenSource" />
+      <ChatPanel :conversation="activeConv" @create="startNewConv" @open-source="onOpenSource" />
     </section>
 
     <el-drawer
@@ -96,7 +96,6 @@ onBeforeUnmount(() => {
   sourceMedia.removeEventListener('change', updateSourceLayout)
   if (activeConvId.value) void chatStore.discardEmptyConversation(activeConvId.value)
 })
-const chatPanelRef = ref<InstanceType<typeof ChatPanel>>()
 
 const activeConv = computed(() => chatStore.conversations.find(c => c.id === activeConvId.value) ?? null)
 

@@ -1,5 +1,7 @@
 // Vitest setup: mock window.db (IPC bridge) so stores can be unit-tested without Electron
 import { vi } from 'vitest'
+import type { DbApi } from '../types/ipcContract'
+import type { PreviewApi } from '../types/webPreview'
 
 const mockDb = {
   document: {
@@ -22,7 +24,6 @@ const mockDb = {
     openExternalUrl: vi.fn().mockResolvedValue(undefined),
   },
   documentSummary: {
-    parse: vi.fn().mockRejectedValue(new Error('未配置摘要解析结果')),
     get: vi.fn().mockResolvedValue(null),
     save: vi.fn().mockImplementation(record => Promise.resolve({ ...record, updatedAt: Date.now() })),
     saveAsset: vi.fn().mockResolvedValue('a'.repeat(64)),
@@ -32,30 +33,13 @@ const mockDb = {
     upsertPage: vi.fn().mockRejectedValue(new Error('未配置网页打开测试结果')),
     listPages: vi.fn().mockResolvedValue([]),
     getPage: vi.fn().mockResolvedValue(null),
-    archive: vi.fn().mockRejectedValue(new Error('未配置网页归档测试结果')),
-    getPreview: vi.fn().mockResolvedValue(null),
-    findAppearance: vi.fn().mockResolvedValue(null),
-    getSnapshot: vi.fn().mockResolvedValue(null),
     listSessions: vi.fn().mockResolvedValue([]),
     getSession: vi.fn().mockResolvedValue(null),
     createSession: vi.fn().mockRejectedValue(new Error('未配置网页会话测试结果')),
     appendTurn: vi.fn().mockRejectedValue(new Error('未配置网页追加测试结果')),
-    ensureAssistantForLastUser: vi.fn().mockRejectedValue(new Error('未配置网页重试测试结果')),
     removeSession: vi.fn().mockResolvedValue(undefined),
     removePage: vi.fn().mockResolvedValue(undefined),
-    list: vi.fn().mockResolvedValue([]),
-    get: vi.fn().mockResolvedValue(null),
-    create: vi.fn().mockImplementation(input => Promise.resolve({
-      id: input.sessionId, snapshotId: input.sessionId, snapshot: input.snapshot,
-      finalUrl: input.snapshot.finalUrl, title: input.snapshot.title,
-      capturedAt: input.snapshot.capturedAt, byteLength: input.snapshot.byteLength,
-      createdAt: input.createdAt, updatedAt: input.createdAt,
-      messages: [{ id: input.messageId, sessionId: input.sessionId, role: 'user',
-        content: input.question, status: 'completed', error: '', modelId: '', createdAt: input.createdAt }],
-    })),
-    addMessage: vi.fn().mockResolvedValue(undefined),
     updateMessage: vi.fn().mockResolvedValue(undefined),
-    remove: vi.fn().mockResolvedValue(undefined),
   },
   webSummary: {
     listByPage: vi.fn().mockResolvedValue([]),
@@ -68,14 +52,7 @@ const mockDb = {
     readAsset: vi.fn().mockResolvedValue(null),
   },
   docling: {
-    convert: vi.fn().mockRejectedValue(new Error('未配置测试解析结果')),
-    save: vi.fn().mockImplementation((_id, record) => Promise.resolve(record)),
     readAsset: vi.fn().mockResolvedValue(null),
-    testConnection: vi.fn().mockResolvedValue('Docling 连接成功'),
-  },
-  abstractCheckpoint: {
-    get: vi.fn().mockResolvedValue(null),
-    save: vi.fn().mockResolvedValue(undefined),
   },
   paperAbstract: {
     get: vi.fn().mockResolvedValue(null),
@@ -109,19 +86,13 @@ const mockDb = {
     get:  vi.fn().mockResolvedValue(null),
     set:  vi.fn().mockResolvedValue(undefined),
   },
-  tree: {
-    list: vi.fn().mockResolvedValue([]),
-    get:  vi.fn().mockResolvedValue(null),
-    set:  vi.fn().mockResolvedValue(undefined),
-    remove: vi.fn().mockResolvedValue(undefined),
-  },
   data: {
     export: vi.fn().mockResolvedValue({}),
     exportFile: vi.fn().mockResolvedValue({ canceled: false, filePath: '/tmp/papermind-backup-test.json' }),
     clear: vi.fn().mockResolvedValue(undefined),
     import: vi.fn().mockResolvedValue(undefined),
   },
-}
+} satisfies DbApi
 
 Object.defineProperty(globalThis, 'window', { value: globalThis, writable: true })
 ;(globalThis as any).window.db = mockDb
@@ -137,4 +108,4 @@ Object.defineProperty(globalThis, 'window', { value: globalThis, writable: true 
   readCurrentSource: vi.fn().mockRejectedValue(new Error('未配置实时网页来源')),
   prepareSummary: vi.fn().mockRejectedValue(new Error('未配置实时网页摘要材料')),
   onState: vi.fn(() => () => {}),
-}
+} satisfies PreviewApi

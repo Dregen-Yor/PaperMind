@@ -1,142 +1,49 @@
-# PaperMind Architecture Overview
+# PaperMind 架构概览
 
-本文描述当前分支的架构：PR #14、官方 Docling 服务重构，以及统一本地文档阅读（PDF、DOCX、Markdown 共用一个文档域和一个阅读壳）。
+PaperMind 是 Electron 桌面应用。文献库管理本地 PDF、DOCX 和 Markdown，网页预览独立管理在线来源。阅读星图从 PDF、网页记录和已有会话派生导航入口，按来源类型和 ID 确定位置，筛选不会移动其他星点。
 
-## 1. 系统定位
+## 进程与信任边界
 
-PaperMind 是基于 Electron、Vue 3、Pinia、TypeScript 和 SQLite 的桌面论文阅读与问答应用。核心能力包括：
-
-- 知识库与本地文档（PDF、DOCX、Markdown）的导入管理；
-- 统一阅读壳中的目录、搜索、选区、阅读位置恢复和显示设置；
-- PDF 批注与阅读笔记；
-- 基于 SAG2 索引的多论文 RAG 问答；
-- 论文和网页材料的结构化摘要；
-- 隔离式实时网页预览、完整问答记录和历史摘要；
-- 本地数据备份与恢复。
-
-## 2. 运行时边界
-
-```text
-Vue renderer
-  ├─ views / components / Pinia stores
-  ├─ provider requests and parsed-summary generation
-  └─ window.db / window.preview
-                │ contextBridge
-Electron preload│
-                ▼
-Electron main process
-  ├─ typed IPC and caller-frame checks
-  ├─ SQLite repositories and managed document files
-  ├─ papermind-document protocol and web preview controllers
-  └─ official Docling HTTPS client
-                │
-                ├─ SQLite + userData/documents
-                └─ Docling + transient live-web task memory
-```
-
-`src/` 不是纯 renderer 目录。`src/types/` 以及部分无浏览器副作用的 `src/utils/` 同时被 Electron 主进程和 benchmark 引用。共享模块不得在导入时访问 DOM、Pinia 或 Electron renderer API。
-
-## 3. 当前产品主路径
-
-### 本地文档阅读
-
-```text
-LibraryView
-  → DocumentReaderView (/library/:documentId)
-       → DocumentReaderShell
-            → RendererHost
-                 → PdfDocumentRenderer | DocxDocumentRenderer | MarkdownDocumentRenderer
-            → 由能力决定是否挂载的扩展插槽（PDF 的问答 / 摘要 / 笔记）
-```
-
-PDF、DOCX 和 Markdown 共用一个文档记录、一个受管源文件位置、一个路由和 `DocumentReaderShell`。壳只读取适配器声明的能力来决定显示哪些控件，不按扩展名分支；三个适配器各自保留最合适的渲染方式：PDF 沿用 PDF.js 分页渲染，DOCX 由 `docx-preview` 在本地尽力还原 Word 版式，Markdown 复用现有的安全 Markdown/KaTeX 渲染。
-
-显示解析完全在本地完成，不向 Docling 或任何其他远程服务发送请求，也不依赖 Word、LibreOffice、Python 或编译器。DOCX 不保证与 Microsoft Word 像素一致；旧版二进制 `.doc` 不受支持，导入时提示转换为 `.docx`。
-
-问答、SAG2 索引、摘要、高亮和笔记目前仅对 PDF 开放。这一限制由主进程在每个相关 IPC 入口按文档类型强制执行，隐藏界面控件不算数。
-
-网页内容不进入这套注册表：`WebPreviewView` 保持独立的实时网页路径，直接加载 HTTPS 网站；问答与摘要只在任务执行时读取当前渲染 DOM，网页正文不持久化。
-
-### 论文问答
-
-生产问答使用 SAG2。应用在本地按 PDF 页切分证据段并建立 BM25 索引。默认由对话模型扩展双语检索词、筛选候选和提出桥接词。选择 JEV / System One 后，由决策服务批量为候选评分并判断证据充分性，本地按论文内 IDF 提取桥接词。同语言正常命中时，JEV 检索阶段的生成式调用次数为零。
-
-保留的证据按阅读顺序传给回答模型，引用编号关联 PDF 页码和原文。默认模式和 JEV 模式都要求至少一篇所选论文提供可引用的证据。检索不到证据时，应用会在调用回答模型前停止，提示用户换一种问法或检查所选论文。普通聊天和划选原文提问跳过这项检查。
-
-### 结构化摘要
-
-当前 PDF 摘要链路为：
-
-```text
-visualSummary store
-  → document:readPdfSource
-  → PDF.js 提取逐页文本和渲染整页 JPEG
-  → document_summary_records / document_summary_assets
-  → requestParsedSummary
-  → 本地裁剪图表并校验图片资产引用
-  → report cache
-```
-
-该路径需要支持图片输入的 OpenAI-compatible 模型。网页摘要由 `useWebSummary`、`window.preview.prepareSummary` 和 `webSummary` 仓库独立编排；`LiveWebSource` 与候选图片只存在于任务内存，完成后仅保存摘要和被 Markdown 引用的图片。
-
-### 本地数据
-
-- 文档源文件由主进程管理在 `userData/documents/<id>/source.pdf`（或 `source.docx`、`source.md`），Markdown 的本地图片位于同目录的 `resources/`；renderer 只拿到 `papermind-document://` 协议 URL，不接收任何文件路径。
-- 元数据、会话、索引、批注和摘要记录保存在 SQLite。
-- 阅读位置保存在 renderer `localStorage`，以文档 ID 和源文件哈希为键，不在 SQLite，也不进入备份。
-- `documentFiles.ts` 为部分文件/数据库组合操作提供暂存、回滚和启动恢复，但不构成跨资源 ACID 事务。
-- 默认备份会移除明文 API key，且不导出 `abstract_checkpoints`。
-
-## 4. 仓库结构
-
-| 路径 | 角色 |
+| 边界 | 所有权 |
 |---|---|
-| `src/views/` | 六个路由页面 |
-| `src/components/` | 聊天、摘要和通用组件；`document/` 下是阅读壳与三个格式适配器 |
-| `src/stores/` | 八个 Pinia store 与产品编排 |
-| `src/composables/` | 阅读器生命周期、网页问答和持久化等组合逻辑 |
-| `src/utils/` | RAG、模型、PDF、Markdown 和共享纯函数 |
-| `src/types/` | IPC、数据库和跨进程共享类型 |
-| `electron/` | 主进程、preload、IPC、协议、网络与数据库 |
-| `bench/` | E-k5 与 Docling 评估和显式 baseline/实验 runner |
-| `docs/` | 架构、指南和截图 |
-| `scripts/` | 运行时检查和构建辅助脚本 |
-| `.agents/`, `.claude/` | 已跟踪的代理/编辑器项目配置 |
+| Vue 3 + Pinia 渲染进程 | 路由、阅读器、草稿与生成任务，直接向配置的模型服务发请求 |
+| Electron preload | 通过 `contextBridge` 暴露 `window.db` 与 `window.preview`，只转发约定的调用和事件 |
+| Electron 主进程 | 原生文件选择、受管目录、协议、SQLite、备份、网页预览控制和临时网页材料 |
+| 网页 `WebContentsView` | 独立 Chromium 会话，无应用 preload，不能调用应用 IPC |
+| Node/tsx 评测 | 独立运行，复用部分算法和类型，不参与桌面请求 |
 
-`dist/`、`dist-electron/`、`release/`、`node_modules/`、`.worktrees/` 和 `.superpowers/` 是生成或本地工作目录。`dataset/`、`models/`、benchmark 缓存和结果也可能只存在于本机，不应被架构文档写成仓库必备内容。
+主窗口启用沙箱和上下文隔离，关闭 Node 集成并限制导航及新窗口。主进程用 [ipcSecurity.ts](../../electron/ipcSecurity.ts) 核对发送窗口、主 frame 与应用地址。可信调用方仍可能传入不可信内容，参数、URL、文件、备份和模型响应由各自的处理器、仓库与校验器检查。TypeScript 只提供编译期约束。
 
-## 5. 安全与信任模型
+`src/types/` 与部分 `src/utils/` 跨进程共享。主进程或评测会加载的模块不能在导入时依赖 DOM 或 Pinia。
 
-- BrowserWindow 使用 sandbox、context isolation，关闭 Node integration，并限制导航和新窗口。
-- `ipcSecurity.ts` 只确认调用来自已注册主窗口的可信主 frame；参数运行时校验分布在 IPC handler、repository、备份校验器和服务 URL 校验器中。
-- provider 密钥在本地设置中保存，并因 renderer 直接请求 provider 而对 renderer 可见。
-- Docling 请求由主进程发往项目维护的唯一 HTTPS 地址；地址和认证均不接受用户配置，请求禁止重定向。
-- 网页内容运行在隔离 preview 窗口中。当前 DOM 只通过有边界的 `LiveWebSource` 进入单次任务内存；SQLite 不保存 DOM、MHTML、视觉 PDF、Cookie、HTTP 缓存或站点存储。
-- 本地文档按不可信输入处理：DOCX 在导入时由主进程做 ZIP/XML 预检（路径穿越、外部关系、altChunk、DTD/实体、膨胀预算），渲染结果先落在游离节点上净化，再放入阅读器自有的 shadow root；Markdown 禁用原始 HTML，只引用登记在本文档名下的图片。文档里的链接没有原生 `href`，只有无凭据的 HTTPS 地址会经主进程交给系统浏览器。
-- 页面 CSP 的 `connect-src` / `img-src` 只额外放行 `papermind-document:`，这是唯一的本地特权协议。
+## 统一阅读器契约
 
-## 6. Official Docling Boundary
+同一份本地文档只有一个 `documents` 身份。保留各格式的原始字节能维持 PDF 页码、DOCX 版式和 Markdown 资源映射，无需先转换成统一的语法树。显示解析在本地完成，不调用 Docling 或其他远程转换服务。Markdown 中的 HTTPS 图片仍可能联网加载。
 
-`config/docling-service.json` 是地址、60 秒时限和 OCR/公式/表格解析能力的唯一项目配置。当前 `https://docling.example.com` 是部署前占位地址，预期在正式服务上线前连接失败；失败会显式返回，不会启动 SSH、本地服务、端口探测或降级解析。
+1. `DocumentReaderView` 在 `/library/:documentId` 读取元数据和受控的 `papermind-document://` URL，组装 [`DocumentDescriptor`](../../src/types/document.ts)。注册表按文档类型惰性加载唯一适配器，拒绝重复注册和未知类型。
+2. `DocumentReaderShell` 负责工具栏、目录与搜索面板、错误恢复和窄屏切换。控件取决于适配器声明的 `DocumentCapabilities`，不按扩展名分支。扩展同时要求能力和路由提供的插槽。
+3. `RendererHost` 挂载当前代次的组件，隔离渲染异常。`DocumentRendererExpose` 约定加载、目录、搜索、导航、选区、位置读写和释放。搜索与选区返回纯文本和 `DocumentLocation`，避免把文档 HTML 交给外层。
+4. [useDocumentReader](../../src/composables/useDocumentReader.ts) 为每次加载分配 `generation` 和 `AbortSignal`。切换时保存位置、取消旧任务并等待 `dispose()` 释放 DOM、监听器和相关资源。迟到的加载、搜索或目录结果不得更新新文档。
+5. 阅读位置按 `documentId + sourceHash` 存入 `localStorage`，防止同 ID 的不同内容误用进度。PDF 用从 1 开始的页码和页内偏移，旧版仅按 ID 的位置只迁移一次。流式文档优先恢复锚点，再用滚动比例。存储不可用时仍可阅读。
 
-普通用户不维护 Docling 配置或凭据。通过 Docling 转换接口提交的 PDF 由主进程发往官方服务。独立论文摘要在本地准备 PDF 文本和页图，网页摘要在主进程内瞬时解析渲染 DOM，两条摘要路径将材料发送给所选模型服务。完整字段和所有权见 [configuration.md](./configuration.md)。
+三个适配器共用目录、搜索与选区。PDF 使用 PDF.js 分页、缩放和适合宽度。DOCX 与 Markdown 提供字号、行距和正文宽度。DOCX 尽力还原 Word 版式，旧二进制 `.doc` 需先转换。
 
-## 7. 已知架构债务
+本地文档的问答、索引、摘要、高亮与笔记仅限 PDF。主进程在按文档读写这些数据、读取 PDF 原文或绑定会话文档时通过 `requirePdfDocument` 校验类型，界面能力只决定入口是否显示。
 
-- `src/stores/chat.ts` 同时承担 provider、会话运行、检索、生成和兼容路径，职责过重。
-- `electron/db/index.ts` 聚合多个 repository 和迁移/恢复入口，仍是较大的协调模块。
-- provider、run、retrieval、summary service 是可行的拆分方向，但当前并不存在这些独立 service 层。
-- SQLite 同步调用和完整备份运行在主进程，数据量增大后需要用测量结果评估阻塞风险。
+正文和阅读位置就绪后再异步加载目录。目录或搜索失败只影响对应面板，PDF 搜索会提示跳过的页面数。缺图保留正文，缺源可精确补回，密码保护的 PDF 提示外部打开或解密后重新导入。渲染异常映射为 `RENDERER_FAILED`，允许重试或外部打开。
 
-## 8. 文档维护规则
+`WebPreviewView` 保持独立的 `/web-preview` 路由，不进入本地适配器注册表。网站内容会变动，每轮任务都要绑定当次读取的来源。
 
-代码和 schema 是最终事实来源。以下变化必须同步更新本目录：
+## 哪些内容会发送给模型
 
-- runtime 或进程边界；
-- 生产 RAG/摘要路径；
-- IPC namespace、channel 或 payload；
-- SQLite table、备份范围或文件所有权；
-- 支持的文档格式、导入预算或能力门禁；
-- 页面、store、核心模块的职责划分。
+| 用户操作 | 请求所用材料 |
+|---|---|
+| 导入、阅读、搜索或建立本地索引 | 无模型请求 |
+| 论文问答 | SAG2 在本地检索。对话模型或可选的 JEV 决策服务评审候选片段，回答模型使用问题、对话上下文与入选证据 |
+| PDF 阅读器内「论文摘要」 | 本地准备逐页文本与全部整页 JPEG，发给所选 OpenAI 兼容多模态服务。续写还会发送已有摘要 |
+| 网页问答 | 当前顶层 DOM 的序列化 HTML、标题、最终 URL、读取时间、已完成的本会话问答和当前问题 |
+| 网页摘要 | 从实时 DOM 解析的正文、表格、公式和可取得的候选图片 |
 
-模块索引见 [modules.md](./modules.md)，关键数据流见 [data-flow.md](./data-flow.md)，配置所有权见 [configuration.md](./configuration.md)。
+服务凭据保存在 SQLite 设置中，应用渲染进程可读。网页原文和浏览器会话数据不进入产品数据库或备份，已保存的问答、摘要及摘要引用图片可在原站不可用时查看。
+
+继续查阅[模块与 IPC](./modules.md)、[数据流与恢复](./data-flow.md)、[配置和预算](./configuration.md)及[回归验收](../testing/acceptance.md)。

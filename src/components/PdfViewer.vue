@@ -1,23 +1,5 @@
 <template>
   <div class="pdf-viewer" ref="containerRef">
-    <div v-if="!managed" class="pdf-toolbar">
-      <div class="tb-group">
-        <el-button size="small" text @click="prevPage" :disabled="currentPage <= 1" aria-label="上一页" title="上一页">
-          <el-icon><ArrowUp /></el-icon>
-        </el-button>
-        <span class="page-indicator"><input class="page-current page-input" v-model="pageInput" type="text" inputmode="numeric" aria-label="跳转到页码" :aria-invalid="!!pageInputError" :disabled="!totalPages" @keydown.enter.prevent="submitPage" @blur="resetPageInput" /><span class="page-total"> / {{ totalPages }} 页</span></span>
-        <el-button size="small" text @click="nextPage" :disabled="currentPage >= totalPages" aria-label="下一页" title="下一页">
-          <el-icon><ArrowDown /></el-icon>
-        </el-button>
-      </div>
-      <div class="tb-group">
-        <el-button size="small" text @click="zoomOut" :disabled="scale <= 0.1" aria-label="缩小论文" title="缩小"><el-icon><ZoomOut /></el-icon></el-button>
-        <button type="button" class="zoom-indicator fit-button" @click="fitToWidth" aria-label="适合宽度" title="点击适合宽度">{{ Math.round(scale * 100) }}%</button>
-        <el-button size="small" text @click="zoomIn" aria-label="放大论文" title="放大"><el-icon><ZoomIn /></el-icon></el-button>
-      </div>
-    </div>
-
-    <div v-if="pageInputError" class="page-input-error" role="alert">{{ pageInputError }}</div>
     <div v-if="evidenceNotice" class="evidence-notice" role="status">
       <span>{{ evidenceNotice }}</span>
       <button type="button" class="feedback-close" aria-label="关闭引用提示" @click="evidenceNotice = ''">×</button>
@@ -52,18 +34,19 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, computed, nextTick, watch } from 'vue'
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs'
-import { ArrowUp, ArrowDown, ZoomIn, ZoomOut, ChatLineSquare, EditPen, Delete } from '@element-plus/icons-vue'
+import { ChatLineSquare, EditPen, Delete } from '@element-plus/icons-vue'
 import { useHighlightStore } from '../stores/highlight'
-import type { Highlight } from '../types/document'
+import type { DocumentPosition, DocumentSelection, Highlight } from '../types/document'
 import { mergeSegments, type HighlightSegment } from '../utils/highlightMerge'
 import { getHighlightRects, getTextNodes, type HighlightRect } from '../utils/pdfHighlight'
-import { readReadingPosition, saveReadingPosition, type ReadingPosition } from '../utils/readingPosition'
 import { findEvidenceRanges } from '../utils/pdfEvidence'
 import { validEvidenceRegion, type SourceRef } from '../utils/sourceRef'
-import type { DocumentLocation, DocumentPosition, DocumentSelection } from '../types/document'
-import { documentErrorPresentation, type DocumentOutlineItem, type DocumentSearchResult } from '../composables/useDocumentReader'
+import type { DocumentOutlineItem, DocumentSearchResult } from '../composables/useDocumentReader'
 
-const props = defineProps<{ src: string; documentId: string; managed?: boolean }>()
+const props = defineProps<{
+  src: string
+  documentId: string
+}>()
 const highlightStore = useHighlightStore()
 const emit = defineEmits<{
   'select-text': [text: string]
@@ -77,9 +60,6 @@ const scrollRef = ref<HTMLElement>()
 const pagesRef = ref<HTMLElement>()
 const popupRef = ref<HTMLElement>()
 const currentPage = ref(1)
-const pageInput = ref('1')
-const pageInputError = ref('')
-watch(currentPage, page => { pageInput.value = String(page); pageInputError.value = '' })
 const totalPages = ref(0)
 const scale = ref(1)
 let fitOnNextRender = true
@@ -114,7 +94,6 @@ let loadingTask: any = null
 interface PageLayout { num: number; top: number; height: number; div: HTMLElement }
 let pageLayouts: PageLayout[] = []
 let layoutReady = false
-let loadedDocumentId = ''
 let positionTimer: ReturnType<typeof setTimeout> | undefined
 let navigationVersion = 0
 let pageQueue: number[] = []
@@ -277,7 +256,6 @@ async function renderPdf() {
   renderingPages.clear()
   if (!pagesRef.value) return
   const anchor = capturePosition()
-  const preservePosition = pageLayouts.length > 0
   layoutReady = false
   pageLayouts = []
   pagesRef.value.innerHTML = ''
@@ -309,14 +287,13 @@ async function renderPdf() {
     pageLayouts.push({ num: n, top, height: viewport.height, div: pageDiv })
     top += viewport.height + PAGE_GAP
     // Start the first visible page while dimensions for later pages load.
-    if (n === 1 && !preservePosition) queuePage(1, true)
+    if (n === 1 && !anchor) queuePage(1, true)
   }
   layoutReady = true
-  const position = preservePosition ? anchor : props.managed ? null : readReadingPosition(loadedDocumentId, totalPages.value)
-  if (position && scrollRef.value) {
-    const layout = pageLayouts[position.page - 1]
+  if (anchor && scrollRef.value) {
+    const layout = pageLayouts[anchor.page - 1]
     if (layout) {
-      scrollRef.value.scrollTop = layout.top + layout.height * position.offset
+      scrollRef.value.scrollTop = layout.top + layout.height * anchor.offset
       currentPage.value = layout.num
     }
   }
@@ -448,21 +425,17 @@ async function renderPage(num: number, generation: number) {
   if (activeEvidence?.startPage === num - 1) paintEvidence(pageDiv, activeEvidence)
 }
 
-function capturePosition(): ReadingPosition | null {
+function capturePosition() {
   if (!scrollRef.value || !pageLayouts.length) return null
   const top = scrollRef.value.scrollTop
   const layout = [...pageLayouts].reverse().find(page => page.top <= top) ?? pageLayouts[0]!
   return { page: layout.num, offset: Math.max(0, Math.min(1, (top - layout.top) / layout.height)) }
 }
 
-function persistPosition() {
+function notifyPositionChange() {
   if (positionTimer !== undefined) clearTimeout(positionTimer)
   positionTimer = undefined
-  const position = layoutReady ? capturePosition() : null
-  if (loadedDocumentId && position) {
-    if (props.managed) emit('position-change')
-    else saveReadingPosition(loadedDocumentId, position)
-  }
+  if (layoutReady && pageLayouts.length) emit('position-change')
 }
 
 function onScroll() {
@@ -474,25 +447,9 @@ function onScroll() {
     if (page.top <= center) currentPage.value = page.num
   }
   if (positionTimer !== undefined) clearTimeout(positionTimer)
-  positionTimer = setTimeout(persistPosition, 200)
+  positionTimer = setTimeout(notifyPositionChange, 200)
   scheduleNearbyPages()
   trimDistantPages()
-}
-
-function resetPageInput() {
-  pageInput.value = String(currentPage.value)
-  pageInputError.value = ''
-}
-
-function submitPage() {
-  const value = pageInput.value.trim()
-  const page = Number(value)
-  if (!/^\d+$/.test(value) || !Number.isSafeInteger(page) || page < 1 || page > totalPages.value) {
-    pageInputError.value = `请输入 1–${totalPages.value} 之间的整数页码`
-    return
-  }
-  pageInputError.value = ''
-  void scrollToPage(page)
 }
 
 async function scrollToPage(num: number, offset: number | { flash?: boolean; y?: number } = 0) {
@@ -515,10 +472,9 @@ async function scrollToPage(num: number, offset: number | { flash?: boolean; y?:
   const layout = pageLayouts[num - 1]
   if (!layout || !scrollRef.value) return
   currentPage.value = num
-  pageInput.value = String(num)
   queuePage(num, true)
   scrollRef.value.scrollTop = layout.top + layout.height * y
-  persistPosition()
+  notifyPositionChange()
   scheduleNearbyPages()
   trimDistantPages()
   if (flash) {
@@ -602,21 +558,10 @@ function scrollToHighlight(page: number, id: string) {
   })
 }
 
-function prevPage() { if (currentPage.value > 1) scrollToPage(--currentPage.value) }
-function nextPage() { if (currentPage.value < totalPages.value) scrollToPage(++currentPage.value) }
 async function fitToWidth() {
   fitMode = true
   fitOnNextRender = true
   await renderPdf()
-}
-
-function zoomIn() { fitMode = false; scale.value = Math.min(scale.value + 0.2, 3); renderPdf() }
-function zoomOut() {
-  const nextScale = Math.max(scale.value - 0.2, 0.1)
-  if (nextScale >= scale.value) return
-  fitMode = false
-  scale.value = nextScale
-  renderPdf()
 }
 
 function closePopup() {
@@ -832,8 +777,7 @@ async function highlightSelection() {
 
 async function loadDocument() {
   if (disposed) return
-  persistPosition()
-  loadedDocumentId = props.documentId
+  notifyPositionChange()
   layoutReady = false
   const generation = ++documentGeneration
   renderGeneration++
@@ -849,8 +793,6 @@ async function loadDocument() {
   queuedPages.clear()
   pagesRef.value?.replaceChildren()
   currentPage.value = 1
-  pageInput.value = '1'
-  pageInputError.value = ''
   totalPages.value = 0
   if (scrollRef.value) scrollRef.value.scrollTop = 0
   closePopup()
@@ -879,8 +821,7 @@ async function loadDocument() {
     if (generation === documentGeneration) {
       const code = typeof error === 'object' && error !== null && 'name' in error && error.name === 'PasswordException'
         ? 'PDF_PASSWORD_PROTECTED' : 'CORRUPT_DOCUMENT'
-      if (props.managed) throw { code }
-      highlightError.value = documentErrorPresentation[code].message
+      throw { code }
     }
   }
 }
@@ -898,10 +839,7 @@ watch(highlights, (rows, previous) => {
   if (noteFocus && !rows.some(h => h.id === noteFocus?.id)) clearNoteFocus()
 })
 
-watch(() => [props.src, props.documentId], () => { if (!props.managed) void loadDocument() })
-
 onMounted(() => {
-  if (!props.managed) void loadDocument()
   if (containerRef.value) {
     lastFitWidth = containerRef.value.clientWidth
     resizeObserver.observe(containerRef.value)
@@ -916,7 +854,7 @@ onMounted(() => {
 
 function dispose(): Promise<void> {
   if (disposal) return disposal
-  persistPosition()
+  notifyPositionChange()
   disposed = true
   layoutReady = false
   navigationVersion++
@@ -968,15 +906,6 @@ function getSelection(): DocumentSelection | null {
   const page = activeHighlight.value?.pageNum
     ?? Number(selectedRange?.startContainer.parentElement?.closest('[data-page]')?.getAttribute('data-page'))
   return { text, location: { position: { mode: 'page', page: page || currentPage.value } } }
-}
-async function navigate(location: DocumentLocation) {
-  if (location.position.mode !== 'page') return
-  if (location.highlightId) {
-    await scrollToHighlight(location.position.page, location.highlightId)
-  } else if (location.quote || location.region) {
-    await scrollToEvidence({ label: `p${location.position.page}`, documentId: props.documentId,
-      startPage: location.position.page - 1, quote: location.quote, region: location.region })
-  } else await restorePosition(location.position)
 }
 async function setZoom(value: number) {
   if (disposed || !Number.isFinite(value)) return
@@ -1033,31 +962,14 @@ async function search(query: string, onIncomplete?: (skippedPages: number) => vo
   return results
 }
 
-defineExpose({ loadDocument, dispose, scrollToPage, scrollToEvidence, scrollToHighlight, search, getOutline, getPosition,
-  restorePosition, getSelection, navigate, setZoom, fitToWidth, pageState, getPageCount: () => totalPages.value })
+defineExpose({
+  loadDocument, dispose, scrollToPage, scrollToEvidence, scrollToHighlight, search, getOutline, getPosition,
+  restorePosition, getSelection, setZoom, fitToWidth, pageState, getPageCount: () => totalPages.value,
+})
 </script>
 
 <style scoped>
 .pdf-viewer { display: flex; flex-direction: column; height: 100%; position: relative; background: var(--bg-reader); }
-
-.pdf-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 18px;
-  min-height: 51px;
-  background: var(--bg-base);
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-}
-.tb-group { display: flex; align-items: center; gap: 4px; }
-.page-indicator, .zoom-indicator {
-  font-size: 12px;
-  color: var(--text-secondary);
-  min-width: 50px;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-}
 
 .pdf-scroll {
   flex: 1;
@@ -1071,9 +983,6 @@ defineExpose({ loadDocument, dispose, scrollToPage, scrollToEvidence, scrollToHi
 }
 
 .pdf-pages { display: flex; flex-direction: column; align-items: center; gap: 22px; width: max-content; min-width: 100%; margin: 0 auto; }
-.page-input { width: 38px; min-width: 0; padding: 3px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-base); font: inherit; text-align: center; }
-.page-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.page-input-error { padding: 5px 18px; color: var(--danger); font-size: 12px; }
 .evidence-notice {
   display: flex;
   align-items: center;
@@ -1085,10 +994,6 @@ defineExpose({ loadDocument, dispose, scrollToPage, scrollToEvidence, scrollToHi
   color: var(--text-secondary);
   font-size: 12px;
 }
-.page-current { color: var(--text-primary); }
-.page-total { color: var(--text-muted); }
-.fit-button { padding: 5px; background: transparent; border: 1px solid transparent; border-radius: 4px; cursor: pointer; }
-.fit-button:hover { background: var(--bg-hover); border-color: var(--border); }
 
 :deep(.pdf-page) {
   position: relative;
@@ -1228,7 +1133,6 @@ defineExpose({ loadDocument, dispose, scrollToPage, scrollToEvidence, scrollToHi
 .undo-btn:hover { text-decoration: underline; }
 .feedback-close { color: var(--text-muted); font-size: 18px; line-height: 1; }
 @media (max-width: 520px) {
-  .pdf-toolbar { padding-left: 12px; padding-right: 12px; }
   .pdf-scroll { padding: 18px 24px; }
 }
 </style>

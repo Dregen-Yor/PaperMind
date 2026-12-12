@@ -20,7 +20,6 @@ const db: DbApi = {
     openExternalUrl: url => invoke('document:openExternalUrl', url),
   },
   documentSummary: {
-    parse: (kind, sourceId) => invoke('documentSummary:parse', kind, sourceId),
     get: (kind, sourceId, slot) => invoke('documentSummary:get', kind, sourceId, slot),
     save: record => invoke('documentSummary:save', record),
     saveAsset: (kind, sourceId, data) => invoke('documentSummary:saveAsset', kind, sourceId, data),
@@ -49,14 +48,7 @@ const db: DbApi = {
     readAsset: (id, summaryId) => invoke('webSummary:readAsset', id, summaryId),
   },
   docling: {
-    convert: (documentId: string) => invoke('docling:convert', documentId),
-    save: (documentId, record) => invoke('docling:save', documentId, record),
     readAsset: (id: string) => invoke('docling:readAsset', id),
-    testConnection: () => invoke('docling:testConnection'),
-  },
-  abstractCheckpoint: {
-    get: (documentId: string, runKey: string, stage: string, position: number) => invoke('abstractCheckpoint:get', documentId, runKey, stage, position),
-    save: (documentId: string, runKey: string, stage: string, position: number, content: string) => invoke('abstractCheckpoint:save', documentId, runKey, stage, position, content),
   },
   paperAbstract: {
     get: (documentId: string) => invoke('paperAbstract:get', documentId),
@@ -95,12 +87,6 @@ const db: DbApi = {
     list: () => invoke('index:list'),
     get: (documentId: string) => invoke('index:get', documentId),
     set: (documentId: string, indexJson: string, pagesJson: string) => invoke('index:set', documentId, indexJson, pagesJson),
-  },
-  tree: {
-    list: filter => invoke('tree:list', filter),
-    get: (documentId: string) => invoke('tree:get', documentId),
-    set: (documentId, record) => invoke('tree:set', documentId, record),
-    remove: (documentId: string) => invoke('tree:remove', documentId),
   },
 }
 
