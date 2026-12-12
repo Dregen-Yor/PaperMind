@@ -1,8 +1,14 @@
+import { SAG2_DECISION_CONFIG_KEY, validateSag2DecisionConfig } from './sag2/decisionConfig'
+
 /** 备份脱敏（#5）：默认导出不含任何明文凭据（API Key / Token）。 */
 export function stripApiKeysFromSettings(rows: Array<{ key: string; value: string }>): Array<{ key: string; value: string }> {
-  return rows.map(row => {
+  return rows.flatMap(row => {
     if (row.key === 'huggingface_token') return { ...row, value: JSON.stringify('') }
     try {
+      if (row.key === SAG2_DECISION_CONFIG_KEY) {
+        const config = validateSag2DecisionConfig(JSON.parse(row.value))
+        return { key: row.key, value: JSON.stringify({ ...config, apiKey: '' }) }
+      }
       if (row.key === 'llm_profiles') {
         const profiles = JSON.parse(row.value)
         if (!Array.isArray(profiles)) return row
@@ -17,7 +23,7 @@ export function stripApiKeysFromSettings(rows: Array<{ key: string; value: strin
         return { ...row, value: JSON.stringify({ ...config, apiKey: '' }) }
       }
     } catch {
-      return row
+      return row.key === SAG2_DECISION_CONFIG_KEY ? [] : row
     }
     return row
   })

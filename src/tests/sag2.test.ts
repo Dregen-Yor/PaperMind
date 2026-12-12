@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { extractPdfDocument, type ExtractedPdfDocument } from '../utils/pdfDocument'
-import { buildSag2Index, parseSag2Index } from '../utils/sag2'
+import { buildSag2Index, parseSag2Index, type Sag2Passage } from '../utils/sag2'
 import { retrieveSag2, type Sag2DecisionFn } from '../utils/sag2/retrieve'
 import { createSag2Store } from '../utils/sag2/store'
 import { createTransformersEmbedder } from '../utils/transformersEmbedder'
@@ -78,6 +78,7 @@ describe('SAG2 retrieval', () => {
     expect(result.context).toBe(index.passages[1].text)
     expect(result.sag2).toEqual({
       hops: 1, expandedTerms: ['laser', 'cavity', '激光'], candidateCount: 1, selectedCount: 1,
+      systemOneCalls: 0, expansionReason: 'default', stopReason: 'sufficient', bridgeTerms: [],
     })
   })
 
@@ -173,5 +174,91 @@ describe('SAG2 store', () => {
     expect((await forced).index).not.toBe(a.index)
     expect(extractPdfDocument).toHaveBeenCalledTimes(2)
     expect(createTransformersEmbedder).not.toHaveBeenCalled()
+  })
+})
+
+describe('SAG2 System One retrieval', () => {
+  const expand = () => vi.fn().mockResolvedValue('["laser","cavity","激光"]')
+  const systemOne = () => ({
+    selectRelevant: vi.fn(async (_query: string, candidates: readonly Sag2Passage[], limit: number) => candidates.slice(0, limit)),
+    isSufficient: vi.fn().mockResolvedValue(false),
+  })
+
+  it('uses rare local bridge terms, sends only retained evidence and spends the remaining quota on the final hop', async () => {
+    const index = buildSag2Index('paper', pdf(
+      ...Array.from({ length: 4 }, () => 'Laser and common, 的 12.5 q photonic.'),
+      ...Array.from({ length: 6 }, () => 'Photonic common lab evidence.'),
+      'And common 的 12.5 q unrelated.',
+    ))
+    const llm = expand()
+    const jev = systemOne()
+    const bridged = await retrieveSag2(index, 'laser', llm, { systemOne: jev })
+    expect(llm).not.toHaveBeenCalled()
+    expect(bridged.llmCalled).toBe(false)
+    expect(jev.selectRelevant.mock.calls.map(([, candidates, limit]) => [candidates.length, limit])).toEqual([[4, 4], [7, 4]])
+    expect(jev.isSufficient).toHaveBeenCalledExactlyOnceWith('laser', index.passages.slice(0, 4))
+    expect(bridged.sag2).toMatchObject({
+      hops: 2, bridgeTerms: ['photonic', 'common'], stopReason: 'max-hops', systemOneCalls: 3, selectedCount: 8,
+    })
+  })
+
+  it('ranks eligible bridge terms by document IDF and uses at most four', async () => {
+    const index = buildSag2Index('paper', pdf(
+      'Laser alpha beta gamma delta epsilon ζ 42 and 的.',
+      'Alpha beta gamma delta epsilon ζ 42 and 的.',
+      'Alpha beta gamma delta.',
+      'Alpha beta gamma.',
+      'Alpha beta.',
+      'Alpha.',
+    ))
+    const jev = systemOne()
+    jev.isSufficient.mockResolvedValue(true)
+    const result = await retrieveSag2(index, 'laser', expand(), { systemOne: jev })
+    expect(result.sag2).toMatchObject({ bridgeTerms: ['epsilon', 'delta', 'gamma', 'beta'], stopReason: 'sufficient', systemOneCalls: 2 })
+    expect(jev.selectRelevant).toHaveBeenCalledOnce()
+    expect(jev.isSufficient).toHaveBeenCalledWith('laser', [index.passages[0]])
+  })
+
+  it('skips the sufficiency request when no eligible unreviewed lexical match remains', async () => {
+    const index = buildSag2Index('paper', pdf('Laser and research 200 q.', 'and 200 q.'))
+    const llm = expand()
+    const jev = systemOne()
+    const result = await retrieveSag2(index, 'laser', llm, { systemOne: jev })
+    expect(result.sag2).toMatchObject({ systemOneCalls: 1, expansionReason: null, stopReason: 'no-bridge' })
+    expect(jev.isSufficient).not.toHaveBeenCalled()
+    expect(llm).not.toHaveBeenCalled()
+  })
+
+  it('checks that bridge terms still have a BM25 hit after query tokenization', async () => {
+    const index = buildSag2Index('paper', pdf('Laser ﷺ.', 'ﷺ.'))
+    const jev = systemOne()
+    const result = await retrieveSag2(index, 'laser', expand(), { systemOne: jev })
+    expect(result.sag2).toMatchObject({ systemOneCalls: 1, stopReason: 'no-bridge' })
+    expect(jev.isSufficient).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['激光', 'no-hits'],
+    ['激光怎么产生的 42', 'script-mismatch'],
+  ])('expands %s only when lexical review needs it', async (query, reason) => {
+    const index = buildSag2Index('paper', pdf('Laser and cavity form an optical setup in experiment 42.'))
+    const llm = expand()
+    const jev = systemOne()
+    const result = await retrieveSag2(index, query, llm, { systemOne: jev })
+    expect(llm).toHaveBeenCalledOnce()
+    expect(jev.selectRelevant).toHaveBeenCalledOnce()
+    expect(result.sag2).toMatchObject({ expansionReason: reason, selectedCount: 1, systemOneCalls: 1 })
+    expect(result.llmCalled).toBe(true)
+  })
+
+  it('expands after all initial candidates were rejected and scores only unreviewed passages', async () => {
+    const index = buildSag2Index('paper', pdf('Laser background.', 'Cavity evidence.'))
+    const llm = expand()
+    const jev = systemOne()
+    jev.selectRelevant.mockResolvedValueOnce([])
+    const result = await retrieveSag2(index, 'laser', llm, { systemOne: jev })
+    expect(jev.selectRelevant.mock.calls.map(([, candidates]) => candidates.map(p => p.page))).toEqual([[0], [1]])
+    expect(llm).toHaveBeenCalledOnce()
+    expect(result.sag2).toMatchObject({ hops: 1, systemOneCalls: 2, expansionReason: 'all-rejected', selectedCount: 1 })
   })
 })

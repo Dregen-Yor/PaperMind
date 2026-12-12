@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { buildSag2Index } from '../utils/sag2'
+import { buildSag2Index, type Sag2Passage } from '../utils/sag2'
 import { GROUNDING_INSTRUCTION } from '../utils/answerMessages'
 import { evidenceHref } from '../utils/sourceRef'
 import type { IndexNode } from '../utils/pageIndex'
@@ -61,6 +61,67 @@ describe('SAG2 pipeline', () => {
     expect(result.context).toBe('Laser cavity evidence')
     expect(result.retrievals[0].sag2).toMatchObject({ hops: 1, selectedCount: 1 })
     expect(result.llmCalls).toBe(1)
+  })
+
+  const jevDecision = () => ({
+    selectRelevant: vi.fn(async (_query: string, candidates: readonly Sag2Passage[]) => [...candidates]),
+    isSufficient: vi.fn().mockResolvedValue(true),
+  })
+
+  it('shares bilingual expansion across papers and counts only the caller that generated it', async () => {
+    const llm = vi.fn().mockResolvedValue('["laser","cavity","激光"]')
+    const systemOne = jevDecision()
+    const result = await retrieveRagContext(
+      [paper, paper], '激光', [], llm, { retrievalMode: 'sag2' }, { systemOne },
+    )
+    expect(llm).toHaveBeenCalledOnce()
+    expect(result.llmCalls).toBe(1)
+    expect(systemOne.selectRelevant).toHaveBeenCalledTimes(2)
+    expect(result.retrievals.map(r => r.llmCalled)).toEqual([true, false])
+    expect(result.retrievals.every(r => r.sag2?.expansionReason === 'no-hits' && r.context)).toBe(true)
+  })
+
+  it('uses the raw query with history and answers from the papers that have evidence', async () => {
+    const llm = vi.fn()
+    const generate = vi.fn().mockResolvedValue('Answer [S1].')
+    const systemOne = jevDecision()
+    systemOne.selectRelevant.mockResolvedValueOnce([])
+    llm.mockResolvedValue('["laser","cavity","激光"]')
+    const result = await runRagPipeline(
+      [{ ...paper, documentId: 'miss' }, { ...paper, documentId: 'hit' }],
+      'laser', [{ role: 'user', content: 'Old question' }, { role: 'assistant', content: 'Old answer' }],
+      llm, generate, 'system', { retrievalMode: 'sag2' }, { systemOne },
+    )
+    expect(result).toMatchObject({ retrievalQuery: 'laser', rewritten: false, llmCalls: 2 })
+    expect(result.retrievals.map(r => r.selected.length)).toEqual([0, 1])
+    expect(result.answer).toContain('paper-source:hit')
+    expect(llm).toHaveBeenCalledOnce()
+
+    llm.mockClear()
+    const lexical = await retrieveRagContext(
+      [paper], 'laser', [{ role: 'user', content: 'Earlier' }, { role: 'assistant', content: 'Reply' }],
+      llm, { retrievalMode: 'sag2' }, { systemOne },
+    )
+    expect(lexical.llmCalls).toBe(0)
+    expect(llm).not.toHaveBeenCalled()
+  })
+
+  it('blocks answer generation when all papers lack citable evidence', async () => {
+    const llm = vi.fn().mockResolvedValue('["laser","cavity","激光"]')
+    const generate = vi.fn()
+    const systemOne = jevDecision()
+    systemOne.selectRelevant.mockResolvedValue([])
+    const opts = { retrievalMode: 'sag2' as const }
+    await expect(runRagPipeline([paper, paper], 'laser', [], llm, generate, 'system', opts, { systemOne }))
+      .rejects.toThrow('未找到可引用的论文证据')
+    expect(generate).not.toHaveBeenCalled()
+
+    systemOne.selectRelevant.mockImplementation(async (_query, candidates) => [...candidates])
+    const short = { pages: ['AI'], layoutLines: [], outline: [] }
+    await expect(retrieveRagContext(
+      [{ documentId: 'short', tree: singleLeafTree, pages: short.pages, sag2: buildSag2Index('short', short) }],
+      'AI', [], llm, opts, { systemOne },
+    )).rejects.toThrow('未找到可引用的论文证据')
   })
 
   it('counts both expansion and default decisions and keeps an evidence miss empty', async () => {

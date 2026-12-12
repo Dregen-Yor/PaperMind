@@ -1,6 +1,12 @@
 import { requirePdfDocument, useDocumentStore } from './document'
 import { validateServiceUrl, readBoundedJson } from '../utils/serviceSecurity'
 import { readProviderStream } from '../utils/providerStreams'
+import {
+  DEFAULT_SAG2_DECISION_CONFIG, SAG2_DECISION_CONFIG_KEY, isSystemOneKeyMissing, validateSag2DecisionConfig,
+  type Sag2DecisionConfig,
+} from '../utils/sag2/decisionConfig'
+import { createSystemOneDecision } from '../utils/sag2/systemOneDecision'
+import type { ChatTurn } from '../utils/queryRewrite'
 import { createSag2Store } from '../utils/sag2/store'
 import { defineStore } from 'pinia'
 import { useChatDraftStore } from './chatDrafts'
@@ -65,10 +71,16 @@ interface ActiveChatRun {
   assistant: Message
   controller: AbortController
   requestedStop: boolean
+  sag2Decision: Sag2DecisionSetting
   flushTimer?: ReturnType<typeof setTimeout>
   lastSavedContent: string
   writes: Promise<void>
   writeError?: unknown
+}
+
+interface Sag2DecisionSetting {
+  config: Sag2DecisionConfig
+  status: 'missing' | 'missing-key' | 'invalid' | 'ready'
 }
 
 /** 单次 LLM 请求上限：超时即失败，避免无声挂死（#2）。 */
@@ -291,6 +303,10 @@ export const useChatStore = defineStore('chat', () => {
   const draftStore = useChatDraftStore()
   const conversations = ref<Conversation[]>([])
   const profiles = ref<LLMProfile[]>([{ ...DEFAULT_PROFILE }])
+  const decisionSetting = ref<Sag2DecisionSetting>({ config: { ...DEFAULT_SAG2_DECISION_CONFIG }, status: 'missing' })
+  let decisionSettingLoad: Promise<void> | undefined
+  const sag2DecisionConfig = computed(() => decisionSetting.value.config)
+  const sag2DecisionStatus = computed(() => decisionSetting.value.status)
   const chatProfileId = ref<string>('default')
   const indexProfileId = ref<string>('default')
   const loaded = ref(false)
@@ -332,6 +348,32 @@ export const useChatStore = defineStore('chat', () => {
   async function persistProfiles() {
     const plainProfiles = profiles.value.map(profile => ({ ...profile }))
     await window.db.settings.set('llm_profiles', plainProfiles)
+  }
+
+  function applySag2DecisionSetting(config: Sag2DecisionConfig) {
+    decisionSetting.value = { config, status: isSystemOneKeyMissing(config) ? 'missing-key' : 'ready' }
+  }
+
+  async function readSag2DecisionSetting() {
+    const previous = decisionSetting.value
+    try {
+      const saved = await window.db.settings.get(SAG2_DECISION_CONFIG_KEY)
+      if (saved != null && decisionSetting.value === previous) applySag2DecisionSetting(validateSag2DecisionConfig(saved))
+    } catch {
+      if (decisionSetting.value === previous) {
+        decisionSetting.value = { config: { ...DEFAULT_SAG2_DECISION_CONFIG }, status: 'invalid' }
+      }
+    }
+  }
+
+  function loadSag2DecisionSetting() {
+    return decisionSettingLoad ??= readSag2DecisionSetting()
+  }
+
+  async function setSag2DecisionConfig(value: Sag2DecisionConfig) {
+    const config = validateSag2DecisionConfig(value)
+    await window.db.settings.set(SAG2_DECISION_CONFIG_KEY, config)
+    applySag2DecisionSetting(config)
   }
 
   async function init() {
@@ -388,6 +430,8 @@ export const useChatStore = defineStore('chat', () => {
     } else {
       indexProfileId.value = profiles.value[0].id
     }
+
+    await loadSag2DecisionSetting()
 
     const ids = await window.db.index.list()
     const currentIds: string[] = []
@@ -1003,13 +1047,15 @@ export const useChatStore = defineStore('chat', () => {
     }, 350)
   }
 
-  async function beginChatRun(conv: Conversation, existing?: Message): Promise<ActiveChatRun> {
+  async function beginChatRun(conv: Conversation, context?: string, existing?: Message): Promise<ActiveChatRun> {
+    if (!context && conv.documentIds.length) await loadSag2DecisionSetting()
     if (activeChatRuns.has(conv.id)) throw new Error('这段对话正在生成回答，请先停止当前任务')
     const id = crypto.randomUUID()
+    const sag2Decision = { config: { ...sag2DecisionConfig.value }, status: sag2DecisionStatus.value }
     const assistant = existing ?? await addMessage(conv.id, 'assistant', '', undefined, { runId: id, runStatus: 'preparing' })
     if (!assistant) throw new Error('无法创建回答')
     const run: ActiveChatRun = {
-      id, conversationId: conv.id, assistant, controller: new AbortController(), requestedStop: false,
+      id, conversationId: conv.id, assistant, controller: new AbortController(), requestedStop: false, sag2Decision,
       lastSavedContent: assistant.content, writes: Promise.resolve(),
     }
     activeChatRuns.set(conv.id, run)
@@ -1247,6 +1293,32 @@ export const useChatStore = defineStore('chat', () => {
     })
   }
 
+  async function retrieveChatContext(
+    conv: Conversation,
+    run: ActiveChatRun,
+    query: string,
+    history: ChatTurn[],
+    context?: string,
+  ) {
+    const signal = run.controller.signal
+    const needsPaperRetrieval = !context && conv.documentIds.length > 0
+    const { config, status } = run.sag2Decision
+    if (needsPaperRetrieval && status === 'invalid') throw new Error('JEV 决策配置损坏，请在论文检索设置中重新保存。')
+    if (needsPaperRetrieval && status === 'missing-key') throw new Error('请在论文检索设置中填写 JEV API Key。')
+    const systemOne = needsPaperRetrieval && config.mode === 'jev' ? createSystemOneDecision(config, { signal }) : undefined
+    if (!needsPaperRetrieval) await awaitOrCancel(Promise.all(conv.documentIds.map(requirePdfDocument)), signal)
+    const papers = needsPaperRetrieval ? (await collectIndexedPapers(conv, signal)).papers : []
+    const retrieval = await awaitOrCancel(retrieveRagContext(
+      papers,
+      query,
+      history,
+      prompt => callLLM([{ role: 'user', content: prompt }], undefined, signal),
+      { externalContext: context, retrievalMode: 'sag2', maxContextChars: retrievalContextChars.value },
+      { systemOne },
+    ), signal)
+    return { retrieval, papers }
+  }
+
   async function generateReply(
     conv: Conversation,
     userMessage: string,
@@ -1255,17 +1327,9 @@ export const useChatStore = defineStore('chat', () => {
     historyEnd?: number,
   ): Promise<{ answer: string; sources: SourceRef[]; truncated: boolean }> {
     const signal = run.controller.signal
-    await awaitOrCancel(Promise.all(conv.documentIds.map(requirePdfDocument)), signal)
-    const papers = !context && conv.documentIds.length > 0 ? (await collectIndexedPapers(conv, signal)).papers : []
-    // 历史不含当前提问：默认排除最后一条（刚追加的用户消息）；重试时由调用方给 historyEnd
+    // 历史不含当前提问：默认排除最后两条消息，重试时由调用方提供 historyEnd。
     const history = conv.messages.slice(0, historyEnd ?? -2).map(m => ({ role: m.role, content: m.content }))
-    const retrieval = await awaitOrCancel(retrieveRagContext(
-      papers,
-      userMessage,
-      history,
-      (prompt: string) => callLLM([{ role: 'user', content: prompt }], undefined, signal),
-      { externalContext: context, retrievalMode: 'sag2', maxContextChars: retrievalContextChars.value },
-    ), signal)
+    const { retrieval, papers } = await retrieveChatContext(conv, run, userMessage, history, context)
     let truncated = false
     const { answer } = await awaitOrCancel(generateRagAnswer(retrieval, userMessage, history, async messages => {
       const outcome = await streamReply(run, messages, retrieval.sentenceCitations)
@@ -1312,7 +1376,7 @@ export const useChatStore = defineStore('chat', () => {
     historyEnd?: number,
     existing?: Message,
   ): Promise<string> {
-    const run = await beginChatRun(conv, existing)
+    const run = await beginChatRun(conv, context, existing)
     return settleChatRun(run, () => generateReply(conv, userMessage, run, context, historyEnd))
   }
 
@@ -1353,22 +1417,16 @@ export const useChatStore = defineStore('chat', () => {
 
     // 划选提问的原文已随用户消息持久化：与重试同构，直接重放该上下文并跳过
     // 论文收集/改写/评分——否则续写会换一个问题继续写，与首答语义分叉（#2）
-    const run = await beginChatRun(conv, target)
+    const run = await beginChatRun(conv, userMessage.context, target)
     await settleChatRun(run, async () => {
       const signal = run.controller.signal
       const previous = target.content
-      const papers = userMessage.context ? [] : conv.documentIds.length > 0
-        ? (await collectIndexedPapers(conv, signal)).papers : []
       const history = conv.messages.slice(0, index).map(m => ({ role: m.role, content: m.content }))
       // Keep the saved partial answer in the prompt so continuation starts at its end.
       const priorTurns = [...history, { role: 'assistant' as const, content: previous }]
-      const retrieval = await awaitOrCancel(retrieveRagContext(
-        papers,
-        userMessage.content,
-        priorTurns,
-        (prompt: string) => callLLM([{ role: 'user', content: prompt }], undefined, signal),
-        { externalContext: userMessage.context || undefined, retrievalMode: 'sag2', maxContextChars: retrievalContextChars.value },
-      ), signal)
+      const { retrieval, papers } = await retrieveChatContext(
+        conv, run, userMessage.content, priorTurns, userMessage.context || undefined,
+      )
       throwIfCancelled(signal)
       const messages = buildAnswerMessages(
         retrieval.context,
@@ -1398,6 +1456,7 @@ export const useChatStore = defineStore('chat', () => {
     rebuildEk5Indexes: rebuildAllIndexes,
     conversations, profiles, chatProfileId, indexProfileId,
     chatProfile, indexProfile,
+    sag2DecisionConfig, sag2DecisionStatus, setSag2DecisionConfig,
     loaded, indexingPapers, indexedPapers, abstractToken, abstractProgress, paperAbstractStates,
     treeEnabled, treeReadyPapers, treeIndexingPapers,
     init,

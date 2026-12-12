@@ -102,10 +102,9 @@ renderer calls document:selectAndImport(knowledgeBaseId)
 user question + selected papers
   → collectIndexedPapers
   → load/validate SAG2 index
-  → optionally rewrite multi-turn query
-  → expand Chinese and English search terms with the chat model
-  → rank unseen passages by BM25 and ask the model to select evidence
-  → optionally repeat retrieval using bridge terms
+  → chat mode: optional history rewrite + bilingual expansion + BM25 + chat model decision
+  → JEV mode: original query BM25 + conditional shared expansion + System One scoring
+  → when needed, retrieve unreviewed evidence using bridge terms
   → sort selected evidence by page and offset
   → number evidence sentences for the answer prompt
   → provider request
@@ -114,9 +113,15 @@ user question + selected papers
   → persist run/message terminal state
 ```
 
-`generateReply` 和 `continueMessage` 显式使用 `retrievalMode: 'sag2'`。索引版本过期或校验失败时，索引服务从受管 PDF 重建并通过现有 `index` IPC 写入。索引构建失败或检索模型返回无效 JSON 时，当前问答进入失败状态。
+首答、重试和续写各自在 run 开始时快照决策配置，并把 run 的取消信号传给决策检索和回答请求。划选原文问答及无论文对话跳过 JEV。索引版本过期或校验失败时，索引服务从受管 PDF 重建并通过现有 `index` IPC 写入。
 
-查询重写只在多轮上下文足够时发生。回答可使用 OpenAI、Anthropic 或 Ollama profile。每个会话同一时间最多有一个 active run；占位消息、分段持久化、取消、失败和 interrupted 状态都归原会话所有，不随路由切换重新绑定。
+默认模式在历史轮次足够时改写问题，再扩词和筛选。JEV 模式先对原问题取 BM25 前 12 个候选，零命中、明显跨中英文脚本且未命中高区分度词，或首批评分全部落选时才扩词。一次问答中，各篇论文共用同一次双语扩词结果。首次评分全部落选时，扩词补救仅评审尚未评分的片段。
+
+JEV 把候选编号为 `p_0` 等并一次提交。相关性 `noul >= 0.60` 的候选按分数降序保留，平分沿用 BM25 顺序。首跳最多保留四段，次跳使用每篇八段上限的剩余额度。桥接词从本跳保留段中提取，排除问题、扩词和已用词，过滤中英文停用词、数字和单字符，只保留能命中未审候选的词，按论文内 IDF 取最多四个。有下一跳且存在桥接词时，才提交已保留证据做充分性判断，`noul >= 0.85` 时停跳。末跳无需判断充分性。
+
+JEV 模式的 `llmCalled` 和 `llmCalls` 只统计实际生成式调用，决策请求计入 `systemOneCalls`，并记录扩词和停跳原因。JEV 服务错误或无效响应使当前 run 失败。部分论文缺少证据时可基于其他论文回答，所有论文都无可引用证据时停止生成。
+
+回答可使用 OpenAI、Anthropic 或 Ollama profile。每个会话同一时间最多有一个 active run，占位消息、分段持久化、取消、失败和 interrupted 状态都归原会话所有。
 
 SAG2 的证据段始终位于单页内。索引记录用提取文本的哈希和页内切片验证原文，`contextGroups` 和来源引用使用同一 0-based 页码。
 
@@ -196,7 +201,7 @@ PDF parse → project-maintained official config → HTTPS official service
 备份从 SQLite 和受管文件生成可校验的数据包。默认行为：
 
 - 新导出采用 `version: 3` 备份，包含本地文档、源字节、注册资源，以及网页页面元数据、全部问答、历史摘要和摘要引用图片；读取旧 `version: 1/2` 时迁移旧网页记录并丢弃网页源副本；
-- 从 settings 中移除明文 API key；
+- 从 settings 中移除明文 API Key。JEV 配置按白名单保留四个字段，清空 Key，丢弃损坏行。恢复允许旧备份缺少该设置以及脱敏配置缺少 Key；
 - 不导出 `abstract_checkpoints`；
 - 替换前完成版本、ID、类型、引用、规范 base64、SHA-256、大小和资源逻辑路径校验；聚合解码字节及其他 UTF-8 内容上限为 1 GiB，超限资料库不能通过此完整备份格式迁移；
 - 源文件与注册资源共同暂存并按文档目录替换，沿用 `createDocumentFiles` 的 SQLite 提交标记和可恢复日志；SQL 或文件失败时回滚，回滚未完成时由后续操作或启动恢复；

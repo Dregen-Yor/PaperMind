@@ -1,3 +1,4 @@
+import { SAG2_DECISION_CONFIG_KEY, validateSag2DecisionConfig } from '../../src/utils/sag2/decisionConfig'
 import { validateWebSummaryImage } from './webSummaryAssetValidation'
 import { webSummaryAssetReferences, WEB_SUMMARY_TOTAL_ASSET_LIMIT } from '../../src/utils/webSummaryAssets'
 import type { BackupDocument, BackupRow, DocumentBackupV2, DocumentBackupV3, LegacyWebQaBackup, LiveWebBackup } from '../../src/types/backup'
@@ -87,6 +88,10 @@ function validateSetting(key: string, raw: unknown) {
   catch { invalid(`${detail} 不是有效的 JSON`) }
 
   switch (key) {
+    case SAG2_DECISION_CONFIG_KEY:
+      try { validateSag2DecisionConfig(value) }
+      catch { invalid(detail) }
+      return
     case 'llm_profiles': {
       // null and an empty list use the existing default/llm_config fallback.
       if (value === null) return
@@ -128,8 +133,11 @@ function validateSetting(key: string, raw: unknown) {
 }
 
 export function normalizeSettingForImport(row: { key: string; value: string }): { key: string; value: string } | null {
-  if (row.key !== 'docling_config') return row
-  return null
+  if (row.key === 'docling_config') return null
+  if (row.key === SAG2_DECISION_CONFIG_KEY) {
+    return { key: row.key, value: JSON.stringify(validateSag2DecisionConfig(JSON.parse(row.value))) }
+  }
+  return row
 }
 
 export function normalizeWebQaBackup(value: unknown): LegacyWebQaBackup {

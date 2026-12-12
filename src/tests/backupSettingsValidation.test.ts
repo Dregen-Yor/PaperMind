@@ -105,3 +105,20 @@ describe('backup settings validation', () => {
     expect(() => validateBackupInput(backupWith(key as string, value))).not.toThrow()
   })
 })
+
+describe('backing up the SAG2 decision engine', () => {
+  const key = 'sag2_decision_config'
+  const config = { mode: 'jev', baseUrl: 'https://openrouter.ai/api/v1/', model: 'typesafe/jev-1.14', apiKey: '' }
+
+  it('allows a legacy backup without the setting and restores a redacted remote configuration', () => {
+    expect(() => validateBackupInput({ version: 1 })).not.toThrow()
+    expect(() => validateBackupInput(backupWith(key, config))).not.toThrow()
+    expect(JSON.parse(normalizeSettingForImport({ key, value: JSON.stringify(config) })!.value))
+      .toEqual({ ...config, baseUrl: 'https://openrouter.ai/api/v1' })
+  })
+
+  it.each([null, { ...config, mode: 'other' }, { ...config, apiKey: 0 },
+    { ...config, baseUrl: 'https://example.com/v1/systemone' }])('rejects structurally invalid configurations (%j)', value => {
+    expect(() => validateBackupInput(backupWith(key, value))).toThrow(key)
+  })
+})

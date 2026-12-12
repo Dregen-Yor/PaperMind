@@ -1,7 +1,10 @@
 import { buildBm25Scorer } from '../bm25'
 import { CONTEXT_GROUP_SEPARATOR } from '../contextTrace'
+import { lexicalTokenize } from '../lexicalTokenizer'
+import type { SystemOneDecision } from './systemOneDecision'
 import type { LLMFn } from '../llm'
 import type { RetrievalResult } from '../pageIndex'
+import { splitEvidenceSentences } from './citations'
 import type { Sag2Index, Sag2Passage } from './index'
 
 interface Sag2DecisionInput {
@@ -26,15 +29,87 @@ export interface Sag2Diagnostics {
   expandedTerms: string[]
   candidateCount: number
   selectedCount: number
+  systemOneCalls: number
+  expansionReason: 'default' | 'no-hits' | 'script-mismatch' | 'all-rejected' | null
+  stopReason: 'no-candidates' | 'no-evidence' | 'no-bridge' | 'sufficient' | 'max-hops' | 'passage-limit'
+  bridgeTerms: string[]
 }
 
 interface Sag2Options {
   maxHops?: number
   maxPassages?: number
   decision?: Sag2DecisionFn
+  systemOne?: SystemOneDecision
+  expand?: (llm: LLMFn) => Promise<string[]>
 }
 
-const scorers = new WeakMap<Sag2Index, ReturnType<typeof buildBm25Scorer>>()
+type Scorer = ReturnType<typeof buildBm25Scorer>
+const scorers = new WeakMap<Sag2Index, Scorer>()
+const paperScripts = new WeakMap<Sag2Index, Script>()
+const stopWords = new Set([
+  'a an and are as at be been being but by can could did do does for from had has have how i if in into is it its',
+  'may might more most no nor of on or our out over should so some than that the their them then there these they this those',
+  'to under up use used using was we were what when where which who why will with would you your',
+  '的 了 和 与 及 或 而 在 对 于 中 并 被 是 为 由 从 到 这 那 这些 那些 一个 可以 进行 通过 根据 关于',
+  '如何 什么 哪些 是否 怎么 以及 其中 因此 所以 但是 由于 已经',
+].join(' ').split(' '))
+const DOMINANT_SCRIPT_FRACTION = 0.7
+
+function informativeTerm(term: string): boolean {
+  return [...term].length > 1 && /\p{L}/u.test(term) && !stopWords.has(term)
+}
+
+type Script = 'han' | 'latin' | 'mixed'
+
+function dominantScript(texts: Iterable<string>): Script {
+  let han = 0
+  let latin = 0
+  for (const text of texts) {
+    han += text.match(/\p{Script=Han}/gu)?.length ?? 0
+    latin += text.match(/\p{Script=Latin}/gu)?.length ?? 0
+  }
+  if (han + latin === 0) return 'mixed'
+  if (han >= (han + latin) * DOMINANT_SCRIPT_FRACTION) return 'han'
+  if (latin >= (han + latin) * DOMINANT_SCRIPT_FRACTION) return 'latin'
+  return 'mixed'
+}
+
+function needsScriptExpansion(index: Sag2Index, scorer: Scorer, query: string): boolean {
+  const queryScript = dominantScript([query])
+  if (queryScript === 'mixed') return false
+  let paperScript = paperScripts.get(index)
+  if (!paperScript) {
+    paperScript = dominantScript(index.passages.map(passage => passage.text))
+    paperScripts.set(index, paperScript)
+  }
+  if (paperScript === 'mixed' || queryScript === paperScript) return false
+
+  // BM25 IDF >= log(2) means the term occurs in at most half the passages.
+  const minIdf = index.passages.length === 1 ? Math.log(4 / 3) : Math.log(2)
+  return !lexicalTokenize(query).some(term => informativeTerm(term) && scorer.idf(term) >= minIdf)
+}
+
+function localBridgeTerms(
+  index: Sag2Index,
+  scorer: Scorer,
+  selected: readonly Sag2Passage[],
+  reviewed: ReadonlySet<string>,
+  excluded: ReadonlySet<string>,
+): string[] {
+  const eligible = new Set(selected.flatMap(passage => lexicalTokenize(passage.text))
+    .filter(term => informativeTerm(term) && !excluded.has(term)))
+  if (!eligible.size) return []
+
+  const matched = new Set<string>()
+  for (const [i, passage] of index.passages.entries()) {
+    if (reviewed.has(passage.id)) continue
+    for (const term of scorer.documentTerms(i)) {
+      if (eligible.delete(term)) matched.add(term)
+    }
+    if (!eligible.size) break
+  }
+  return [...matched].sort((a, b) => scorer.idf(b) - scorer.idf(a)).slice(0, 4)
+}
 
 function parseJson(raw: string, stage: string): unknown {
   const trimmed = raw.trim()
@@ -54,7 +129,7 @@ function uniqueTerms(terms: string[]): string[] {
   return [...new Set(terms.map(term => term.trim()).filter(Boolean))]
 }
 
-async function expandQuery(query: string, llm: LLMFn): Promise<string[]> {
+export async function expandSag2Query(query: string, llm: LLMFn): Promise<string[]> {
   const raw = await llm([
     'Expand the question for BM25 search over an academic PDF.',
     'Return only a JSON array of 3 to 6 short, distinct search terms, including English and Chinese equivalents of the core concepts.',
@@ -93,14 +168,13 @@ export async function retrieveSag2(
   index: Sag2Index,
   query: string,
   llm: LLMFn,
-  { maxHops = 2, maxPassages = 8, decision = defaultDecision(llm) }: Sag2Options = {},
+  { maxHops = 2, maxPassages = 8, decision, systemOne, expand = llm => expandSag2Query(query, llm) }: Sag2Options = {},
 ): Promise<RetrievalResult & { sag2: Sag2Diagnostics }> {
   if (!query.trim()) throw new Error('请输入检索问题。')
   if (!Number.isInteger(maxHops) || maxHops < 1 || !Number.isInteger(maxPassages) || maxPassages < 1) {
     throw new Error('SAG2 的检索跳数和段落上限必须为正整数。')
   }
-  const expandedTerms = await expandQuery(query, llm)
-  let search = [query, ...expandedTerms].join(' ')
+
   let scorer = scorers.get(index)
   if (!scorer) {
     scorer = buildBm25Scorer(index.passages.map(passage => [passage.heading, passage.text].join('\n')))
@@ -109,34 +183,110 @@ export async function retrieveSag2(
 
   const reviewed = new Set<string>()
   const evidence: Sag2Passage[] = []
-  let hops = 0
-  let lastHopAdded = 0
-  for (let hop = 1; hop <= maxHops; hop++) {
-    const candidates = scorer(search)
-      .filter(hit => hit.score > 0 && !reviewed.has(index.passages[hit.id].id))
-      .sort((a, b) => b.score - a.score || a.id - b.id)
-      .slice(0, 12)
-      .map(hit => index.passages[hit.id])
-    if (!candidates.length) break
-
-    const result = await decision({ query, candidates, selectedSoFar: [...evidence], hop, maxHops })
-    hops++
-    const selectedIds = new Set(result.selectedIds)
-    const before = evidence.length
-    for (const passage of candidates) {
-      reviewed.add(passage.id)
-      if (selectedIds.has(passage.id)) evidence.push(passage)
-    }
-    lastHopAdded = evidence.length - before
-    search = uniqueTerms(result.bridgeTerms).join(' ')
-    if ((result.sufficient && evidence.length > 0) || !search) break
+  const sag2: Sag2Diagnostics = {
+    hops: 0, expandedTerms: [], candidateCount: 0, selectedCount: 0,
+    systemOneCalls: 0, expansionReason: null, stopReason: 'no-candidates', bridgeTerms: [],
+  }
+  let llmCalled = false
+  const callLlm: LLMFn = prompt => {
+    llmCalled = true
+    return llm(prompt)
+  }
+  const findCandidates = (search: string) => scorer(search)
+    .filter(hit => hit.score > 0 && !reviewed.has(index.passages[hit.id].id))
+    .sort((a, b) => b.score - a.score || a.id - b.id)
+    .slice(0, 12)
+    .map(hit => index.passages[hit.id])
+  const expandCandidates = async (reason: NonNullable<Sag2Diagnostics['expansionReason']>) => {
+    sag2.expansionReason = reason
+    sag2.expandedTerms = await expand(callLlm)
+    return findCandidates([query, ...sag2.expandedTerms].join(' '))
   }
 
-  const bounded = evidence.length <= maxPassages
-    ? evidence
-    : lastHopAdded > 0 && lastHopAdded < evidence.length
-      ? [...evidence.slice(0, Math.max(0, maxPassages - lastHopAdded)), ...evidence.slice(-lastHopAdded)].slice(-maxPassages)
-      : evidence.slice(0, maxPassages)
+  let bounded: Sag2Passage[]
+  if (systemOne) {
+    const limit = Math.min(maxPassages, 8)
+    const excluded = new Set(lexicalTokenize(query))
+    let candidates = findCandidates(query)
+    if (!candidates.length) candidates = await expandCandidates('no-hits')
+    else if (needsScriptExpansion(index, scorer, query)) candidates = await expandCandidates('script-mismatch')
+
+    const select = (candidates: Sag2Passage[], limit: number) => {
+      for (const passage of candidates) reviewed.add(passage.id)
+      sag2.systemOneCalls++
+      return systemOne.selectRelevant(query, candidates, limit)
+    }
+    for (let hop = 1; hop <= maxHops && candidates.length; hop++) {
+      sag2.hops++
+      const remaining = limit - evidence.length
+      const quota = hop === 1 ? Math.min(4, remaining) : remaining
+      let selected = await select(candidates, quota)
+      if (hop === 1 && !selected.length && !sag2.expansionReason) {
+        candidates = await expandCandidates('all-rejected')
+        if (candidates.length) selected = await select(candidates, quota)
+      }
+      if (!selected.length) {
+        sag2.stopReason = 'no-evidence'
+        break
+      }
+      evidence.push(...selected)
+      if (hop === maxHops || evidence.length === limit) {
+        sag2.stopReason = hop === maxHops ? 'max-hops' : 'passage-limit'
+        break
+      }
+
+      for (const term of lexicalTokenize(sag2.expandedTerms.join(' '))) excluded.add(term)
+      const bridgeTerms = localBridgeTerms(index, scorer, selected, reviewed, excluded)
+      candidates = bridgeTerms.length ? findCandidates(bridgeTerms.join(' ')) : []
+      if (!candidates.length) {
+        sag2.stopReason = 'no-bridge'
+        break
+      }
+      sag2.bridgeTerms.push(...bridgeTerms)
+      const citable = evidence.filter(passage => splitEvidenceSentences(passage.text).length > 0)
+      if (citable.length) {
+        sag2.systemOneCalls++
+        if (await systemOne.isSufficient(query, citable)) {
+          sag2.stopReason = 'sufficient'
+          break
+        }
+      }
+      for (const term of bridgeTerms) excluded.add(term)
+    }
+    bounded = evidence
+  } else {
+    const decide = decision ?? defaultDecision(callLlm)
+    let candidates = await expandCandidates('default')
+    let lastHopAdded = 0
+    for (let hop = 1; hop <= maxHops && candidates.length; hop++) {
+      const result = await decide({ query, candidates, selectedSoFar: [...evidence], hop, maxHops })
+      sag2.hops++
+      const selectedIds = new Set(result.selectedIds)
+      const before = evidence.length
+      for (const passage of candidates) {
+        reviewed.add(passage.id)
+        if (selectedIds.has(passage.id)) evidence.push(passage)
+      }
+      lastHopAdded = evidence.length - before
+      if (result.sufficient && evidence.length > 0) {
+        sag2.stopReason = 'sufficient'
+        break
+      }
+      const bridgeTerms = uniqueTerms(result.bridgeTerms)
+      if (!bridgeTerms.length || hop === maxHops) {
+        sag2.stopReason = hop === maxHops ? 'max-hops' : 'no-bridge'
+        break
+      }
+      sag2.bridgeTerms.push(...bridgeTerms)
+      candidates = findCandidates(bridgeTerms.join(' '))
+    }
+    bounded = evidence.length <= maxPassages
+      ? evidence
+      : lastHopAdded > 0 && lastHopAdded < evidence.length
+        ? [...evidence.slice(0, Math.max(0, maxPassages - lastHopAdded)), ...evidence.slice(-lastHopAdded)].slice(-maxPassages)
+        : evidence.slice(0, maxPassages)
+  }
+
   const passages = bounded.sort((a, b) => a.page - b.page || a.start - b.start)
   const selected = passages.map(passage => ({
     nodeId: passage.id,
@@ -156,7 +306,7 @@ export async function retrieveSag2(
     selected,
     scores: [],
     degraded: selected.length === 0,
-    llmCalled: true,
-    sag2: { hops, expandedTerms, candidateCount: reviewed.size, selectedCount: selected.length },
+    llmCalled,
+    sag2: { ...sag2, candidateCount: reviewed.size, selectedCount: selected.length },
   }
 }

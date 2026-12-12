@@ -13,7 +13,7 @@
 | `DocumentReaderView.vue` | `/library/:documentId` | 文档加载/补回、共享阅读壳、三个格式适配器的注册、PDF 批注/问答/摘要扩展 |
 | `WebPreviewView.vue` | `/web-preview` | 隔离实时网页预览、页面记录、问答和历史摘要 |
 | `ChatView.vue` | `/chat` | 通用对话与外部上下文 |
-| `SettingsView.vue` | `/settings` | provider、只读的官方 Docling 服务状态和数据设置 |
+| `SettingsView.vue` | `/settings` | provider、SAG2 决策配置与连接测试、只读的官方 Docling 服务状态和数据设置 |
 
 `/` 重定向到 `/library`，不存在单独的 Home 页面。路由使用 hash
 history；`LibraryView` 静态导入，其余页面懒加载。
@@ -52,7 +52,7 @@ DOCX 与 Markdown 适配器声明目录、搜索、选区和阅读样式四项�
 |---|---|
 | `document.ts` | 全格式本地文档与知识库、元数据变更；`pdfDocuments` 是供问答/摘要入口使用的 PDF 子集；`requirePdfDocument` 在 renderer 侧复查原生类型 |
 | `highlight.ts` | 按文档缓存的 PDF 高亮与笔记，读写前复查文档类型 |
-| `chat.ts` | profile/provider（含连通性探测与模型列表拉取）、会话 run、SAG2、生成和独立论文摘要状态 |
+| `chat.ts` | profile/provider（含连通性探测与模型列表拉取）、会话 run 与决策配置快照、SAG2、生成和独立论文摘要状态 |
 | `chatDrafts.ts` | 按会话保存草稿和外部上下文 |
 | `libraryImport.ts` | 批量导入队列和进度 |
 | `libraryWorkspace.ts` | Library 页面选择、搜索、排序和移动/删除状态 |
@@ -70,7 +70,8 @@ DOCX 与 Markdown 适配器声明目录、搜索、选区和阅读样式四项�
 
 `src/utils/` 有约 60 个顶层工具模块，可按产品角色划分：
 
-- 论文问答：`sag2/` 提供按页切段、索引缓存与持久化、BM25 多跳检索和证据决策。`ragPipeline.ts` 编排检索与生成。`ek5/` 和 `transformersEmbedder.ts` 继续供 E-k5 评估使用；
+- 论文问答：`sag2/` 提供按页切段、索引缓存与持久化、BM25 多跳检索和证据决策。`sag2/retrieve.ts` 复用 BM25 文档频率统计提取本地桥接词。`sag2/systemOneDecision.ts` 负责远程判定请求、取消、有界读取与 `noul` 解析。`ragPipeline.ts` 编排检索与生成，并在多篇论文之间共享 JEV 的补救扩词。`ek5/` 和 `transformersEmbedder.ts` 继续供 E-k5 评估使用；
+- `sag2/decisionConfig.ts` 为 chat store、SQLite settings 写入和备份处理提供同一套配置校验，`exportSanitize.ts` 负责默认导出的凭据脱敏；
 - provider 与 stream：`llm.ts`、`providerStreams.ts`、
   `answerMessages.ts`、`buildGeneration.ts`；
 - 摘要：`multimodalPdfSummary.ts` 准备 PDF 文本与整页原图并裁剪图表，`parsedSummary.ts` 发送模型请求；
@@ -115,7 +116,7 @@ DOCX 与 Markdown 适配器声明目录、搜索、选区和阅读样式四项�
 SQLite 当前应用 schema 包含 22 张表，覆盖：
 
 - knowledge base、document、highlight；
-- conversation、message 和 settings 中的 profile 配置；
+- conversation、message，以及 settings 中的对话 profile 和 SAG2 决策配置；
 - index、tree 与 SAG2 状态；
 - live-web 页面元数据、网页问答、历史摘要及其引用图片；
 - document abstract 与统一 document summary；

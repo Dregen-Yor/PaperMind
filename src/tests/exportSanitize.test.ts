@@ -61,3 +61,18 @@ describe('导出脱敏（#5）', () => {
     expect(backupFileName(new Date(2026, 8, 21, 15, 4))).toBe('papermind-backup-2026-09-21-1504.json')
   })
 })
+
+describe('备份中的 JEV 配置', () => {
+  const key = 'sag2_decision_config'
+  const config = { mode: 'jev', baseUrl: 'https://openrouter.ai/api/v1', model: 'typesafe/jev-1.14', apiKey: 'secret' }
+
+  it('仅重建四个字段并清空凭据', () => {
+    const rows = [{ key, value: JSON.stringify({ ...config, token: 'other-secret', extra: { secret: 1 } }) }]
+    expect(stripApiKeysFromSettings(rows)).toEqual([{ key, value: JSON.stringify({ ...config, apiKey: '' }) }])
+  })
+
+  it.each(['{secret-broken-json', 'null', '{}', JSON.stringify({ ...config, baseUrl: 'https://user:password@example.com/v1' })])(
+    '丢弃损坏的配置',
+    value => expect(stripApiKeysFromSettings([{ key, value }, { key: 'keep', value: 'true' }])).toEqual([{ key: 'keep', value: 'true' }]),
+  )
+})
