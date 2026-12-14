@@ -94,6 +94,30 @@ describe('ChatPanel 失败卡（#2）', () => {
     expect(toast).toHaveBeenCalledWith('原论文已删除')
   })
 
+  it('续写旧回答时在原消息内显示索引进度，停止后保留已有正文', async () => {
+    const conversation = reactive(healthyConv())
+    conversation.documentIds = ['paper']
+    conversation.messages.push(
+      { id: 'm2', role: 'assistant', content: '前半段', timestamp: 2, runStatus: 'preparing' },
+      { id: 'm3', role: 'user', content: '另一个问题', timestamp: 3 },
+      { id: 'm4', role: 'assistant', content: '另一条回答', timestamp: 4, runStatus: 'completed' },
+    )
+    const { chatStore } = await mountPanel(conversation)
+    chatStore.indexingPapers.add('paper')
+    await flushPromises()
+    const answers = wrapper!.findAll('.message.assistant')
+    expect(answers).toHaveLength(2)
+    expect(answers[0].get('.msg-content').text()).toContain('前半段')
+    expect(answers[0].get('.typing').attributes('aria-label')).toBe('正在准备论文索引…')
+    expect(answers[0].get('.preparation-status').text()).toBe('正在准备论文索引…')
+    expect(answers[1].find('.typing').exists()).toBe(false)
+
+    conversation.messages[1].runStatus = 'cancelled'
+    await flushPromises()
+    expect(wrapper!.find('.typing').exists()).toBe(false)
+    expect(answers[0].text()).toContain('已停止，已保存部分回答')
+  })
+
   it('shows Stop for a running answer and Continue for a saved partial answer', async () => {
     const conversation = reactive(healthyConv())
     conversation.messages.push({ id: 'm2', role: 'assistant', content: '前半段', timestamp: 2,

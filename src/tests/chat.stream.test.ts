@@ -193,7 +193,7 @@ describe('ChatPanel 流式呈现（#6）', () => {
   let wrapper: VueWrapper | undefined
   afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.restoreAllMocks() })
 
-  it('回答气泡增量渲染、带流式光标，且不再叠加 typing 指示器', async () => {
+  it('从保存问题、准备回答到首字到达始终只有一条助手消息，正文出现后光标接替打字点', async () => {
     const pinia = createPinia()
     const chatStore = useChatStore(pinia)
     await chatStore.init()
@@ -201,6 +201,11 @@ describe('ChatPanel 流式呈现（#6）', () => {
     // 与 ChatView 一致：把 store 里的响应式会话对象交给面板
     const conversation = chatStore.conversations[0]
 
+    const questionSaved = Promise.withResolvers<void>()
+    const answerCreated = Promise.withResolvers<void>()
+    vi.mocked(window.db.chat.addMessage)
+      .mockReturnValueOnce(questionSaved.promise)
+      .mockReturnValueOnce(answerCreated.promise)
     let controller: ReadableStreamDefaultController<Uint8Array>
     global.fetch = vi.fn().mockResolvedValue({
       ok: true,
@@ -223,15 +228,28 @@ describe('ChatPanel 流式呈现（#6）', () => {
 
     await wrapper.find('textarea').setValue('问题')
     await wrapper.find('button[aria-label="发送消息"]').trigger('click')
-    await vi.waitFor(() => expect(controller).toBeDefined())
     await flushPromises()
+    expect(conversation.messages.map(m => m.role)).toEqual(['user'])
+    expect(wrapper.findAll('.message.assistant .typing')).toHaveLength(1)
 
-    // 流式气泡已在场时不能同时显示打字点，否则同一条回答出现两个「正在生成」
-    expect(wrapper.find('.typing').exists()).toBe(false)
+    questionSaved.resolve()
+    await flushPromises()
+    expect(conversation.messages.at(-1)?.runStatus).toBe('preparing')
+    expect(wrapper.findAll('.message.assistant')).toHaveLength(1)
+    const answer = wrapper.get('.message.assistant')
+    expect(answer.get('.typing').attributes('aria-label')).toBe('正在生成回答')
+
+    answerCreated.resolve()
+    await vi.waitFor(() => expect(conversation.messages.at(-1)?.runStatus).toBe('streaming'))
+    await flushPromises()
+    expect(wrapper.findAll('.msg-author')).toHaveLength(1)
+    expect(answer.find('.typing').exists()).toBe(true)
 
     controller!.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content: '你好' } }] })}\n\n`))
     await flushPromises()
     const bubble = wrapper.find('.message.assistant .msg-content')
+    expect(wrapper.get('.message.assistant').element).toBe(answer.element)
+    expect(wrapper.find('.typing').exists()).toBe(false)
     expect(bubble.text()).toContain('你好')
     expect(bubble.classes()).toContain('is-streaming')
 
@@ -241,6 +259,8 @@ describe('ChatPanel 流式呈现（#6）', () => {
     await flushPromises()
 
     // 结束后光标收起（流式标记是内存态，最终气泡不再带 is-streaming）
+    expect(wrapper.findAll('.message.assistant')).toHaveLength(1)
+    expect(wrapper.find('.typing').exists()).toBe(false)
     expect(wrapper.find('.message.assistant .msg-content').classes()).not.toContain('is-streaming')
   })
 })

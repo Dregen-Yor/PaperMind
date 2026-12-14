@@ -13,7 +13,7 @@
         <el-button v-if="!conversation" class="start-conversation" @click="$emit('create')">开始新对话</el-button>
       </div>
 
-      <div v-for="(msg, index) in conversation?.messages" :key="msg.id" class="message" :class="msg.role">
+      <div v-for="(msg, index) in displayMessages" :key="msg.id" class="message" :class="msg.role">
         <div class="msg-avatar" aria-hidden="true">
           <span v-if="msg.role === 'user'">你</span>
           <img v-else :src="paperMindMarkLight" alt="" />
@@ -21,6 +21,10 @@
         <div class="msg-body">
           <div v-if="msg.role === 'assistant'" class="msg-author">PaperMind</div>
           <MarkdownContent v-if="msg.content" class="msg-content" :class="{ 'is-streaming': msg.streaming }" :content="msg.content" @open-source="emit('open-source', $event)" />
+          <template v-if="msg.runStatus === 'preparing' || (msg.runStatus === 'streaming' && !msg.content)">
+            <div class="typing" role="status" :aria-label="preparationLabel"><span /><span /><span /></div>
+            <p v-if="preparationLabel !== '正在生成回答'" class="preparation-status">{{ preparationLabel }}</p>
+          </template>
           <div v-if="msg.error" class="msg-error" role="alert">
             <div class="msg-error-text">{{ msg.error }}</div>
             <div v-if="!legacyAbstracts[index]" class="msg-error-actions">
@@ -56,15 +60,6 @@
               @keydown.enter="isJumpable(source) && emit('open-source', source)"
             >{{ label }}</span>
           </div>
-        </div>
-      </div>
-
-      <div v-if="(loading || isRunActive) && !hasStreamingBubble" class="message assistant">
-        <div class="msg-avatar" aria-hidden="true"><img :src="paperMindMarkLight" alt="" /></div>
-        <div class="msg-body">
-          <div class="msg-author">PaperMind</div>
-          <div class="typing" role="status" :aria-label="preparationLabel"><span /><span /><span /></div>
-          <p v-if="preparationLabel !== '正在生成回答'" class="preparation-status">{{ preparationLabel }}</p>
         </div>
       </div>
     </div>
@@ -109,7 +104,7 @@ import { useChatScroll } from '../utils/chatScroll'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Link, Document, Close, Top, ArrowRight } from '@element-plus/icons-vue'
-import { useChatStore, type Conversation } from '../stores/chat'
+import { useChatStore, type Conversation, type Message } from '../stores/chat'
 import { useDocumentStore } from '../stores/document'
 import MarkdownContent from './MarkdownContent.vue'
 import ChatProfileSelect from './ChatProfileSelect.vue'
@@ -189,14 +184,19 @@ const messagesRef = ref<HTMLElement>()
 const { following, onScroll, scrollToBottom } = useChatScroll(messagesRef)
 const pendingContext = computed(() => props.conversation
   ? draftStore.read(props.conversation.id)?.contexts.map(context => context.text) ?? [] : [])
-/** 已有流式气泡时打字点让位：同一条回答不能同时出现两个「正在生成」 */
 const preparationLabel = computed(() => {
   const preparing = props.conversation?.documentIds.some(id => chatStore.indexingPapers.has(id))
   if (!preparing) return '正在生成回答'
   return '正在准备论文索引…'
 })
-const hasStreamingBubble = computed(() => props.conversation?.messages.some(m => m.streaming) ?? false)
 const isRunActive = computed(() => props.conversation?.messages.some(m => m.runStatus === 'preparing' || m.runStatus === 'streaming') ?? false)
+const displayMessages = computed<Message[]>(() => {
+  const messages = props.conversation?.messages ?? []
+  const last = messages.at(-1)
+  // 保存问题时先显示临时行，助手消息一旦创建就由它在原位显示进度。
+  if (!loading.value || isRunActive.value || last?.role !== 'user') return messages
+  return [...messages, { id: 'pending-' + last.id, role: 'assistant', content: '', timestamp: last.timestamp, runStatus: 'preparing' }]
+})
 
 async function stopRun() {
   if (props.conversation) await chatStore.stopConversationRun(props.conversation.id)
