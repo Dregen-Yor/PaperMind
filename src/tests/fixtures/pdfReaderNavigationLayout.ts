@@ -1,5 +1,7 @@
 import { createApp, defineComponent, h, nextTick, ref, watch } from 'vue'
 import { createPinia } from 'pinia'
+import MarkdownContent from '../../components/MarkdownContent.vue'
+import { evidenceHref, type SourceRef } from '../../utils/sourceRef'
 import DocumentReaderShell from '../../components/document/DocumentReaderShell.vue'
 import PdfDocumentRenderer from '../../components/document/PdfDocumentRenderer.vue'
 import { createDocumentRendererRegistry } from '../../composables/useDocumentReader'
@@ -35,7 +37,8 @@ function measure(page: number, selector: string) {
     scrollTop: scroll.scrollTop,
     pageTop: target.getBoundingClientRect().top - viewport.top,
     frameHeight: frame?.height ?? 0,
-    centerOffset: frame ? (frame.top + frame.bottom - viewport.top - viewport.bottom) / 2 : null,
+    // scrollIntoView centers within the scrollport, excluding borders and a horizontal scrollbar.
+    centerOffset: frame ? (frame.top + frame.bottom - 2 * (viewport.top + scroll.clientTop) - scroll.clientHeight) / 2 : null,
     contentActive: document.querySelector('[data-reader-content]')!.classList.contains('mobile-active'),
   }
 }
@@ -65,7 +68,15 @@ async function exerciseNavigation() {
   const hiddenBeforeCitation = document.querySelector<HTMLElement>('.pdf-scroll')!.clientHeight === 0
   document.querySelector<HTMLButtonElement>('[data-citation-jump]')!.click()
   await navigation
-  return { hiddenBeforeNote, hiddenBeforeCitation, note, plain, citation: await waitForCenter('.pdf-evidence-outline') }
+  const citation = await waitForCenter('.pdf-evidence-outline')
+  await reader.value!.navigate({ position: { mode: 'page', page: 1 } })
+  await reader.value!.showExtension('summary')
+  await settled()
+  const hiddenBeforeFigure = document.querySelector<HTMLElement>('.pdf-scroll')!.clientHeight === 0
+  document.querySelector<HTMLElement>('.paper-source')!.click()
+  await navigation
+  const figure = await waitForCenter('.pdf-evidence-outline')
+  return { hiddenBeforeNote, hiddenBeforeCitation, hiddenBeforeFigure, note, plain, citation, figure }
 }
 const result = new Promise((resolve, reject) => {
   const timeout = setTimeout(() => reject(new Error('Mobile PDF navigation fixture timed out')), 15000)
@@ -91,6 +102,13 @@ const result = new Promise((resolve, reject) => {
             navigation = navigate({ position: { mode: 'page', page: mark.pageNum }, highlightId: mark.id })
           },
         }, 'Jump to note'),
+        summary: () => h(MarkdownContent, {
+          documentId: source.id,
+          content: '[Figure 2 · 第 3 页](' + evidenceHref(source.id, 2, { x: 0.1, y: 0.22, width: 0.4, height: 0.25 }) + ')',
+          onOpenSource: (target: SourceRef) => {
+            navigation = reader.value!.navigate({ position: { mode: 'page', page: target.startPage! + 1 }, region: target.region })
+          },
+        }),
         // Same-document source callbacks in DocumentReaderView use the exposed shell navigation.
         qa: () => h('button', {
           'data-citation-jump': '', onClick: () => {

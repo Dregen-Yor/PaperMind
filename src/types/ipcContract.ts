@@ -5,7 +5,7 @@ import type { LiveWebReadRequest, LiveWebSource, LiveWebSummaryRequest, PreviewB
 import type { Conversation } from './chat'
 import type { LiveWebPageSummary, LiveWebQaSavedSession, LiveWebQaSessionSummary, WebPageUpsertInput, WebQaMessagePatch, WebQaTurnInput } from './webQa'
 import type { WebSummaryCompleteInput, WebSummaryPreparation, WebSummaryRecord, WebSummaryStartInput } from './webSummary'
-import type { DocumentSummaryApi } from './documentSummary'
+import type { DocumentSummaryApi, NativeSummaryWrite } from './documentSummary'
 
 export type ChatConversationWrite = Omit<Conversation, 'messages'>
 
@@ -53,7 +53,7 @@ export interface DbApi {
   }
   paperAbstract: {
     get: (documentId: string) => Promise<PaperAbstractReport | null>
-    save: (report: Omit<PaperAbstractReport, 'updatedAt'>) => Promise<PaperAbstractReport>
+    save: (report: Omit<PaperAbstractReport, 'updatedAt'>, native?: NativeSummaryWrite) => Promise<PaperAbstractReport>
   }
   kb: {
     list: () => Promise<KnowledgeBase[]>

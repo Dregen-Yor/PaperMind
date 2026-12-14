@@ -101,5 +101,10 @@ app.whenReady().then(async () => {
     expect(result.citation.scrollTop).toBeGreaterThan(500)
     expect(result.citation.frameHeight).toBeGreaterThan(0)
     expect(Math.abs(result.citation.centerOffset)).toBeLessThan(2)
+    expect(result.hiddenBeforeFigure).toBe(true)
+    expect(result.figure.contentActive).toBe(true)
+    expect(result.figure.scrollTop).toBeGreaterThan(500)
+    expect(result.figure.frameHeight).toBeGreaterThan(80)
+    expect(Math.abs(result.figure.centerOffset)).toBeLessThan(2)
   } finally { await rm(directory, { recursive: true, force: true }) }
 }, 30000)

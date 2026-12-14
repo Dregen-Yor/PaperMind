@@ -1,3 +1,4 @@
+import { MULTIMODAL_PDF_PARSER_KEY } from '../utils/multimodalPdfSummary'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({ GlobalWorkerOptions: { workerSrc: '' } }))
@@ -40,6 +41,22 @@ afterEach(() => {
 })
 
 describe('paper summary tab generation', () => {
+  it('starts a fresh quick summary after a full one without continuing or returning the wrong mode', async () => {
+    const saved = { documentId: 'paper', content: 'Old report', sources: [], truncated: false, updatedAt: 1 }
+    db().paperAbstract.get.mockResolvedValue(saved)
+    const store = useChatStore()
+    await store.updateProfile('default', { apiKey: 'test', model: 'summary-model' })
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response(JSON.stringify({
+      overview: '短报告', motivation: '难点', methodTitle: '方法', approach: '方法说明',
+      evidenceTitle: '验证', setup: '实验条件', evidence: '结果说明', takeawayTitle: '结论', takeaway: '适用范围',
+    }))))
+    const result = await store.generatePaperAbstract('paper', false, 'quick')
+    expect(result.content).toContain('短报告')
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(JSON.parse(db().paperAbstract.save.mock.calls[0][1].payload)).toMatchObject({ mode: 'quick', truncated: false })
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))).not.toHaveProperty('thinking')
+  })
+
   it.each([
     { action: '生成', saved: false, force: false },
     { action: '重新生成', saved: true, force: true },
@@ -63,13 +80,13 @@ describe('paper summary tab generation', () => {
     expect(fetch).not.toHaveBeenCalled()
   })
 
-  it('keeps the disclosed summary destination through cache reads and PDF preparation', async () => {
+  it('keeps the selected summary destination through cache reads and PDF preparation', async () => {
     const store = useChatStore()
     await store.updateProfile('default', { model: 'first', apiKey: 'first-key', baseUrl: 'https://first.example/v1' })
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response('Result')))
     const pending = store.generatePaperAbstract('paper')
     Object.assign(store.chatProfile, { model: 'other', apiKey: 'other-key', baseUrl: 'https://other.example/v1' })
-    expect(store.paperAbstractStates.paper.target).toBe('first · OpenAI 兼容 · first.example')
+    expect(JSON.stringify(store.paperAbstractStates.paper)).not.toContain('first.example')
     await pending
     expect(fetch).toHaveBeenCalledExactlyOnceWith('https://first.example/v1/chat/completions', expect.objectContaining({
       headers: expect.objectContaining({ Authorization: 'Bearer first-key' }),
@@ -117,7 +134,8 @@ describe('paper summary tab generation', () => {
     expect(body.messages[1].content).toContainEqual({ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,/9j/' } })
     expect(body.messages[1].content[0].text).toContain('Original evidence')
     expect(global.fetch).toHaveBeenCalledOnce()
-    expect(db().paperAbstract.save).toHaveBeenCalledWith(expect.objectContaining({ documentId: 'paper', truncated: false }))
+    expect(db().paperAbstract.save).toHaveBeenCalledWith(expect.objectContaining({ documentId: 'paper', truncated: false }),
+      expect.objectContaining({ sourceHash: 'visual-test-hash', payload: expect.any(String) }))
     expect(db().chat.addMessage).not.toHaveBeenCalled()
     expect(store.abstractProgress['paper-abstract:paper']).toBeUndefined()
   })
@@ -149,25 +167,57 @@ describe('paper summary tab generation', () => {
     expect(db().paperAbstract.save).not.toHaveBeenCalled()
     expect(store.paperAbstractStates.paper.generating).toBe(false)
   })
-  it('keeps the full historical report in its first native continuation cache', async () => {
+  it('keeps the full native report for continuation, then reuses the completed cache', async () => {
     const full = '# ORIGINAL OPENING\n' + 'Historical evidence. '.repeat(700)
-    db().paperAbstract.get.mockResolvedValue({ documentId: 'paper', content: full, sources: [], truncated: true, updatedAt: 1 })
-    const store = useChatStore(); await store.init()
+    const store = useChatStore()
+    await store.init()
     await store.updateProfile(store.chatProfileId, { apiKey: 'test', model: 'summary-model' })
-    global.fetch = vi.fn().mockResolvedValue(response('New ending'))
+    global.fetch = vi.fn().mockResolvedValueOnce(response(full, 'length')).mockResolvedValueOnce(response('New ending'))
+    const first = await store.generatePaperAbstract('paper')
+    db().paperAbstract.get.mockResolvedValue(first)
+    db().documentSummary.get.mockImplementation(async (_kind: string, _id: string, slot: string) =>
+      slot === 'report' ? db().paperAbstract.save.mock.calls.at(-1)[1] : null)
     const result = await store.generatePaperAbstract('paper')
-    const native = db().documentSummary.save.mock.calls.find(([row]: any[]) => row.slot === 'report')[0]
-    expect(JSON.parse(native.payload).content).toBe(full + '\n\nNew ending')
+    expect(JSON.parse(vi.mocked(fetch).mock.calls[1][1]!.body as string).messages[2].content).toBe(full)
     expect(result.content).toBe(full + '\n\nNew ending')
+    expect(JSON.parse(db().paperAbstract.save.mock.calls[1][1].payload).content).toBe(result.content)
     db().paperAbstract.get.mockResolvedValue(result)
-    const originalGet = db().documentSummary.get.getMockImplementation()
-    db().documentSummary.get.mockImplementation((kind: string, id: string, slot: string) => slot === 'report' ? native : originalGet(kind, id, slot))
     expect((await store.generatePaperAbstract('paper')).content).toBe(result.content)
-    expect(global.fetch).toHaveBeenCalledOnce()
+    expect(global.fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('requires regeneration before sending any historical partial report', async () => {
+    db().paperAbstract.get.mockResolvedValue({ documentId: 'paper', content: 'Legacy', sources: [], truncated: true, updatedAt: 1 })
+    const store = useChatStore()
+    await store.init()
+    await store.updateProfile(store.chatProfileId, { apiKey: 'test', model: 'summary-model' })
+    global.fetch = vi.fn()
+    await expect(store.generatePaperAbstract('paper')).rejects.toThrow('重新生成')
+    expect(fetch).not.toHaveBeenCalled()
+    expect(db().paperAbstract.save).not.toHaveBeenCalled()
+  })
+  it('keeps a visible partial report and requests regeneration when its PDF changes', async () => {
+    const partial = { documentId: 'paper', content: '# Earlier PDF', sources: [], truncated: true, updatedAt: 1 }
+    db().paperAbstract.get.mockResolvedValue(partial)
+    db().documentSummary.get.mockResolvedValue({ sourceHash: 'old-source', payload: JSON.stringify(partial) })
+    const store = useChatStore()
+    await store.init()
+    await store.updateProfile(store.chatProfileId, { apiKey: 'test', model: 'summary-model' })
+    global.fetch = vi.fn()
+    await expect(store.generatePaperAbstract('paper')).rejects.toThrow('重新生成')
+    expect(store.paperAbstractStates.paper).toMatchObject({ regenerationRequired: true, report: partial })
+    expect(renderSummaryPdf).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalled()
+    expect(db().paperAbstract.save).not.toHaveBeenCalled()
   })
   it('keeps a partial cache intact when continuation fails', async () => {
     const partial = { documentId: 'paper', content: '# Beginning', sources: [], truncated: true, updatedAt: 1 }
     db().paperAbstract.get.mockResolvedValue(partial)
+    db().documentSummary.get.mockImplementation(async (_kind: string, _id: string, slot: string) => slot === 'report'
+      ? { sourceHash: 'visual-test-hash', payload: JSON.stringify({
+        sourceHash: 'visual-test-hash', catalogHash: 'visual-test-hash', parserKey: MULTIMODAL_PDF_PARSER_KEY,
+        content: partial.content, modelContent: partial.content, truncated: true,
+      }) } : null)
     const store = useChatStore()
     await store.init()
     await store.updateProfile(store.chatProfileId, { apiKey: 'test', model: 'summary-model' })

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
+import { createHash } from 'node:crypto'
 import MarkdownContent from '../components/MarkdownContent.vue'
 import { renderMarkdown } from '../utils/markdown'
 const id = 'a'.repeat(64)
@@ -15,6 +16,32 @@ describe('offline illustrated Markdown', () => {
     await flushPromises()
     expect(wrapper.get('img').attributes('src')).toBe(data)
     expect(window.db.docling.readAsset).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+  it('scopes image reads and source navigation to the active PDF across document switches', async () => {
+    vi.mocked(window.db.documentSummary.readAsset).mockResolvedValueOnce(data)
+    vi.mocked(window.db.docling.readAsset).mockResolvedValue(null)
+    const content = '![Figure](asset:' + id + ')\n\n[p2](paper-source:paper:1)'
+    const wrapper = mount(MarkdownContent, { props: { content, documentId: 'paper' }, global: { stubs: { ElDialog: true } } })
+    await flushPromises()
+    expect(window.db.documentSummary.readAsset).toHaveBeenCalledWith(id, 'paper')
+    expect(wrapper.get('img').attributes('src')).toBe(data)
+    await wrapper.setProps({ documentId: 'other' })
+    await flushPromises()
+    expect(window.db.documentSummary.readAsset).toHaveBeenCalledWith(id, 'other')
+    expect(wrapper.find('img').exists()).toBe(false)
+    await wrapper.get('a').trigger('click')
+    expect(wrapper.emitted('open-source')).toBeUndefined()
+    wrapper.unmount()
+  })
+  it('validates historical Docling images with the owning PDF before displaying them', async () => {
+    const legacy = createHash('sha256').update('owner\0' + data).digest('hex')
+    const wrapper = mount(MarkdownContent, { props: { content: '![Old](asset:' + legacy + ')', documentId: 'owner' },
+      global: { stubs: { ElDialog: true } } })
+    await vi.waitFor(() => expect(wrapper.get('img').attributes('src')).toBe(data))
+    await wrapper.setProps({ documentId: 'other' })
+    await vi.waitFor(() => expect(wrapper.find('.asset-error').exists()).toBe(true))
+    expect(wrapper.find('img').exists()).toBe(false)
     wrapper.unmount()
   })
   it('renders controlled IDs with no arbitrary file or script access', () => {
