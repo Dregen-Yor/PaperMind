@@ -27,7 +27,7 @@ const mockDb = {
     get: vi.fn().mockResolvedValue(null),
     save: vi.fn().mockImplementation(record => Promise.resolve({ ...record, updatedAt: Date.now() })),
     saveAsset: vi.fn().mockResolvedValue('a'.repeat(64)),
-    readAsset: vi.fn().mockResolvedValue(null),
+    readAsset: vi.fn<DbApi['documentSummary']['readAsset']>().mockResolvedValue(null),
   },
   webQa: {
     upsertPage: vi.fn().mockRejectedValue(new Error('未配置网页打开测试结果')),
@@ -56,7 +56,7 @@ const mockDb = {
   },
   paperAbstract: {
     get: vi.fn().mockResolvedValue(null),
-    save: vi.fn().mockImplementation(report => Promise.resolve({ ...report, updatedAt: Date.now() })),
+    save: vi.fn<DbApi['paperAbstract']['save']>().mockImplementation(async report => ({ ...report, updatedAt: Date.now() })),
   },
   kb: {
     list: vi.fn().mockResolvedValue([{ id: 'default', name: '默认知识库', description: '', color: '#409EFF', createdAt: 0 }]),

@@ -5,6 +5,7 @@ import { join } from 'path'
 import { tmpdir } from 'os'
 import Database from 'better-sqlite3'
 import { createHash } from 'crypto'
+import { MULTIMODAL_PDF_PARSER_KEY } from '../utils/pdfSummaryCatalog'
 
 const appPath = vi.hoisted(() => ({
   userData: '',
@@ -391,7 +392,9 @@ describe('PDF-only intelligence boundary', () => {
       ['documentSummary:get', 'paper', id, 'report'],
       ['documentSummary:save', { kind: 'paper', sourceId: id, slot: 'report', payload: '{}', sourceHash: 'h', parserKey: 'k' }],
       ['documentSummary:saveAsset', 'paper', id, 'AAAA'],
+      ['documentSummary:readAsset', 'a'.repeat(64), id],
       ['paperAbstract:get', id], ['paperAbstract:save', { documentId: id, content: 'text', sources: [], truncated: false }],
+      ['paperAbstract:save', { documentId: id, content: 'text', sources: [], truncated: false }, { sourceHash: 'h', payload: '{}' }],
     ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow('仅 PDF 支持摘要')
     for (const [channel, ...args] of [
       ['highlight:listByDocument', id], ['highlight:create', highlight(id)],
@@ -406,6 +409,37 @@ describe('PDF-only intelligence boundary', () => {
         expect(direct.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get(), table).toEqual({ n: 0 })
       }
     } finally { direct.close() }
+  })
+
+  it('publishes the two PDF reports together and binds asset reads to the requested PDF', async () => {
+    initDb()
+    registerIpc()
+    clearAll()
+    const documentId = seed('pdf')
+    const other = seed('pdf', 'second-paper')
+    const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0ioAAAAASUVORK5CYII='
+    const assetId = await invoke('documentSummary:saveAsset', 'paper', documentId, png)
+    expect(await invoke('documentSummary:readAsset', assetId, documentId)).toBe(png)
+    expect(await invoke('documentSummary:readAsset', assetId, other)).toBeNull()
+    expect(await invoke('documentSummary:readAsset', assetId)).toBe(png)
+    const sourceHash = 'b'.repeat(64)
+    const content = `![图 1](asset:${assetId})`
+    const report = { documentId, content, sources: [], truncated: true }
+    const pageId = await invoke('documentSummary:saveAsset', 'paper', documentId, 'data:image/jpeg;base64,/9j/')
+    const parserKey = MULTIMODAL_PDF_PARSER_KEY
+    const objects = [{ id: 'F1', kind: 'figure', page: 0, availability: 'inline', reasons: [],
+      box: { x: 0.1, y: 0.1, width: 0.5, height: 0.4 } }]
+    const catalogHash = createHash('sha256').update(JSON.stringify([sourceHash, parserKey, objects])).digest('hex')
+    const native = { sourceHash, payload: JSON.stringify({
+      content, truncated: true, sourceHash, catalogHash, parserKey, objectAssets: [{ id: 'F1', assetId }],
+    }) }
+    await invoke('documentSummary:save', { kind: 'paper', sourceId: documentId, slot: 'materials', sourceHash,
+      payload: JSON.stringify({ parserKey, objects, pages: [{ page: 0, text: '', assetId: pageId }], warnings: [] }) })
+    expect(await invoke('paperAbstract:save', report, native)).toMatchObject(report)
+    expect(await invoke('documentSummary:get', 'paper', documentId, 'report')).toMatchObject(native)
+    await expect(invoke('paperAbstract:save', { ...report, content: 'inconsistent' }, native)).rejects.toThrow('不一致')
+    expect(await invoke('paperAbstract:get', documentId)).toMatchObject(report)
+    expect(await invoke('paperAbstract:save', { ...report, documentId: other, content: 'legacy' })).toMatchObject({ content: 'legacy' })
   })
 
   it('keeps PDF intelligence working and refuses to move a conversation or highlight onto a non-PDF document', async () => {

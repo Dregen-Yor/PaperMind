@@ -1,3 +1,4 @@
+import { MULTIMODAL_PDF_PARSER_KEY } from '../utils/multimodalPdfSummary'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
@@ -77,7 +78,8 @@ async function openPanel() {
     MarkdownContent: { props: ['content'], template: '<div class="rendered-report">{{ content }}</div>' },
   } } })
   await flushPromises()
-  async function start() {
+  async function start(mode: 'quick' | 'full' = 'full') {
+    if (mode === 'full') await wrapper!.get('input[value="full"]').setValue()
     await wrapper!.get('button').trigger('click')
     const task = generate.mock.results.at(-1)!.value as Promise<PaperAbstractReport>
     tasks.push(task)
@@ -92,6 +94,28 @@ async function openPanel() {
 }
 
 describe('paper summary survives feature navigation', () => {
+  it('keeps the quick selection and the completed short overview across navigation', async () => {
+    const { start, navigate } = await openPanel()
+    const { task } = await start('quick')
+    await navigate('/other')
+    await navigate('/paper/paper')
+    expect(wrapper!.get<HTMLInputElement>('input[value="quick"]').element.checked).toBe(true)
+    expect(wrapper!.get('input[value="full"]').attributes('disabled')).toBeDefined()
+    expect(wrapper!.get('.abstract-progress').text()).toContain('停止')
+    expect(wrapper!.find('.abstract-disclosure').exists()).toBe(false)
+    requests[0].resolve(response(JSON.stringify({
+      overview: '速览正文', motivation: '难点', methodTitle: '方法', approach: '方法说明',
+      evidenceTitle: '验证', setup: '实验条件', evidence: '证据说明', takeawayTitle: '结论', takeaway: '结论边界',
+    })))
+    await task
+    await flushPromises()
+    expect(wrapper!.get('.rendered-report').text()).toContain('速览正文')
+    expect(wrapper!.get('.rendered-report').text()).toContain('结论边界')
+    expect(wrapper!.get('.abstract-document-header').text()).toContain('速览')
+    expect(reports.get('paper')?.truncated).toBe(false)
+    expect(global.fetch).toHaveBeenCalledTimes(1)
+  })
+
   it('reattaches progress and the saved result when returning before completion without starting a second job', async () => {
     const { store, start, navigate } = await openPanel()
     const { task } = await start()
@@ -99,7 +123,7 @@ describe('paper summary survives feature navigation', () => {
     await navigate('/paper/paper')
     expect(wrapper!.get('.abstract-progress').text()).toContain('正在由多模态模型生成摘要')
     expect(wrapper!.get('button').attributes('disabled')).toBeDefined()
-    const joined = store.generatePaperAbstract('paper', true)
+    const joined = store.generatePaperAbstract('paper', true, 'full')
     requests[0].resolve(response('Background report'))
     await Promise.all([task, joined])
     await flushPromises()
@@ -214,9 +238,14 @@ describe('paper summary survives feature navigation', () => {
     // Settle before assertions so a failing test cannot leave the job pending.
     const wasBusy = wrapper!.get('button').attributes('disabled') !== undefined
     const showedProgress = wrapper!.find('.abstract-progress').exists()
+    const allowedStop = wrapper!.text().includes('停止')
+    const chat = useChatStore()
+    chat.stopPaperAbstract('paper')
     finishSave(report('Saved report'))
     await task
     await flushPromises()
+    expect(allowedStop).toBe(false)
+    expect(chat.paperAbstractStates.paper.error).toBe('')
     expect(wasBusy).toBe(true)
     expect(showedProgress).toBe(true)
     expect(wrapper!.get('.rendered-report').text()).toContain('Saved report')
@@ -224,6 +253,11 @@ describe('paper summary survives feature navigation', () => {
 
   it('continues a partial report in the background and removes the continuation action after completion', async () => {
     reports.set('paper', report('Beginning', true))
+    db().documentSummary.get.mockImplementation(async (_kind: string, _id: string, slot: string) => slot === 'report'
+      ? { sourceHash: 'visual-test-hash', payload: JSON.stringify({
+        sourceHash: 'visual-test-hash', catalogHash: 'visual-test-hash', parserKey: MULTIMODAL_PDF_PARSER_KEY,
+        content: 'Beginning', modelContent: 'Beginning', truncated: true,
+      }) } : null)
     const { start, navigate } = await openPanel()
     const { task } = await start()
     await navigate('/other')

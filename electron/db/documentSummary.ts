@@ -1,12 +1,28 @@
 import type Database from 'better-sqlite3'
 import { createHash } from 'node:crypto'
-import type { DocumentSummaryRecord, DocumentSummaryWrite, SummaryRecordSlot, SummarySourceKind } from '../../src/types/documentSummary'
+import type { DocumentSummaryRecord, DocumentSummaryWrite, NativeSummaryWrite, SummaryRecordSlot, SummarySourceKind } from '../../src/types/documentSummary'
+import type { PaperAbstractReport } from '../../src/utils/paperAbstract'
+import { findSummaryImages } from '../../src/utils/markdownAssets'
+import { catalogIdentity, MAX_CROPPED_SUMMARY_BYTES, MAX_CROPPED_SUMMARY_IMAGES, validMaterials } from '../../src/utils/pdfSummaryCatalog'
+import { createPaperAbstractRepository } from './paperAbstract'
 
 const MAX_PAYLOAD_BYTES = 96 * 1024 * 1024
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024
 const idPattern = /^[a-f0-9]{64}$/
 const kinds = ['paper', 'web']
 const slots = ['materials', 'report', 'task']
+
+// Parse actual Markdown images. A code sample containing an asset ID is not a reference.
+function reportAssets(content: string, strict = false) {
+  const ids = new Set<string>()
+  if (!content.includes('!')) return ids
+  for (const image of findSummaryImages(content)) {
+    const match = /^asset:([a-f0-9]{64})$/.exec(image.destination ?? '')
+    if (match) ids.add(match[1])
+    else if (strict) throw new Error('论文摘要图片引用无效')
+  }
+  return ids
+}
 
 function source(kind: unknown, sourceId: unknown): asserts kind is SummarySourceKind {
   if (!kinds.includes(String(kind)) || typeof sourceId !== 'string' || !sourceId || sourceId.length > 200) {
@@ -86,7 +102,7 @@ export function validateDocumentSummaryBackup(value: unknown, documentIds?: Set<
       for (const [key, child] of Object.entries(value)) {
         if (key === 'assetId' && typeof child === 'string') checkAsset(child)
         else if (key === 'content' && typeof child === 'string') {
-          for (const match of child.matchAll(/asset:([a-f0-9]{64})/g)) checkAsset(match[1])
+          for (const id of reportAssets(child)) checkAsset(id)
         } else if (child && typeof child === 'object') pending.push(child)
       }
     }
@@ -132,12 +148,58 @@ export function createDocumentSummaryRepository(db: Database.Database) {
       VALUES (?,?,?,?,?,?)`).run(id, storedKind(kind), sourceId, mime, bytes, sourceId)
     return id
   }
-  const readAsset = (id: string): string | null => {
+  const readAsset = (id: string, sourceId?: string): string | null => {
     if (typeof id !== 'string' || !idPattern.test(id)) return null
-    const row = db.prepare('SELECT mime,bytes FROM document_summary_assets WHERE id=?').get(id) as { mime: string; bytes: Buffer } | undefined
+    if (sourceId !== undefined) source('paper', sourceId)
+    const row = db.prepare(`SELECT mime,bytes FROM document_summary_assets
+      WHERE id=? AND (? IS NULL OR document_id=?)`).get(id, sourceId ?? null, sourceId ?? null) as { mime: string; bytes: Buffer } | undefined
     if (!row || row.bytes.length > MAX_IMAGE_BYTES) return null
     return `data:${row.mime};base64,${row.bytes.toString('base64')}`
   }
+  // The materials key is the hash of the Base64 source, unlike documents.source_hash
+  // which hashes raw bytes. Check the same version the renderer actually analyzed.
+  const publish = db.transaction((report: Omit<PaperAbstractReport, 'updatedAt'>, native: NativeSummaryWrite) => {
+    const sourceId = report.documentId
+    const sourceHash = native?.sourceHash
+    const row = get('paper', sourceId, 'materials')
+    if (typeof sourceHash !== 'string' || !idPattern.test(sourceHash) || row?.sourceHash !== sourceHash) {
+      throw new Error('论文摘要材料版本不一致')
+    }
+    const saved = createPaperAbstractRepository(db).save(report)
+    save({ kind: 'paper', sourceId, slot: 'report', sourceHash, payload: native.payload })
+    const parsed = JSON.parse(native.payload)
+    if (parsed.sourceHash !== sourceHash || parsed.content !== report.content || parsed.truncated !== report.truncated) {
+      throw new Error('论文摘要与解析报告不一致')
+    }
+    const materials: unknown = JSON.parse(row.payload)
+    if (!validMaterials(materials) || parsed.parserKey !== materials.parserKey
+      || createHash('sha256').update(catalogIdentity(sourceHash, materials)).digest('hex') !== parsed.catalogHash) {
+      throw new Error('论文摘要图表目录不一致')
+    }
+    const assets = parsed.objectAssets
+    if (!Array.isArray(assets) || assets.length > MAX_CROPPED_SUMMARY_IMAGES) throw new Error('论文摘要素材列表无效')
+    const pageIds = new Set(materials.pages.map(page => page.assetId))
+    const allowed = new Set(materials.objects.filter(entry => entry.availability === 'inline').map(entry => entry.id))
+    const referenced = reportAssets(report.content, true)
+    const verified = new Set<string>()
+    const owned = db.prepare('SELECT length(bytes) AS size FROM document_summary_assets WHERE id=? AND document_id=?')
+    let bytes = 0
+    for (const item of assets) {
+      if (!allowed.delete(item?.id) || pageIds.has(item.assetId)
+        || !referenced.has(item.assetId)) throw new Error('论文摘要素材引用不一致')
+      if (verified.has(item.assetId)) continue
+      const row = owned.get(item.assetId, sourceId) as { size: number } | undefined
+      if (!row) throw new Error('论文摘要素材不属于当前文档')
+      bytes += row.size
+      if (bytes > MAX_CROPPED_SUMMARY_BYTES) throw new Error('论文摘要素材超过限制')
+      verified.add(item.assetId)
+    }
+    if (verified.size !== referenced.size) throw new Error('论文摘要素材引用不一致')
+    save({ kind: 'paper', sourceId, slot: 'task', sourceHash, payload: JSON.stringify({
+      phase: 'completed', model: typeof parsed.model === 'string' ? parsed.model : undefined,
+    }) })
+    return saved
+  })
   const exportBackup = (): DocumentSummaryBackup => ({
     records: (db.prepare(`SELECT kind,source_id AS sourceId,slot,source_hash AS sourceHash,payload,updated_at AS updatedAt
       FROM document_summary_records`).all() as DocumentSummaryRecord[]).map(row => ({ ...row, kind: publicKind(row.kind) })),
@@ -157,5 +219,5 @@ export function createDocumentSummaryRepository(db: Database.Database) {
       }
     })()
   }
-  return { get, save, saveAsset, readAsset, exportBackup, importBackup }
+  return { get, save, saveAsset, readAsset, publish, exportBackup, importBackup }
 }

@@ -22,8 +22,13 @@
 | [导入与资源](./data-flow.md#原生导入与补回) | 按源文件、DOCX 包结构和 Markdown 图片分别限额。调整预算需更新对应边界测试 |
 | [SAG2](../../src/utils/sag2/retrieve.ts) | 默认最多 2 跳，每批最多 12 段候选，每篇保留至多 8 段。JEV 首跳至多 4 段 |
 | [System One](../../src/utils/sag2/systemOneDecision.ts) | 单次 POST 限 30 秒，请求 48 KiB、响应 64 KiB，拒绝重定向，无自动重试。`noul` 相关性阈值 0.60，充分性阈值 0.85 |
-| [PDF 材料](../../src/utils/visualSummaryPdf.ts) | 最多 120 页，JPEG 长边目标 1,280 像素，质量参数 0.85，页图合计 48 MiB。生成后本地裁剪至多 60 张、合计 24 MiB |
-| [摘要请求](../../src/utils/parsedSummary.ts) | 文本含上下文最多 2 MiB，图片最多 120 张、解码后单张 12 MiB、合计 48 MiB。超限停止发送，生成时限 15 分钟 |
+| [PDF 阅读材料](../../src/utils/visualSummaryPdf.ts) | 最多 120 页。上下文页图 JPEG 长边目标 1,280 像素，质量参数 0.85，页图合计 48 MiB。超过页数或页图预算时停止生成 |
+| [PDF 版面提取](../../src/utils/pdfLayout.ts) | 每页最多 4,000 个文本片段、2,000 条图形线索、100,000 个绘制操作、1,024 个结构节点。全篇最多 120,000 个布局元素。超限时记录警告，限制布局分析，保留逐页全文和上下文页图 |
+| [PDF 对象分析](../../src/utils/pdfFigures.ts) | 每页至多 48 个候选对象。图注超过该上限时跳过该页对象分组，保留阅读材料 |
+| PDF 速览 | 最多 2 张图、1 张表。每个入选图表最多关联 1 条公式，合计最多 2 条。缺少文字的扫描件最多提供 3 张整页图片。仅在使用 DeepSeek 官方 `deepseek-flash` 生成速览时关闭思考模式 |
+| [摘要请求](../../src/utils/parsedSummary.ts) | 文本含提示词、图表目录和续写上下文最多 2 MiB，图片最多 120 张、解码后单张 12 MiB、合计 48 MiB。超限停止发送，生成时限 15 分钟 |
+| [PDF 插图](../../src/utils/pdfSummaryReferences.ts) | 每份报告最多 60 个插图对象，单张 12 MiB、合计 24 MiB。按原 PDF 局部渲染，长边目标 1,920 像素，等效页面长边封顶 8,192 像素，JPEG 质量参数 0.94。无法生成或超限的插图保留可核实的来源链接 |
+| [论文摘要存储](../../electron/db/documentSummary.ts) | 材料、任务和解析报告分别存储，每条 JSON 负载至多 96 MiB。保存素材时核对格式、文件签名和大小 |
 | [实时来源](../../electron/liveWebSource.ts) | 稳定性检查限 8 秒，顶层 HTML 最多 8 MiB。网页摘要解析另限 200,000 个节点、深度 512 |
 | [网页摘要图片](../../electron/webSummaryCapture.ts) | 材料采集限 30 秒。PNG、JPEG、WebP 每张最多 16,000,000 像素和 12 MiB，去重后至多 120 张、共 48 MiB。[临时任务](../../electron/webSummaryTasks.ts) 默认 16 分钟过期 |
 

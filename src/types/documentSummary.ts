@@ -16,9 +16,12 @@ export interface DocumentSummaryRecord extends DocumentSummaryWrite {
   updatedAt: number
 }
 
+/** Source and native report data published with the human-readable PDF abstract. */
+export type NativeSummaryWrite = Pick<DocumentSummaryWrite, 'sourceHash' | 'payload'>
+
 export interface DocumentSummaryApi {
   get: (kind: SummarySourceKind, sourceId: string, slot: SummaryRecordSlot) => Promise<DocumentSummaryRecord | null>
   save: (record: DocumentSummaryWrite) => Promise<DocumentSummaryRecord>
   saveAsset: (kind: SummarySourceKind, sourceId: string, data: string) => Promise<string>
-  readAsset: (id: string) => Promise<string | null>
+  readAsset: (id: string, sourceId?: string) => Promise<string | null>
 }

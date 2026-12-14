@@ -24,6 +24,8 @@
     "icons:generate": "node scripts/generate-icons.mjs",
     "icons:check": "node scripts/check-icons.mjs",
     "bench": "tsx bench/src/cli.ts",
+    "bench:pdf": "tsx bench/src/pdfAnalysisCli.ts",
+    "bench:pdf-speed": "tsx bench/src/pdfSummarySpeedCli.ts",
     "bench:product": "tsx bench/src/productCli.ts",
     "bench:trees": "tsx bench/src/treeInspectCli.ts",
     "verify:toolchain": "node scripts/verify-toolchain.mjs",
@@ -45,6 +47,8 @@
     "pretest:watch": "npm run verify:toolchain",
     "pretest:ui": "npm run verify:toolchain",
     "prebench": "npm run verify:toolchain",
+    "prebench:pdf": "npm run verify:toolchain",
+    "prebench:pdf-speed": "npm run verify:toolchain",
     "prebench:product": "npm run verify:toolchain",
     "prebench:trees": "npm run verify:toolchain"
   },

@@ -1,5 +1,7 @@
 // @vitest-environment node
 import Database from 'better-sqlite3'
+import { createHash } from 'node:crypto'
+import { MULTIMODAL_PDF_PARSER_KEY } from '../utils/pdfSummaryCatalog'
 import { describe, expect, it } from 'vitest'
 import { DOCUMENT_SCHEMA } from '../../electron/db/schema'
 import { createDocumentSummaryRepository, validateDocumentSummaryBackup } from '../../electron/db/documentSummary'
@@ -66,5 +68,85 @@ describe('PDF document summary persistence', () => {
       expect(() => target.importBackup(corrupted)).toThrow()
       expect(target.readAsset(id)).toBe(png)
     } finally { db.close(); restored.close() }
+  })
+})
+
+describe('structured PDF publication', () => {
+  const sourceHash = 'b'.repeat(64)
+  const row = { sourceId: 'p', kind: 'paper' as const, sourceHash }
+  const report = { documentId: 'p', content: 'text', sources: [], truncated: false }
+  const parserKey = MULTIMODAL_PDF_PARSER_KEY
+  const figure = { id: 'F1', kind: 'figure', page: 0,
+    box: { x: 0.1, y: 0.1, width: 0.3, height: 0.2 }, availability: 'inline', reasons: [] }
+  const objects = [figure, { ...figure, id: 'F2', availability: 'location-only' }]
+  const catalogHash = createHash('sha256').update(JSON.stringify([sourceHash, parserKey, objects])).digest('hex')
+  function saveMaterials(repo: ReturnType<typeof createDocumentSummaryRepository>) {
+    const pageId = repo.saveAsset('paper', 'p', png)
+    repo.save({ ...row, slot: 'materials', payload: JSON.stringify({
+      parserKey, objects, warnings: [], pages: [{ page: 0, text: 'full text', assetId: pageId }],
+    }) })
+    return pageId
+  }
+  function native(content: string, changes: object = {}) {
+    return { sourceHash, payload: JSON.stringify({ sourceHash, parserKey, catalogHash, content, truncated: false, objectAssets: [], ...changes }) }
+  }
+
+  it('rolls back both reports and the task even on a final SQLite write failure', () => {
+    const db = setup()
+    try {
+      const repo = createDocumentSummaryRepository(db)
+      saveMaterials(repo)
+      repo.publish(report, native('text'))
+      expect(JSON.parse(repo.get('paper', 'p', 'task')!.payload)).toEqual({ phase: 'completed' })
+      db.exec(`CREATE TRIGGER fail_publication BEFORE UPDATE ON document_summary_records
+        WHEN NEW.slot='task' BEGIN SELECT RAISE(ABORT, 'write failed'); END`)
+      expect(() => repo.publish({ ...report, content: 'updated' }, native('updated'))).toThrow('write failed')
+      expect(repo.get('paper', 'p', 'report')).toMatchObject(native('text'))
+      expect(db.prepare('SELECT content FROM document_abstracts').get()).toEqual({ content: 'text' })
+    } finally { db.close() }
+  })
+
+  it('rejects stale, inconsistent and foreign reports without treating Markdown code as a real reference', () => {
+    const db = setup()
+    try {
+      const repo = createDocumentSummaryRepository(db)
+      db.prepare("INSERT INTO documents(id,knowledge_base_id,source_name,source_hash,added_at,type,source_size,updated_at) VALUES (?,?,?,?,?,'pdf',0,0)")
+        .run('other', 'kb', 'q.pdf', 'f'.repeat(64), 0)
+      const assetId = repo.saveAsset('paper', 'other', png)
+      const content = '![other](asset:' + assetId + ')'
+      const objectAssets = [{ id: 'F1', assetId }]
+      expect(() => repo.publish(report, native('text'))).toThrow('版本')
+      saveMaterials(repo)
+      for (const changes of [{ sourceHash: 'a'.repeat(64) }, { truncated: true }, { content: 'unexpected' }]) {
+        expect(() => repo.publish(report, native('text', changes))).toThrow('不一致')
+      }
+      expect(() => repo.publish({ ...report, content }, native(content, { objectAssets }))).toThrow('不属于')
+      expect(() => repo.publish({ ...report, content }, native(content))).toThrow('引用不一致')
+      expect(repo.get('paper', 'p', 'report')).toBeNull()
+      const code = '`' + content + '`'
+      expect(repo.publish({ ...report, content: code }, native(code)).content).toBe(code)
+      expect(() => validateDocumentSummaryBackup(repo.exportBackup())).not.toThrow()
+    } finally { db.close() }
+  })
+
+  it('checks catalog identity and excludes full pages and location-only entries from inline reports', () => {
+    const db = setup()
+    try {
+      const repo = createDocumentSummaryRepository(db)
+      const pageId = saveMaterials(repo)
+      const imageId = repo.saveAsset('paper', 'p', 'data:image/jpeg;base64,/9j/')
+      function publish(id: string, assetId: string, hash = catalogHash) {
+        const content = `![Figure](asset:${assetId})`
+        return repo.publish({ ...report, content }, native(content, {
+          parserKey, catalogHash: hash, objectAssets: [{ id, assetId }],
+        }))
+      }
+      expect(() => publish('F1', pageId)).toThrow('素材')
+      expect(() => publish('F2', imageId)).toThrow('素材')
+      expect(() => publish('F3', imageId)).toThrow('素材')
+      expect(() => publish('F1', imageId, 'd'.repeat(64))).toThrow('目录')
+      expect(() => repo.publish(report, native('text', { parserKey: 'old' }))).toThrow('目录')
+      expect(publish('F1', imageId).content).toContain(imageId)
+    } finally { db.close() }
   })
 })

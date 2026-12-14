@@ -18,8 +18,8 @@ import { compactSourceLinks, dedupeSourceRefs, type SourceRef } from '../utils/s
 import { isLegacyAbstractContext, LEGACY_ABSTRACT_NOTICE, paperQaContext, replayDocumentIds } from '../utils/chatContext'
 import type { ChatRunStatus } from '../types/chatRun'
 import type { Message, Conversation } from '../types/chat'
-import type { PaperAbstractReport, PaperAbstractState } from '../utils/paperAbstract'
-import { parsedSummaryProfileError, summaryModelLabel } from '../utils/parsedSummary'
+import type { PaperAbstractReport, PaperAbstractState, PaperSummaryMode } from '../utils/paperAbstract'
+import { parsedSummaryProfileError } from '../utils/parsedSummary'
 import { useVisualSummaryStore } from './visualSummary'
 import { hashVisualSource } from '../utils/visualSummary'
 
@@ -830,24 +830,26 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  async function verifyPaperAbstractCache(saved: PaperAbstractReport): Promise<PaperAbstractReport | null> {
+  async function verifyPaperAbstractCache(saved: PaperAbstractReport, mode: PaperSummaryMode): Promise<PaperAbstractReport | null> {
     const { documentId } = saved
     const native = await window.db.documentSummary.get('paper', documentId, 'report')
     // Historical Docling reports have no native version record and remain readable.
-    if (!native) return saved
+    if (!native) return saved.truncated || mode !== 'full' ? null : saved
     const file = await window.db.document.readPdfSource(documentId)
     if (!file || await hashVisualSource(file) !== native.sourceHash) return null
     try {
       const report = JSON.parse(native.payload)
-      return typeof report.content === 'string' && typeof report.truncated === 'boolean'
-        ? { ...saved, content: report.content, truncated: report.truncated } : null
+      if ((report.mode ?? 'full') !== mode) return null
+      // Never substitute a different (possibly partial) report for the one the reader saw.
+      return report.content === saved.content && report.truncated === saved.truncated ? saved : null
     } catch { return null }
   }
 
   // ---------- Standalone Paper Summary ----------
 
-  async function generatePaperAbstract(documentId: string, force = false): Promise<PaperAbstractReport> {
+  async function generatePaperAbstract(documentId: string, force = false, mode: PaperSummaryMode = 'full'): Promise<PaperAbstractReport> {
     const ongoing = paperAbstractJobs.get(documentId)
+    if (ongoing && paperAbstractStates.value[documentId]?.mode !== mode) throw new Error('请先停止正在生成的摘要')
     if (ongoing) return ongoing
     const profile = snapshotLlmProfile(chatProfile.value)
     const controller = new AbortController()
@@ -856,7 +858,7 @@ export const useChatStore = defineStore('chat', () => {
     const progressKey = `paper-abstract:${documentId}`
     paperAbstractStates.value[documentId] = {
       generating: true,
-      target: summaryModelLabel(profile),
+      mode,
       report: paperAbstractStates.value[documentId]?.report ?? null,
       error: '',
     }
@@ -870,29 +872,26 @@ export const useChatStore = defineStore('chat', () => {
         const profileError = parsedSummaryProfileError(profile)
         // 完整缓存可离线阅读。重新生成或续写时先检查模型，避免无效请求读取 PDF。
         let previous = ''
-        if (saved && !force && (!saved.truncated || !profileError)) {
-          const cached = await awaitOrCancel(verifyPaperAbstractCache(saved), signal)
+        if (saved && !force && (!saved.truncated || (mode === 'full' && !profileError))) {
+          const cached = await awaitOrCancel(verifyPaperAbstractCache(saved, mode), signal)
           throwIfCancelled(signal)
-          state.report = cached
+          if (!cached && saved.truncated) {
+            state.regenerationRequired = true
+            throw new Error('原文或摘要版本已变化，请重新生成摘要')
+          }
           if (cached && !cached.truncated) return cached
           previous = cached?.content ?? ''
         }
         if (profileError) throw new Error(profileError)
         const title = paper.title || documentId
         abstractProgress.value[progressKey] = '准备正文、图表与公式'
-        const visual = await awaitOrCancel(useVisualSummaryStore().generatePaper(documentId, profile, force, previous), signal)
-        throwIfCancelled(signal)
         const sources = [...new Map([...(previous ? saved?.sources ?? [] : []), { label: title, documentId }]
           .map(source => [`${source.documentId}:${source.startPage}:${source.label}`, source])).values()]
-        const report = await awaitOrCancel(window.db.paperAbstract.save({
-          documentId,
-          content: visual.content,
-          sources,
-          truncated: visual.truncated,
-        }), signal)
+        const visual = await awaitOrCancel(useVisualSummaryStore().generatePaper(documentId, profile, force, previous, sources, mode), signal)
         throwIfCancelled(signal)
-        state.report = report
-        return report
+        if (!visual.paper) throw new Error('摘要未能保存，请重试')
+        state.report = visual.paper
+        return visual.paper
       } catch (cause) {
         state.error = cause instanceof Error ? cause.message : '摘要生成失败，请重试'
         throw cause
@@ -909,6 +908,8 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function stopPaperAbstract(documentId: string) {
+    // Once publication starts, SQLite owns the outcome. Don't report a cancellation after a commit.
+    if (useVisualSummaryStore().states['paper:' + documentId]?.publishing) return
     paperAbstractControllers.get(documentId)?.abort()
     useVisualSummaryStore().cancel('paper', documentId)
     const state = paperAbstractStates.value[documentId]

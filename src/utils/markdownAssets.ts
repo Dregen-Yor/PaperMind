@@ -9,6 +9,7 @@ interface SummaryImage {
   end: number
   destination: string | null
   description: string
+  link?: boolean
 }
 
 function getRule<T>(ruler: Ruler<T>, name: string): T {
@@ -104,7 +105,7 @@ function imageDescription(tokens: Token[]): string {
 }
 
 /** Locate rendered image references without touching literal Markdown. */
-export function findSummaryImages(content: string): SummaryImage[] {
+export function findSummaryImages(content: string, includePaperLinks = false): SummaryImage[] {
   const source = normalizeSource(content)
   const parser = createMarkdownParser()
   const maps = new WeakMap<Token, number[]>()
@@ -154,6 +155,26 @@ export function findSummaryImages(content: string): SummaryImage[] {
     const first = activePositions[start], last = activePositions[end - 1]
     if (first === undefined || last === undefined) throw new Error('无法定位摘要图片引用')
     images.push({ start: source.positions[first], end: source.positions[last + 1], destination, description })
+  }
+  for (const name of includePaperLinks ? ['link', 'autolink'] : []) {
+    const linkRule = getRule(parser.inline.ruler, name)
+    parser.inline.ruler.at(name, (state, silent) => {
+      // markdown-it flushes preceding prose into a text token before link_open.
+      const start = state.pos, first = state.tokens.length + (state.pending ? 1 : 0)
+      const imageCount = images.length
+      const matched = linkRule(state, silent)
+      if (matched && !silent && depth === 1) {
+        const href = state.tokens[first]?.attrGet('href') ?? ''
+        if (/^(?:figure|formula|table|paper-source|crop|asset):/i.test(href)) {
+          // Reject nested image/link constructions as one unit, without overlapping edits.
+          const nested = images.length > imageCount
+          images.length = imageCount
+          collect(start, state.pos, nested || name === 'autolink' ? null : href, imageDescription(state.tokens.slice(first + 1, -1)))
+          images.at(-1)!.link = true
+        }
+      }
+      return matched
+    })
   }
   const imageRule = getRule(parser.inline.ruler, 'image')
   parser.inline.ruler.at('image', (state, silent) => {

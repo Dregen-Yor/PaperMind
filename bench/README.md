@@ -2,6 +2,64 @@
 
 本目录用于复现实验。`npm run bench:product` 保留历史 E-k5 检索与 Docling 摘要流程，`npm run bench` 提供基线和消融对照。桌面端已采用 SAG2、可选 JEV 与本地准备的多模态 PDF 摘要。两套评测都不能代表当前桌面端的效果，产品验收见[功能验收](../docs/testing/acceptance.md)。
 
+## 学术 PDF 解析与裁剪回放
+
+`bench:pdf` 使用本机 PDF.js 和桌面端同一套 [基础提取](../src/utils/pdfLayout.ts) 与 [语义分组](../src/utils/pdfStructure.ts) 函数，无需模型、凭据、网络或用户数据库。输入为一份 PDF，默认输出不含页图和原文的 JSON。以下是独立的运行示例。
+
+```bash
+npm run bench:pdf -- --smoke
+npm run bench:pdf -- --pdf paper.pdf
+npm run bench:pdf -- --pdf paper.pdf --labels labels.json --html overlay.html --out report.json
+```
+
+- `--smoke` 在内存生成包含双子图、共享图例、正文、图注和无图负例页的测试文档，结果标记 `synthetic: true`。不能据此推算真实论文效果。
+- `--html` 输出可离线查看的叠加图。勾选文字、位图、路径、原始框、旧版结果、标注和语义对象可切换相应图层。**文件包含所有页面图像，按私有原文管理**。`--out` 和 `--html` 只写新文件，不将结果加入版本控制。
+- `--labels` 只对已标注页面计分。先无标注运行，取报告中的 `sourceSha256`（原始 PDF 字节哈希）。按以下格式填写全部应当独立内嵌的对象，无图负例页填空数组。内部页序从 0 开始。框相对旋转后的可见页归一化，左上为原点。可选 `keep` 和 `avoid` 分别标注必须完整保留和必须排除的区域。未提供 `keep` 时要求完整保留目标框。可选 `crop` 是同一目标的历史模型输出，按千分坐标填整数数组 `[x1,y1,x2,y2]`，直接引用整页时填 `"page"`。
+
+```json
+{
+  "sourceSha256": "替换为实际的 64 位哈希",
+  "pages": [
+    {"page": 0, "targets": [{
+      "kind": "figure",
+      "box": {"x": 0.08, "y": 0.142, "width": 0.38, "height": 0.156},
+      "keep": [{"x": 0.13, "y": 0.284, "width": 0.25, "height": 0.008}],
+      "avoid": [{"x": 0.08, "y": 0.307, "width": 0.36, "height": 0.015}],
+      "crop": [80, 142, 460, 298]
+    }]},
+    {"page": 1, "targets": []}
+  ]
+}
+```
+
+**E0** 对有 `crop` 的目标回放固定外扩 2% 与坏框回退整页的四种组合。直接引用整页或回退整页都不计成功。**E1** 在标注页对同类（`figure`、`table`、`formula`）可内嵌候选和目标按 IoU 降序一一匹配，最低 IoU 0.5。重复预测影响精确率，漏检和仅定位影响召回率。两轮的 `passed` 都要求 IoU 达标、覆盖必留区域且不侵入禁区。E1 的 `polluted` 和 `incomplete` 只统计已匹配对象，`cleanRecall` 分母为全部指定目标。空分母返回 `null`。没有标注时 `metrics` 为 `null`。
+
+报告给出来源与标注哈希、PDF.js 版本、几何对象、提取和分组耗时、进程峰值 RSS。回放仅检查边界，不包含模型选图、图文一致性、裁剪编码失败、生成预算回退或 Electron 的显示和跳转。请在相同文档、标注和运行环境下比较结果。
+
+## 论文摘要速度与引用对照
+
+`bench:pdf-speed` 默认只在本地解析 PDF 并规划请求。三种模式都先用桌面端的解析流程生成页图、正文和对象目录，均不读取应用数据库或已保存的摘要。
+
+```bash
+npm run --silent bench:pdf-speed -- --pdf paper.pdf --title '论文原题' --mode baseline
+npm run --silent bench:pdf-speed -- --pdf paper.pdf --title '论文原题' --mode parallel
+npm run --silent bench:pdf-speed -- --pdf paper.pdf --title '论文原题' --mode quick
+```
+
+显式追加 `--live` 才会使用环境变量 `BENCH_LLM_API_KEY` 向 DeepSeek 官方接口发送论文标题和下列模式所用的材料，按实际请求计费。仅使用允许发送的文档。固定模型为 `deepseek-flash`，温度 0.7，无自定义系统提示词，省略输出上限。
+
+- `baseline` 使用桌面端的单次全文摘要请求，发送全部正文、页图和对象目录。
+- `parallel` 是独立实验，要求 1 至 6 个图表且目录无不可用对象。开头与结论各读全文，每个图表单独分配相关页，公式按位置分配给最近的图，缺图时分配给表。共 3 至 8 个并发请求，关闭思考，按目录顺序组合并由程序插入图表。正文和页图有重复输入。某节失败或截断会取消其余请求，已发出的请求仍可能计费。
+- `quick` 使用桌面端的速览流程，关闭思考。一次请求发送正文节选、所选对象信息和局部裁剪，最多选两张图、一张表和两条关联公式。没有合适图表时仅发送节选。图表和节选均不可用时，发送扫描件的首页、中间页和末页并去重。发布时复用同一份裁剪。速览侧重核心发现，篇幅和证据覆盖范围与全文摘要不同。
+
+默认只输出指标。`--out NEW.json` 只写新文件，在线模式还会保存含本地素材引用的摘要 Markdown，不含图片字节。请将报告和原文保存在版本库之外。比较时先核对 `sourceSha256` 和 `catalogHash`。离线的 `requestsSent` 为 0，不能用于估算模型速度。
+
+- `textBytes` 和 `imageBytes` 统计全部正文和页图。`plannedTextBytes` 和 `plannedImageBytes` 统计各次请求的正文和图片总量，重复使用的材料重复计数。正文按 UTF-8 计，不含额外的标题、提示词和对象描述。图片按解码后的字节数计。
+- 页码从 1 开始。`pageGroups` 仅列出每次请求使用的整页图，`textPageGroups` 按输入次序列出正文或节选的来源页。速览的不同节选可能来自同一页。
+- `quick.excerptBytes` 为节选字节数，`quick.groups` 列出所选图表及关联公式的 ID，`quick.crops` 列出各张裁剪的 ID、来源页和字节数，`quick.scanPages` 列出回退使用的整页图。速览预先裁剪的时间计入 `prepareMs`。各模式的 `unreferenced` 和 `missingInlineImages` 均相对全篇目录计算，速览会包含主动省略的对象。
+
+在线的 `totalMs` 从读取 PDF 到解析引用和生成裁剪图结束，包含 `prepareMs`、`modelMs` 和 `renderMs`，不含 Electron、数据库发布和界面渲染。并发耗时以最后完成的请求为准。对照多次完整运行和用量，记录服务端缓存命中量。核对图片哈希、来源框、遗漏或重复的引用、未嵌入的图表和 `math` 中的行内与独立算式数量。逐项回查原文中的公式含义、条件、数字和反例，引用完整性不能证明摘要等质。
+
 ## E-k5 与 Docling 历史评测
 
 无需凭据、远程服务或下载的离线检查：

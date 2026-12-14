@@ -9,7 +9,7 @@ vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({
   })),
 }))
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs'
-import { renderSummaryPdf } from '../utils/visualSummaryPdf'
+import { renderPdfRegions, renderSummaryPdf } from '../utils/visualSummaryPdf'
 
 const jpeg = 'data:image/jpeg;base64,YQ=='
 
@@ -26,7 +26,9 @@ beforeEach(() => {
     getViewport: ({ scale }: { scale: number }) => ({ width: 100 * scale, height: 200 * scale }),
     render: fake.render, cleanup: fake.cleanup, getTextContent: fake.getTextContent,
   }))
-  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as any)
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+    drawImage: vi.fn(), getImageData: () => ({ data: new Uint8ClampedArray([255, 255, 255, 255, 0, 0, 0, 255]) }),
+  } as any)
   vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue(jpeg)
 })
 afterEach(() => vi.restoreAllMocks())
@@ -72,6 +74,68 @@ describe('background original-page rendering', () => {
     await expect(renderSummaryPdf('YQ==', undefined, { includeText: true })).rejects.toThrow('48 MiB')
     expect(fake.render).toHaveBeenCalledTimes(5)
     expect(fake.cleanup).toHaveBeenCalledTimes(5)
+    expect(fake.destroy).toHaveBeenCalledOnce()
+  })
+})
+
+describe('optional layout and region rendering', () => {
+  it('retains all pages when optional recording fails', async () => {
+    fake.getTextContent.mockResolvedValue({ items: [{ str: 'still here' }] })
+    fake.render.mockImplementationOnce(() => { throw new Error('recording unavailable') })
+    const [page] = await renderSummaryPdf('YQ==', undefined, { includeText: true, includeLayout: true })
+    expect(fake.render).toHaveBeenNthCalledWith(1, expect.objectContaining({ recordImages: true, recordOperations: true }))
+    expect(fake.render).toHaveBeenNthCalledWith(2, expect.objectContaining({ recordImages: false }))
+    expect(page).toMatchObject({ text: 'still here', data: jpeg, layout: { page: 0, warnings: ['graphics-incomplete'] } })
+  })
+
+  const target = { id: 'F1', page: 0, box: { x: 0.25, y: 0.125, width: 0.5, height: 0.25 } }
+
+  it('paints the requested part of the original PDF only, once per valid object', async () => {
+    const dimensions: number[][] = []
+    vi.mocked(HTMLCanvasElement.prototype.toDataURL).mockImplementation(function (this: HTMLCanvasElement) {
+      dimensions.push([this.width, this.height])
+      return jpeg
+    })
+    const save = vi.fn()
+    await renderPdfRegions('YQ==', [target, target, { ...target, id: 'F2', page: 1 },
+      { ...target, id: 'F3', box: { ...target.box, x: 0.6 } }], save)
+    expect(fake.render).toHaveBeenCalledOnce()
+    expect(fake.render).toHaveBeenCalledWith(expect.objectContaining({ transform: [1, 0, 0, 1, -960, -960] }))
+    expect(dimensions).toEqual([[1920, 1920]])
+    expect(save).toHaveBeenCalledWith('F1', jpeg)
+    expect(fake.cleanup).toHaveBeenCalledOnce()
+    expect(fake.destroy).toHaveBeenCalledOnce()
+  })
+
+  it('skips a failed region without losing another figure on the same page', async () => {
+    fake.render.mockImplementationOnce(() => ({ promise: Promise.reject(new Error('bad image')) }))
+    const save = vi.fn()
+    await renderPdfRegions('YQ==', [target, { ...target, id: 'F2' }], save)
+    expect(save.mock.calls).toEqual([['F2', jpeg]])
+    expect(fake.cleanup).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps an empty paint out of the report without saving a blank JPEG', async () => {
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue({
+      drawImage: vi.fn(), getImageData: () => ({ data: new Uint8ClampedArray(64).fill(255) }),
+    } as any)
+    const save = vi.fn()
+    await renderPdfRegions('YQ==', [target], save)
+    expect(save).not.toHaveBeenCalled()
+    expect(HTMLCanvasElement.prototype.toDataURL).not.toHaveBeenCalled()
+  })
+
+  it('cancels the active render and releases the source', async () => {
+    const controller = new AbortController()
+    const cancel = vi.fn()
+    fake.render.mockImplementationOnce(() => ({
+      promise: Promise.resolve().then(() => controller.abort()), cancel,
+    }))
+    const save = vi.fn()
+    await expect(renderPdfRegions('YQ==', [target], save, controller.signal)).rejects.toThrow()
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(save).not.toHaveBeenCalled()
+    expect(fake.cleanup).toHaveBeenCalledOnce()
     expect(fake.destroy).toHaveBeenCalledOnce()
   })
 })

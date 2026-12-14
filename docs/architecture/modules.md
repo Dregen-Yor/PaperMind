@@ -34,11 +34,24 @@
 | `chat.ts` | 模型配置、会话运行、SAG2 检索、回答流及按文档协调论文摘要任务 |
 | `chatDrafts.ts` | 按会话隔离输入框与划选上下文 |
 | `webQaDrafts.ts` | 按入口 URL 和会话隔离草稿，含各网页的新对话草稿 |
-| `visualSummary.ts` | PDF 摘要材料准备、生成队列、报告缓存和取消 |
+| `visualSummary.ts` | PDF 摘要材料与目录准备、生成队列、引用解析、报告保存、续写和取消 |
 
 - [ragPipeline.ts](../../src/utils/ragPipeline.ts) 编排多论文检索与生成。`src/utils/sag2/` 管理索引、BM25 和证据决策。[providerStreams.ts](../../src/utils/providerStreams.ts) 校验各服务的流式结束标记。
-- [multimodalPdfSummary.ts](../../src/utils/multimodalPdfSummary.ts) 组织逐页文本、图片和裁剪。[parsedSummary.ts](../../src/utils/parsedSummary.ts) 为论文和网页构造模型输入。
+- [multimodalPdfSummary.ts](../../src/utils/multimodalPdfSummary.ts) 独立缓存逐页材料和可引用对象目录。主进程与渲染进程共用 [pdfSummaryCatalog.ts](../../src/utils/pdfSummaryCatalog.ts) 校验目录格式和版本。[parsedSummary.ts](../../src/utils/parsedSummary.ts) 为论文和网页分别构造模型输入。
 - `src/composables/` 下的 `useWebPageHistory.ts`、`useWebQa.ts`、`useWebSummary.ts` 分别协调网页身份、问答轮次与摘要历史，直接调用对应桥接接口。
+
+### PDF 摘要的两阶段解析
+
+1. [visualSummaryPdf.ts](../../src/utils/visualSummaryPdf.ts) 准备全文和整页 JPEG。[pdfLayout.ts](../../src/utils/pdfLayout.ts) 从 PDF.js 读取文字几何、位图实例、绘制操作边界和可用的原生结构，按 [ParsedDocumentV2](../../src/types/documentAnalysis.ts) 组织页面、提取版本和哈希输入类型。DOCX 和 Markdown 仅预留流式锚点接口，暂未启用摘要。
+2. [pdfStructure.ts](../../src/utils/pdfStructure.ts) 生成 `StructuredDocument`。[pdfBlocks.ts](../../src/utils/pdfBlocks.ts) 组织文本行、跨行图注和段落，判断栏位与阅读顺序。[pdfFigures.ts](../../src/utils/pdfFigures.ts) 生成图表候选，关联图注，检查与其他内容的重叠。[pdfFormulas.ts](../../src/utils/pdfFormulas.ts) 在剩余文本中先匹配编号与算式主体，再合并上下标、分式和邻近符号。
+
+两阶段解析均在本地执行。[PaperAbstractPanel.vue](../../src/components/PaperAbstractPanel.vue) 提供「图表速览」和「全文精读」两种模式，模式选择只影响下一次生成。
+
+- 速览由 [pdfQuickSelection.ts](../../src/utils/pdfQuickSelection.ts) 筛选可内嵌图表，并仅为入选图表关联公式。应用准备文字节选和局部图片，校验模型返回的 JSON 并组装摘要。
+- 精读由模型阅读完整目录、逐页文本和页图，生成带对象引用的 Markdown。仅精读可续写。
+- [pdfSummaryReferences.ts](../../src/utils/pdfSummaryReferences.ts) 核对引用并按原 PDF 区域处理插图。[markdown.ts](../../src/utils/markdown.ts) 将独立图片和紧跟的来源段落排为带图注的插图。
+
+网页摘要继续使用实时 DOM 解析的材料，PDF 问答仍走 SAG2。
 
 ## 主进程与存储
 
@@ -77,10 +90,17 @@
 
 `data:export-file` 对应 `window.db.data.exportFile`。`preview:state` 是单向事件，由 `window.preview.onState` 订阅，单独计数。
 
-`paperAbstract` 以文档 ID 存取论文摘要报告。`documentSummary` 按 `paper` 来源存取材料、任务和报告，数据库及备份中的来源类型为 `document`。摘要插图先由 `documentSummary:readAsset` 读取，`docling:readAsset` 仅兼容本地历史图片。网页图片用 `webSummary:readAsset` 核对摘要与素材 ID。
+`paperAbstract` 以文档 ID 存取论文摘要报告。`documentSummary` 按 `paper` 来源存取材料、任务和报告，数据库及备份中的来源类型为 `document`。结构化摘要复用已有 IPC 通道。
+
+- `paperAbstract:save(report, native)` 传入展示报告及解析报告。主进程校验 PDF 类型后，调用[摘要仓库](../../electron/db/documentSummary.ts)的 `publish`，在同一 SQLite 事务中保存两份报告和任务完成标记。省略第二个参数时保留原有单份报告写入路径。
+- `documentSummary:readAsset(id, sourceId)` 传入文档 ID 时检查 PDF 类型和素材归属。恢复页图缓存时提供文档 ID。仅传素材 ID 的读取方式仍兼容旧调用，`docling:readAsset` 仅用于本地历史图片。网页图片用 `webSummary:readAsset` 核对摘要与素材 ID。
 
 修改通道时，对照 [IPC 契约](../../src/types/ipcContract.ts)、[preload](../../electron/preload.ts)、[处理器](../../electron/ipc.ts)、`src/types/db.d.ts` 和 `src/types/webPreview.d.ts`。同步维护 `src/tests/setup.ts`、`src/tests/ipcContract.types.ts` 与 `src/tests/ipcContract.scenario.test.ts`。
 
 ## 评测边界
 
-[bench](../../bench/README.md) 独立于 Electron。`npm run bench:product` 保留 E-k5 与 Docling 的历史评测路径，`--smoke` 使用合成输入和固定输出。该结果不能代表当前桌面 SAG2/JEV 检索、本地多模态论文摘要或 GUI/IPC 验收。评测服务约束见[配置](./configuration.md)。
+[bench](../../bench/README.md) 独立于 Electron。`npm run bench:pdf` 复用桌面端的 PDF 基础提取和语义分组，支持离线回放历史裁剪及核对人工标注。它不调用摘要模型，无法衡量模型选图和界面回跳效果。
+
+`npm run bench:pdf-speed` 在 Node 中复用论文材料准备与引用解析，默认离线规划单请求和分节并行实验。仅显式使用 `--live` 时通过 `BENCH_LLM_API_KEY` 向 DeepSeek 发送论文材料。实验不读应用设置或历史报告，不改变桌面端生成逻辑。计时口径和质量核对见[速度与引用对照](../../bench/README.md#论文摘要速度与引用对照)。
+
+`npm run bench:product` 保留 E-k5 与 Docling 的历史评测路径，`--smoke` 使用合成输入和固定输出。该结果不能代表当前桌面 SAG2/JEV 检索、本地多模态论文摘要或 GUI/IPC 验收。评测服务约束见[配置](./configuration.md)。

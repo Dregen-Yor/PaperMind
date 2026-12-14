@@ -34,6 +34,13 @@ function compileOnly() {
   invoke('document:update', 'id', { title: 'Title', status: 'reading' })
   invoke('preview:readCurrentSource', { finalUrl: 'https://example.org/', navigationGeneration: 1, pageId: 'page-1', entryUrl: 'https://example.org' })
   invoke('webSummary:listByPage', 'page-1')
+  invoke('documentSummary:readAsset', 'asset', 'paper')
+  invoke('documentSummary:readAsset', 'asset')
+  const report = { documentId: 'paper', content: 'ok', sources: [], truncated: false }
+  invoke('paperAbstract:save', report)
+  invoke('paperAbstract:save', report, { sourceHash: 'hash', payload: '{}' })
+  // @ts-expect-error The native report always has a source version.
+  invoke('paperAbstract:save', report, { payload: '{}' })
   // @ts-expect-error Source identity is immutable through document metadata updates.
   invoke('document:update', 'id', { sourceHash: 'hash' })
   // @ts-expect-error Imports go through the native picker; the renderer cannot supply bytes.

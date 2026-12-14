@@ -1,6 +1,6 @@
 <template>
   <div :class="{ 'paper-report': hasPaperEvidence }">
-    <div ref="root" class="markdown-body" v-html="html" @click="activate" @keydown="onKeydown" />
+    <div :key="props.documentId" ref="root" class="markdown-body" v-html="html" @click="activate" @keydown="onKeydown" />
     <el-dialog v-model="previewVisible" title="原文图片" width="min(1000px, 94vw)" append-to-body>
       <img class="asset-preview" :src="previewSource" :alt="previewAlt" />
     </el-dialog>
@@ -15,8 +15,9 @@ import '../styles/markdown.css'
 import { IMAGE_DATA_PATTERN, MAX_IMAGE_BYTES } from '../utils/doclingDocument'
 import type { SourceRef } from '../utils/sourceRef'
 import { validEvidenceRegion } from '../utils/sourceRef'
+import { hashVisualSource } from '../utils/visualSummary'
 
-const props = defineProps<{ content: string; summaryId?: string; assetSource?: 'document' | 'web-summary' }>()
+const props = defineProps<{ content: string; documentId?: string; summaryId?: string; assetSource?: 'document' | 'web-summary' }>()
 const emit = defineEmits<{ (event: 'open-source', source: SourceRef): void }>()
 const html = computed(() => renderMarkdown(props.content))
 const hasPaperEvidence = computed(() => props.content.includes('paper-source:'))
@@ -27,8 +28,13 @@ const previewAlt = ref('')
 const localAssets = new Map<string, Promise<string | null>>()
 let generation = 0
 
-watch(() => [props.content, props.assetSource, props.summaryId], async () => {
+watch(() => [props.content, props.assetSource, props.summaryId, props.documentId], async (values, previous) => {
   const current = ++generation
+  if (!previous || values.slice(1).some((value, i) => value !== previous[i + 1])) {
+    previewVisible.value = false
+    previewSource.value = ''
+    localAssets.clear()
+  }
   await nextTick()
   if (!root.value || current !== generation) return
   const images = Array.from(root.value.querySelectorAll<HTMLImageElement>('img[data-asset-id]'))
@@ -39,8 +45,15 @@ watch(() => [props.content, props.assetSource, props.summaryId], async () => {
     if (!request) {
       request = (async () => {
         if (props.assetSource === 'web-summary') return props.summaryId ? window.db.webSummary.readAsset(id, props.summaryId) : null
-        const asset = await window.db.documentSummary?.readAsset(id).catch(() => null)
-        return asset ?? await window.db.docling.readAsset(id).catch(() => null)
+        const owner = props.documentId
+        const asset = await (owner
+          ? window.db.documentSummary?.readAsset(id, owner)
+          : window.db.documentSummary?.readAsset(id))?.catch(() => null)
+        if (asset) return asset
+        const legacy = await window.db.docling.readAsset(id).catch(() => null)
+        // Historical Docling IDs bind the document ID and canonical data URL.
+        if (owner && legacy && await hashVisualSource(owner + '\0' + legacy) !== id) return null
+        return legacy
       })()
       localAssets.set(cacheKey, request)
     }
@@ -70,6 +83,7 @@ function activate(event: Event) {
     event.preventDefault()
     const page = Number(source.dataset.page)
     const end = Number(source.dataset.endPage ?? page)
+    if (props.documentId && source.dataset.documentId !== props.documentId) return
     if (source.dataset.documentId && Number.isSafeInteger(page) && page >= 0) {
       const values = source.dataset.region?.split(',').map(Number)
       const region = values?.length === 4 ? { x: values[0], y: values[1], width: values[2], height: values[3] } : undefined

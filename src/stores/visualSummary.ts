@@ -2,9 +2,13 @@ import { requirePdfDocument } from './document'
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import type { LLMProfile } from './chat'
-import { ASSET_ID_PATTERN, isParsedDocument } from '../utils/doclingDocument'
+import type { SourceRef } from '../utils/sourceRef'
+import type { PaperSummaryMode } from '../utils/paperAbstract'
+import { prepareQuickSummary, QUICK_PROMPT_VERSION } from '../utils/pdfQuickSummary'
+import { joinPdfContinuation, resolvePdfReferences } from '../utils/pdfSummaryReferences'
+import { isParsedDocument } from '../utils/doclingDocument'
 import { snapshotLlmProfile } from '../utils/llmProfile'
-import { MULTIMODAL_PDF_PARSER_KEY, prepareMultimodalPdfSummary, resolveCroppedSummaryAssets } from '../utils/multimodalPdfSummary'
+import { MULTIMODAL_PDF_PARSER_KEY, prepareMultimodalPdfSummary } from '../utils/multimodalPdfSummary'
 import {
   parsedSummaryFingerprint, parsedSummaryProfileError, PARSED_SUMMARY_PROMPT_VERSION, requestParsedSummary,
   requireParsedSummaryProfile, type ParsedSummaryInput,
@@ -13,25 +17,23 @@ import { replaceSummaryAssets, type VisualReport, type VisualSummaryResult } fro
 
 export interface VisualSummaryState {
   preparing: boolean
+  publishing?: boolean
   generating: boolean
   progress: string
   error: string
   content: string
   report: ParsedReport | null
+  regenerationRequired?: boolean
   truncated: boolean
 }
 
 interface ParsedReport extends VisualReport {
+  mode?: PaperSummaryMode
   fingerprint?: string
   parserKey?: string
-  cropAssets?: Array<{ assetId: string }>
-}
-
-function hasUnfinishedImage(content: string) {
-  const image = /!\[[^\[\]\r\n]*(?:\](?:\(([^)\s]*))?)?$/.exec(content)
-  if (!image) return false
-  const destination = image[1] ?? ''
-  return ['crop://', 'asset:'].some(prefix => prefix.startsWith(destination) || destination.startsWith(prefix))
+  catalogHash?: string
+  modelContent?: string
+  objectAssets?: Array<{ id: string, assetId: string }>
 }
 
 function requireDocumentSummaryKind(kind: ParsedSummaryInput['kind']): asserts kind is 'paper' {
@@ -59,6 +61,7 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
   }
   function cancel(kind: 'paper' | 'web', sourceId: string) {
     const key = keyOf(kind, sourceId)
+    if (states.value[key]?.publishing) return
     revisions.set(key, (revisions.get(key) ?? 0) + 1)
     controllers.get(key)?.abort()
     preparationControllers.get(key)?.abort(new Error('任务已取消或来源版本已变更'))
@@ -159,7 +162,8 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
     preparations.set(key, task)
     return task
   }
-  async function generate(input: ParsedSummaryInput, requestedProfile: LLMProfile, force = false, previous = ''): Promise<VisualSummaryResult> {
+  async function generate(input: ParsedSummaryInput, requestedProfile: LLMProfile, force = false, previous = '',
+    sources: SourceRef[] = [], mode: PaperSummaryMode = 'full'): Promise<VisualSummaryResult> {
     requireDocumentSummaryKind(input.kind)
     const profile = snapshotLlmProfile(requestedProfile)
     const key = keyOf(input.kind, input.sourceId), state = stateFor(key)
@@ -175,7 +179,7 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
       await prepared
       if (priorAdmission) await priorAdmission
       check(key, revision)
-      fingerprint = await parsedSummaryFingerprint(input, profile)
+      fingerprint = await parsedSummaryFingerprint(input, profile, mode)
       check(key, revision)
     } finally {
       release()
@@ -196,76 +200,99 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
       try {
         const row = await window.db.documentSummary.get(input.kind, input.sourceId, 'report')
         check(key, revision)
-        let report = state.report
+        // A restored/deleted report on disk supersedes any in-memory continuation.
+        let report = input.pdf ? null : state.report
         if (!report && row?.sourceHash === input.sourceHash) {
           try { report = JSON.parse(row.payload) } catch { /* Regenerate a damaged report. */ }
         }
-        if (previous && row && row.sourceHash !== input.sourceHash) throw new Error('原文版本已变化，请重新生成摘要，不能继续旧版本摘要')
-        const reusable = report?.sourceHash === input.sourceHash && report.fingerprint === fingerprint && report.promptVersion === PARSED_SUMMARY_PROMPT_VERSION
+        if (previous && row && row.sourceHash !== input.sourceHash) {
+          state.regenerationRequired = true
+          throw new Error('原文版本已变化，请重新生成摘要，不能继续旧版本摘要')
+        }
+        const promptVersion = mode === 'quick' ? QUICK_PROMPT_VERSION : PARSED_SUMMARY_PROMPT_VERSION
+        const reusable = report?.sourceHash === input.sourceHash && report.fingerprint === fingerprint
+          && (report.mode ?? 'full') === mode && report.promptVersion === promptVersion
         if (reusable && report && !force && !report.truncated && !previous) {
-          state.report = report; state.content = report.content; state.truncated = report.truncated
-          return report
+          const paper = input.pdf ? await window.db.paperAbstract.get(input.sourceId) : null
+          check(key, revision)
+          if (!input.pdf || (paper?.content === report.content && !paper.truncated)) {
+            state.report = report
+            state.content = report.content
+            state.truncated = report.truncated
+            return { ...report, paper: paper ?? undefined }
+          }
         }
         const sameSource = report?.sourceHash === input.sourceHash
-        if (previous && sameSource && report?.parserKey && report.parserKey !== input.parserKey) throw new Error('解析版本已变化，请重新生成摘要，不能继续旧版本摘要')
-        const continuation = sameSource && report && report.truncated && (!report.parserKey || report.parserKey === input.parserKey)
-          && (!previous || report.content.endsWith(previous)) && !force ? report.content : previous
+        if (previous && sameSource && report?.parserKey && report.parserKey !== input.parserKey) {
+          state.regenerationRequired = true
+          throw new Error('解析版本已变化，请重新生成摘要，不能继续旧版本摘要')
+        }
+        // Structured summaries continue only when the caller supplied the visible partial report.
+        let continuation = force ? '' : previous
+        if (!force && !input.pdf && sameSource && report?.truncated
+          && (!report.parserKey || report.parserKey === input.parserKey)
+          && (!previous || report.content.endsWith(previous))) continuation = report.content
+        let prefix = continuation
+        if (input.pdf && continuation) {
+          if (mode === 'quick' || report?.mode === 'quick' || !sameSource || report?.parserKey !== input.parserKey || report.catalogHash !== input.pdf.catalogHash
+            || report.content !== continuation || !report.truncated || typeof report.modelContent !== 'string' || !report.modelContent) {
+            state.regenerationRequired = true
+            throw new Error('摘要图表目录已变化，请重新生成摘要')
+          }
+          prefix = report.modelContent
+        }
         controller = new AbortController()
         controllers.set(key, controller)
         const multimodal = input.parserKey === MULTIMODAL_PDF_PARSER_KEY
-        state.progress = multimodal ? '正在由多模态模型生成摘要…' : '正在根据全文、图表与公式生成摘要…'
+        state.progress = mode === 'quick' ? '正在选取核心图表与相关公式…'
+          : multimodal ? '正在由多模态模型生成摘要…' : '正在根据全文、图表与公式生成摘要…'
         await persistTask('summarizing')
         check(key, revision)
-        const result = await requestParsedSummary(input, profile, continuation, controller.signal)
+        const quick = mode === 'quick' ? await prepareQuickSummary(input, controller.signal) : undefined
         check(key, revision)
-        const images = input.document.items.flatMap(item => item.images)
-        const allowed = new Set(images.flatMap(image => image.assetId && (!multimodal || image.data) ? [image.assetId] : []))
-        // A truncation inside a crop reference needs to join before parsing Markdown.
-        const separator = multimodal && hasUnfinishedImage(continuation) ? '' : '\n\n'
-        const combined = continuation ? continuation + separator + result.content : result.content
-        let resolvedContent = combined
-        const cropAssetIds = new Set<string>()
-        if (multimodal) {
-          state.progress = '正在裁剪引用图表…'
-          if (continuation && sameSource && report?.parserKey === input.parserKey && report.content === continuation
-            && Array.isArray(report.cropAssets)) {
-            for (const asset of report.cropAssets) {
-              const id = asset?.assetId
-              if (typeof id === 'string' && ASSET_ID_PATTERN.test(id)) cropAssetIds.add(id)
-            }
-          }
-          const pages: string[] = []
-          const pageAssetIds: string[] = []
-          for (const image of images) {
-            if (image.page === undefined || !image.data || !image.assetId) continue
-            pages[image.page] = image.data
-            pageAssetIds[image.page] = image.assetId
-          }
-          const resolved = await resolveCroppedSummaryAssets(combined, pages,
-            data => window.db.documentSummary.saveAsset(input.kind, input.sourceId, data),
-            pageAssetIds, undefined, controller.signal,
-          )
-          check(key, revision)
-          resolvedContent = resolved.content
-          for (const id of resolved.assetIds) cropAssetIds.add(id)
-          for (const id of cropAssetIds) allowed.add(id)
-        }
-        const content = replaceSummaryAssets(resolvedContent, allowed)
+        if (quick) state.progress = '正在生成论文速览…'
+        const result = await requestParsedSummary(input, profile, prefix, controller.signal, quick)
+        check(key, revision)
+        const combined = input.pdf ? joinPdfContinuation(prefix, result.content)
+          : prefix ? prefix + '\n\n' + result.content : result.content
+        if (input.pdf) state.progress = '正在核对引用并渲染原文图表…'
+        const resolved = input.pdf
+          ? await resolvePdfReferences(combined, input.sourceId, input.pdf, controller.signal,
+            continuation ? report?.objectAssets : undefined, quick?.images)
+          : null
+        check(key, revision)
+        const content = resolved?.content ?? replaceSummaryAssets(combined, new Set(
+          input.document.items.flatMap(item => item.images.flatMap(image => image.assetId ? [image.assetId] : [])),
+        ))
         const next: ParsedReport = {
           ...result, content, fingerprint, parserKey: input.parserKey, sourceHash: input.sourceHash, model: profile.model,
-          promptVersion: PARSED_SUMMARY_PROMPT_VERSION, createdAt: Date.now(),
-          // Backup validation checks ownership of every persisted assetId.
-          ...(cropAssetIds.size ? { cropAssets: [...cropAssetIds].map(assetId => ({ assetId })) } : {}),
+          mode, promptVersion, createdAt: Date.now(),
+          ...(input.pdf && resolved ? {
+            catalogHash: input.pdf.catalogHash, objectAssets: resolved.objectAssets,
+            ...(result.truncated ? { modelContent: combined } : {}),
+          } : {}),
         }
-        await window.db.documentSummary.save({ kind: input.kind, sourceId: input.sourceId, slot: 'report', sourceHash: input.sourceHash, payload: JSON.stringify(next) })
+        const native = { sourceHash: input.sourceHash, payload: JSON.stringify(next) }
+        // Publish both views of a structured report together. No transient partial report on disk.
+        if (input.pdf) {
+          state.publishing = true
+          state.progress = '正在保存摘要…'
+        }
+        const paper = input.pdf ? await window.db.paperAbstract.save({
+          documentId: input.sourceId, content, sources, truncated: next.truncated,
+        }, native) : undefined
+        if (!input.pdf) {
+          await window.db.documentSummary.save({ kind: input.kind, sourceId: input.sourceId, slot: 'report', ...native })
+          check(key, revision)
+          await persistTask('completed')
+        }
         check(key, revision)
-        await persistTask('completed')
-        check(key, revision)
+        state.regenerationRequired = false
         state.report = next
         state.content = content
         state.truncated = next.truncated
         state.progress = next.truncated ? '摘要被截断，可继续生成' : '摘要已完成'
-        return { ...next, delta: continuation && content.startsWith(continuation) ? content.slice(continuation.length).trimStart() : content }
+        return { ...next, paper, delta: continuation && content.startsWith(continuation) ? content.slice(continuation.length).trimStart() : content }
       } catch (cause) {
         if ((revisions.get(key) ?? 0) === revision) {
           state.error = cause instanceof Error ? cause.message : '摘要生成失败'
@@ -273,6 +300,7 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
         }
         throw cause
       } finally {
+        state.publishing = false
         if ((revisions.get(key) ?? 0) === revision) state.generating = false
         if (controller && controllers.get(key) === controller) controllers.delete(key)
       }
@@ -284,14 +312,15 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
       if (generationQueues.get(key) === task) generationQueues.delete(key)
     }
   }
-  async function generatePaper(documentId: string, requestedProfile: LLMProfile, force = false, previous = '') {
+  async function generatePaper(documentId: string, requestedProfile: LLMProfile, force = false, previous = '',
+    sources?: SourceRef[], mode: PaperSummaryMode = 'full') {
     const profile = snapshotLlmProfile(requestedProfile)
     const key = keyOf('paper', documentId), revision = revisions.get(key) ?? 0, state = stateFor(key)
     const input = await preparePaper(documentId, profile)
     check(key, revision)
     state.generating = true
     try {
-      return await generate(input, profile, force, previous)
+      return await generate(input, profile, force, previous, sources ?? [{ label: input.title, documentId }], mode)
     } catch (cause) {
       if ((revisions.get(key) ?? 0) === revision) {
         state.error = cause instanceof Error ? cause.message : 'PDF 摘要失败'

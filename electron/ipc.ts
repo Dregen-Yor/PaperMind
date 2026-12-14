@@ -61,7 +61,8 @@ export function registerIpc() {
       return documentSummary.save(record)
     },
     'documentSummary:saveAsset': (_e, kind, sourceId, data) => documentSummary.saveAsset(kind, summarySource(kind, sourceId), data),
-    'documentSummary:readAsset': (_e, id) => documentSummary.readAsset(id),
+    'documentSummary:readAsset': (_e, id, sourceId) => documentSummary.readAsset(id,
+      sourceId === undefined ? undefined : requirePdfDocument(sourceId, '摘要', 'read')),
     'webQa:upsertPage': (_e, input) => webQa.upsertPage(input),
     'webQa:listPages': () => webQa.listPages(),
     'webQa:getPage': (_e, id) => webQa.getPage(id),
@@ -122,9 +123,9 @@ export function registerIpc() {
     'webSummary:readAsset': (_e, id, summaryId) => webSummary.readAsset(id, summaryId),
     'docling:readAsset': (_e, id) => docling.readAsset(id),
     'paperAbstract:get': (_e, documentId) => paperAbstract.get(requirePdfDocument(documentId, '摘要', 'read')),
-    'paperAbstract:save': (_e, report) => {
+    'paperAbstract:save': (_e, report, native) => {
       requirePdfDocument(report?.documentId, '摘要')
-      return paperAbstract.save(report)
+      return native === undefined ? paperAbstract.save(report) : documentSummary.publish(report, native)
     },
     // knowledge bases
     'kb:list': () => kbApi.list(),

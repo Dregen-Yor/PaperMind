@@ -23,7 +23,7 @@ const db: DbApi = {
     get: (kind, sourceId, slot) => invoke('documentSummary:get', kind, sourceId, slot),
     save: record => invoke('documentSummary:save', record),
     saveAsset: (kind, sourceId, data) => invoke('documentSummary:saveAsset', kind, sourceId, data),
-    readAsset: id => invoke('documentSummary:readAsset', id),
+    readAsset: (id, sourceId) => invoke('documentSummary:readAsset', id, sourceId),
   },
   webQa: {
     upsertPage: input => invoke('webQa:upsertPage', input),
@@ -52,7 +52,7 @@ const db: DbApi = {
   },
   paperAbstract: {
     get: (documentId: string) => invoke('paperAbstract:get', documentId),
-    save: report => invoke('paperAbstract:save', report),
+    save: (report, native) => invoke('paperAbstract:save', report, native),
   },
   kb: {
     list: () => invoke('kb:list'),

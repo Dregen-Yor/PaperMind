@@ -1,3 +1,4 @@
+import type { PaperAbstractReport } from './paperAbstract'
 export { replaceSummaryAssets } from './markdownAssets'
 
 export interface VisualSummaryPage {
@@ -11,6 +12,7 @@ export interface VisualSummaryResult {
   content: string
   truncated: boolean
   delta?: string
+  paper?: PaperAbstractReport
 }
 
 export interface VisualReport {

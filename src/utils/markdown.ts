@@ -135,8 +135,8 @@ function formatEvidence(html: string): string {
     if (!target && !intervening.length) continue
     const remaining = Array.from(paragraph.childNodes).filter(node => {
       if (!(node instanceof HTMLAnchorElement)) return Boolean(node.textContent?.trim())
-      const duplicate = known.some(page => page.getAttribute('data-document-id') === node.getAttribute('data-document-id')
-        && page.getAttribute('data-page') === node.getAttribute('data-page'))
+      const duplicate = known.some(page => ['data-document-id', 'data-page', 'data-end-page', 'data-region', 'data-quote']
+        .every(key => page.getAttribute(key) === node.getAttribute(key)))
       if (!duplicate) known.push(node)
       return !duplicate
     })

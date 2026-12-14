@@ -1,178 +1,112 @@
-import { ASSET_ID_PATTERN, IMAGE_DATA_PATTERN, isParsedDocument, type ParsedDocument } from './doclingDocument'
-import { findSummaryImages } from './markdownAssets'
+import type { PdfLayoutPage, StructuredDocument } from '../types/pdfAnalysis'
+import { ASSET_ID_PATTERN, IMAGE_DATA_PATTERN, type ParsedDocument } from './doclingDocument'
 import type { ParsedSummaryInput } from './parsedSummary'
-import { hashVisualSource } from './visualSummary'
+import { pdfLayoutDocument } from './pdfLayout'
+import { analyzePdfDocument } from './pdfStructure'
 import {
-  checkSummaryPdfImageBudget, countSummaryImageBytes, MAX_SUMMARY_PDF_PAGES,
-  MULTIMODAL_PDF_JPEG_QUALITY, renderSummaryPdf,
-} from './visualSummaryPdf'
+  catalogIdentity, MAX_FORMULA_TEXT, MULTIMODAL_PDF_PARSER_KEY, validMaterials, type CatalogEntry, type PdfMaterials,
+} from './pdfSummaryCatalog'
+import { hashVisualSource } from './visualSummary'
+import { checkSummaryPdfImageBudget, countSummaryImageBytes, renderSummaryPdf } from './visualSummaryPdf'
 
-export { MULTIMODAL_PDF_JPEG_QUALITY, MULTIMODAL_PDF_LONG_EDGE } from './visualSummaryPdf'
-export const MULTIMODAL_PDF_PARSER_KEY = 'multimodal-pdf-v1'
-export const MAX_CROPPED_SUMMARY_IMAGES = 60
-export const MAX_CROPPED_SUMMARY_BYTES = 24 * 1024 * 1024
+export { MULTIMODAL_PDF_PARSER_KEY, MAX_CROPPED_SUMMARY_IMAGES, MAX_CROPPED_SUMMARY_BYTES } from './pdfSummaryCatalog'
 
-function readCachedMaterials(payload: string): ParsedDocument | null {
+export interface PdfSummaryContext {
+  /** Used only for local high-resolution rendering. Never serialized into the model request. */
+  base64: string
+  catalogHash: string
+  pageAssetIds?: string[]
+  objects: CatalogEntry[]
+}
+
+function catalog(structure: StructuredDocument): CatalogEntry[] {
+  const blocks = new Map(structure.blocks.map(block => [block.id, block.page]))
+  const formulas = new Map<string, string>()
+  for (const block of structure.blocks) {
+    if (block.kind === 'formula' && block.objectId) {
+      formulas.set(block.objectId, block.text.replace(/\s+/g, ' ').slice(0, MAX_FORMULA_TEXT))
+    }
+  }
+  const mentions = new Map<string, Set<number>>()
+  for (const { from, to, kind } of structure.links) {
+    if (kind !== 'mentions') continue
+    const page = blocks.get(from)
+    if (page === undefined) continue
+    const pages = mentions.get(to) ?? new Set<number>()
+    pages.add(page)
+    mentions.set(to, pages)
+  }
+  return structure.objects.map(({ id, kind, page, box, label, caption, availability, reasons }) => ({
+    id, kind, page, box, label, caption, availability, reasons,
+    ...(kind === 'formula' ? { formulaText: formulas.get(id) } : {}),
+    ...(mentions.has(id) ? { mentionPages: [...mentions.get(id)!] } : {}),
+  }))
+}
+
+function readCachedMaterials(payload: string): PdfMaterials | null {
   try {
     const cached = JSON.parse(payload)
-    const document: unknown = cached?.document
-    if (cached?.parserKey !== MULTIMODAL_PDF_PARSER_KEY || !isParsedDocument(document)) return null
-    const { items } = document
-    if (!items.length || items.length % 2 !== 0 || items.length > MAX_SUMMARY_PDF_PAGES * 2) return null
-    const valid = items.every((item, index) => {
-      const page = Math.floor(index / 2)
-      if (item.pages.length !== 1 || item.pages[0] !== page) return false
-      if (index % 2 === 0) return item.kind === 'text' && item.images.length === 0
-      const [image] = item.images
-      return item.kind === 'picture' && item.images.length === 1 && image.page === page && Boolean(image.assetId)
-    })
-    return valid ? document : null
-  } catch {
-    return null
+    return validMaterials(cached) ? cached : null
+  } catch { return null }
+}
+
+// The existing request adapter carries one full text and one image per page.
+// Individual figures live exclusively in the separate, versioned catalog.
+async function hydrate(materials: PdfMaterials, sourceId: string, signal?: AbortSignal, rendered?: string[]) {
+  const document: ParsedDocument = { version: 1, warnings: materials.warnings, items: [] }
+  let bytes = 0
+  for (const { page, text, assetId } of materials.pages) {
+    signal?.throwIfAborted()
+    const data = rendered?.[page] ?? await window.db.documentSummary.readAsset(assetId, sourceId)
+    signal?.throwIfAborted()
+    if (!data || !IMAGE_DATA_PATTERN.test(data)) return null
+    bytes += countSummaryImageBytes(data)
+    checkSummaryPdfImageBudget(bytes)
+    const fields = { caption: '', pages: [page], regions: [] }
+    document.items.push(
+      { ...fields, kind: 'text', id: `text-${page + 1}`, text, images: [] },
+      { ...fields, kind: 'picture', id: `picture-${page + 1}`, text: '', images: [{ page, assetId, data }] },
+    )
   }
+  return document
 }
 
 export async function prepareMultimodalPdfSummary(
-  source: { id: string; title: string }, base64: string, onProgress?: (label: string) => void, signal?: AbortSignal,
+  source: { id: string, title: string }, base64: string, onProgress?: (label: string) => void, signal?: AbortSignal,
 ): Promise<ParsedSummaryInput> {
   const api = window.db.documentSummary
+  // Keep the legacy Base64 digest for the outer summary record and old report checks.
   const sourceHash = await hashVisualSource(base64)
   const input = { kind: 'paper' as const, sourceId: source.id, title: source.title, sourceHash, parserKey: MULTIMODAL_PDF_PARSER_KEY }
   signal?.throwIfAborted()
   const saved = await api.get(input.kind, input.sourceId, 'materials')
   signal?.throwIfAborted()
-  const cached = saved?.sourceHash === sourceHash ? readCachedMaterials(saved.payload) : null
-  if (cached) {
-    let bytes = 0
-    let complete = true
-    for (const item of cached.items) {
-      for (const image of item.images) {
-        if (!image.assetId) {
-          complete = false
-          break
-        }
-        const data = await api.readAsset(image.assetId)
-        signal?.throwIfAborted()
-        if (!data || !IMAGE_DATA_PATTERN.test(data)) {
-          complete = false
-          break
-        }
-        bytes += countSummaryImageBytes(data)
-        checkSummaryPdfImageBudget(bytes)
-        image.data = data
-      }
-      if (!complete) break
-    }
-    if (complete) return { ...input, document: cached }
-  }
-
-  const pages = await renderSummaryPdf(base64, onProgress, { includeText: true, signal })
-  signal?.throwIfAborted()
-  if (!pages.length) throw new Error('没有可供模型阅读的原文页面')
-  const document: ParsedDocument = { version: 1, warnings: [], items: [] }
-  for (const { page, text, data } of pages) {
-    const assetId = await api.saveAsset(input.kind, input.sourceId, data)
+  let materials = saved?.sourceHash === sourceHash ? readCachedMaterials(saved.payload) : null
+  let document = materials && await hydrate(materials, source.id, signal)
+  if (!materials || !document) {
+    const pages = await renderSummaryPdf(base64, onProgress, { includeText: true, includeLayout: true, signal })
     signal?.throwIfAborted()
-    if (!ASSET_ID_PATTERN.test(assetId)) throw new Error('整页原图保存失败：图片资产 ID 无效')
-    const fields = { caption: '', pages: [page], regions: [] }
-    document.items.push(
-      { ...fields, kind: 'text', id: `text-${page + 1}`, text: text ?? '', images: [] },
-      { ...fields, kind: 'picture', id: `picture-${page + 1}`, text: '', images: [{ page, assetId, data }] },
-    )
+    if (!pages.length) throw new Error('没有可供模型阅读的原文页面')
+    onProgress?.('正在识别正文、图表、图注与公式…')
+    const layouts = pages.map(({ page, width, height, layout }): PdfLayoutPage =>
+      layout ?? { page, width, height, rotation: 0, elements: [], warnings: ['未取得页面布局'] })
+    const parsed = pdfLayoutDocument({ documentId: source.id, sourceHash, hashInput: 'base64' }, layouts)
+    const structure = analyzePdfDocument(parsed)
+    materials = { parserKey: input.parserKey, pages: [], objects: catalog(structure), warnings: structure.warnings }
+    for (const { page, text, data } of pages) {
+      signal?.throwIfAborted()
+      const assetId = await api.saveAsset(input.kind, input.sourceId, data)
+      if (!ASSET_ID_PATTERN.test(assetId)) throw new Error('整页原图保存失败：图片资产 ID 无效')
+      materials.pages.push({ page, text: text ?? '', assetId })
+    }
+    if (!validMaterials(materials)) throw new Error('PDF 页面或图表目录无效，请重新解析')
+    document = await hydrate(materials, source.id, signal, pages.map(p => p.data))
+    if (!document) throw new Error('PDF 整页图片无效')
+    await api.save({ kind: input.kind, sourceId: input.sourceId, slot: 'materials', sourceHash, payload: JSON.stringify(materials) })
   }
-  const materials: ParsedDocument = {
-    ...document,
-    items: document.items.map(item => ({
-      ...item,
-      images: item.images.map(({ page, assetId }) => ({ page, assetId })),
-    })),
-  }
-  await api.save({ kind: input.kind, sourceId: input.sourceId, slot: 'materials', sourceHash,
-    payload: JSON.stringify({ parserKey: input.parserKey, document: materials }),
-  })
+  const catalogHash = await hashVisualSource(catalogIdentity(sourceHash, materials))
   signal?.throwIfAborted()
-  return { ...input, document }
-}
-
-type CropBox = [number, number, number, number]
-type CropPage = (data: string, box: CropBox) => Promise<string>
-const CROP_DESTINATION = /^crop:\/\/p(\d+)\?box=([^\s()]*)$/
-const COORDINATES = /^(-?\d+),(-?\d+),(-?\d+),(-?\d+)$/
-
-async function cropPageImage(data: string, [x1, y1, x2, y2]: CropBox): Promise<string> {
-  const image = new Image()
-  image.src = data
-  await image.decode()
-  const { naturalWidth, naturalHeight } = image
-  const x = Math.floor(x1 * naturalWidth / 1000)
-  const y = Math.floor(y1 * naturalHeight / 1000)
-  const width = Math.ceil(x2 * naturalWidth / 1000) - x
-  const height = Math.ceil(y2 * naturalHeight / 1000) - y
-  const canvas = document.createElement('canvas')
-  canvas.width = width
-  canvas.height = height
-  try {
-    const context = canvas.getContext('2d')
-    if (!context) throw new Error('无法创建原图裁剪画布')
-    context.drawImage(image, x, y, width, height, 0, 0, width, height)
-    return canvas.toDataURL('image/jpeg', MULTIMODAL_PDF_JPEG_QUALITY)
-  } finally {
-    canvas.width = 0
-    canvas.height = 0
-  }
-}
-
-export async function resolveCroppedSummaryAssets(
-  content: string,
-  pages: readonly string[],
-  saveAsset: (data: string) => Promise<string>,
-  pageAssetIds: readonly string[],
-  cropFn: CropPage = cropPageImage,
-  signal?: AbortSignal,
-): Promise<{ content: string; assetIds: Set<string> }> {
-  const assetIds = new Set<string>()
-  const resolved = new Map<string, string>()
-  let croppedCount = 0
-  let croppedBytes = 0
-  for (const image of findSummaryImages(content).reverse()) {
-    signal?.throwIfAborted()
-    const destination = image.destination ?? ''
-    const match = CROP_DESTINATION.exec(destination)
-    const syntax = content.slice(image.start, image.end)
-    const suffix = `](${destination})`
-    if (!match || !syntax.endsWith(suffix)) continue
-    const [, pageToken, coordinates] = match
-    const page = Number(pageToken) - 1
-    if (page < 0 || page >= pages.length || !pages[page]) continue
-    let assetId = resolved.get(destination) ?? pageAssetIds[page]
-    const [x1, y1, x2, y2] = COORDINATES.exec(coordinates)?.slice(1).map(Number) ?? []
-    if (!resolved.has(destination) && croppedCount < MAX_CROPPED_SUMMARY_IMAGES
-      && x1 >= 0 && y1 >= 0 && x2 <= 1000 && y2 <= 1000 && x2 - x1 >= 30 && y2 - y1 >= 30) {
-      const box: CropBox = [Math.max(0, x1 - 20), Math.max(0, y1 - 20), Math.min(1000, x2 + 20), Math.min(1000, y2 + 20)]
-      try {
-        const data = await cropFn(pages[page], box)
-        signal?.throwIfAborted()
-        const size = IMAGE_DATA_PATTERN.test(data) ? countSummaryImageBytes(data) : Number.POSITIVE_INFINITY
-        if (croppedBytes + size <= MAX_CROPPED_SUMMARY_BYTES) {
-          const cropped = await saveAsset(data)
-          signal?.throwIfAborted()
-          if (ASSET_ID_PATTERN.test(cropped)) {
-            croppedCount += 1
-            croppedBytes += size
-            assetIds.add(cropped)
-            assetId = cropped
-          }
-        }
-      } catch {
-        signal?.throwIfAborted()
-        // Unavailable crops use the validated whole-page asset below.
-      }
-    }
-    if (assetId && ASSET_ID_PATTERN.test(assetId)) {
-      resolved.set(destination, assetId)
-      const replacement = syntax.slice(0, -suffix.length) + `](asset:${assetId})`
-      content = content.slice(0, image.start) + replacement + content.slice(image.end)
-    }
-  }
-  return { content, assetIds }
+  return { ...input, document, pdf: {
+    base64, catalogHash, objects: materials.objects, pageAssetIds: materials.pages.map(p => p.assetId),
+  } }
 }
