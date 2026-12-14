@@ -6,11 +6,7 @@
     </div>
     <p v-if="error" class="notes-error" role="alert">{{ error }}</p>
     <el-scrollbar class="notes-body">
-      <div v-if="notes.length === 0" class="notes-empty">
-        <el-icon :size="30" aria-hidden="true"><EditPen /></el-icon>
-        <h3 class="font-display">记下值得回看的地方</h3>
-        <p>在原文中选中一段文字，点击「高亮」，<br />就能在这里写下你的理解。</p>
-      </div>
+      <p v-if="notes.length === 0" class="notes-empty" role="status">暂无笔记</p>
       <div v-for="{ h, draft } in notes" :key="h.id" class="note-item">
         <button type="button" class="note-jump" @click="emit('jump', h)">
           第 {{ h.pageNum }} 页
@@ -22,7 +18,7 @@
           type="textarea"
           :rows="2"
           resize="none"
-          placeholder="写下你的思考…"
+          placeholder="添加笔记…"
           :aria-label="'第 ' + h.pageNum + ' 页高亮的笔记'"
           @blur="highlightStore.saveNote(h.id)"
         />
@@ -42,7 +38,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
-import { EditPen } from '@element-plus/icons-vue'
 import { useHighlightStore } from '../stores/highlight'
 import type { Highlight } from '../types/document'
 
@@ -91,15 +86,12 @@ async function del(h: Highlight) {
 .notes-count { font-size: 11px; color: var(--text-muted); background: var(--bg-elevated); padding: 2px 7px; border-radius: 4px; }
 .notes-error { margin: 0 22px 12px; color: var(--danger); font-size: 12px; }
 .notes-body { flex: 1; min-height: 0; padding: 0 20px 20px; }
-.notes-empty { display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 70px 4px; color: var(--text-muted); text-align: center; }
-.notes-empty .el-icon { color: var(--accent); margin-bottom: 6px; }
-.notes-empty h3 { font-size: 22px; font-weight: 500; color: var(--text-primary); }
-.notes-empty p { font-size: 12px; line-height: 1.95; }
-.note-item { display: flex; flex-direction: column; gap: 12px; padding: 18px; margin-bottom: 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-base); }
+.notes-empty { padding: 70px 4px; color: var(--text-muted); font-size: 14px; text-align: center; }
+.note-item { display: flex; flex-direction: column; gap: 12px; padding: 18px 2px; border-top: 1px solid var(--border); }
 .note-jump { align-self: flex-start; border: 0; background: var(--gold-dim); color: var(--gold); font-size: 11px; padding: 4px 8px; border-radius: 4px; cursor: pointer; }
 .note-jump:hover { background: #eadebf; }
 .note-text { font-family: var(--font-reading); font-size: 14px; color: var(--text-secondary); line-height: 1.85; border-left: 2px solid #c5aa70; padding-left: 12px; overflow-wrap: anywhere; }
-.note-item :deep(.el-textarea__inner) { font-size: 12px; padding: 10px 12px; line-height: 1.9; }
+.note-item :deep(.el-textarea__inner) { font-size: 14px; padding: 10px 12px; line-height: 1.9; }
 .note-actions { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-muted); }
 .note-failure { color: var(--danger); }
 .note-retry { border: 0; background: transparent; color: inherit; text-decoration: underline; cursor: pointer; padding: 4px; }

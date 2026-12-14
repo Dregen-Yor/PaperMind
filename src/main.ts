@@ -7,6 +7,7 @@ import 'element-plus/dist/index.css'
 import router from './router'
 import App from './App.vue'
 import './styles/global.css'
+import './styles/chat.css'
 
 const app = createApp(App)
 

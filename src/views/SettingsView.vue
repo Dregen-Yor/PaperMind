@@ -1,8 +1,7 @@
 <template>
   <div class="settings-view">
     <header class="view-header">
-      <h1 class="font-display">设置</h1>
-      <p class="header-desc">管理你的阅读模型与本地数据。</p>
+      <h1>设置</h1>
     </header>
 
     <div class="settings-body">
@@ -10,10 +9,7 @@
       <!-- ── LLM 配置列表 ── -->
       <section class="settings-card">
         <div class="card-title-row">
-          <div>
-            <h3>模型配置</h3>
-            <p class="card-desc">配置用于论文问答的模型，随时切换使用。</p>
-          </div>
+          <h3>模型配置</h3>
           <el-button data-test="add-profile" type="primary" size="small" @click="openNew">
             <el-icon><Plus /></el-icon> 新增配置
           </el-button>
@@ -49,15 +45,9 @@
             </div>
           </div>
         </div>
-      </section>
 
-      <!-- ── 默认选择 ── -->
-      <section class="settings-card">
-        <h3>默认使用配置</h3>
-        <p class="card-desc">选择用于回答问题的模型，选择后自动保存。</p>
-
-        <div class="setting-row">
-          <label>对话</label>
+        <div class="setting-row default-model">
+          <label>默认对话模型</label>
           <el-select v-model="chatProfileIdLocal" aria-label="默认对话模型" :loading="savingChatProfile" :disabled="savingChatProfile" @change="saveChatProfileSelection" style="width:240px">
             <el-option v-for="p in profiles" :key="p.id" :label="p.name" :value="p.id" />
           </el-select>
@@ -67,7 +57,6 @@
 
       <section class="settings-card" data-test="ek5-settings">
         <h3>论文检索</h3>
-        <p class="card-desc">使用双语关键词和多跳检索查找论文证据。旧论文首次提问时自动更新索引。</p>
         <div class="setting-row">
           <label for="sag2-decision-mode">证据决策模型</label>
           <el-select id="sag2-decision-mode" v-model="sag2Draft.mode" data-test="sag2-mode"
@@ -110,19 +99,18 @@
           <label>参考内容上限</label>
           <el-input-number :model-value="chatStore.retrievalContextChars" :min="4000" :max="1000000" :step="10000"
             @change="onContextLimitChange" />
-          <span class="card-desc">修改后自动保存</span>
-          <span class="card-desc">用于回答的参考内容按字符计，多篇论文共用上限。超限时提示缩小范围。请根据回答模型的上下文容量调整，并为历史和回答留出空间。</span>
+          <span class="card-desc">字符，多篇论文共用此上限。</span>
         </div>
         <div class="setting-row">
           <el-button data-test="rebuild-ek5" :loading="rebuildingIndexes" @click="onRebuildIndexes">重建论文索引</el-button>
-          <span class="card-desc">在本地提取和切分 PDF 文本。</span>
+          <span class="card-desc">在本机提取并切分 PDF 文本。</span>
         </div>
       </section>
 
       <!-- ── 数据管理 ── -->
       <section class="settings-card">
         <h3>数据管理</h3>
-        <p class="card-desc">论文、网页缓存与对话数据存储在本地，可随时导出备份。</p>
+        <p class="card-desc">文档、笔记、网页记录、问答和摘要保存在本机。</p>
         <div class="action-row">
           <el-button @click="exportDialogVisible = true">导出数据</el-button>
           <el-button :disabled="restoreBusy" @click="triggerImport">从备份恢复</el-button>
@@ -139,7 +127,7 @@
 
       <!-- ── 导出备份 Dialog ── -->
       <el-dialog v-model="exportDialogVisible" title="导出备份" width="460px">
-        <p class="card-desc">备份包含：知识库、论文（含 PDF 原文）、网页缓存与网页会话、对话与消息、高亮、索引与语义树、Docling 解析与原图、全部设置。</p>
+        <p class="card-desc">备份包含知识库、文档原件、笔记、索引、网页记录、问答、摘要、历史解析数据及设置。默认隐藏密钥和令牌。</p>
         <el-checkbox v-model="exportIncludeApiKey">包含 API Key / Token（明文，分享前请谨慎）</el-checkbox>
         <template #footer>
           <el-button @click="exportDialogVisible = false">取消</el-button>
@@ -168,7 +156,7 @@
         <img class="about-mark" :src="paperMindMark" alt="" />
         <div>
           <h3>关于</h3>
-          <p class="card-desc">PaperMind 0.1.0 — 你的本地论文阅读助手</p>
+          <p class="card-desc">PaperMind 0.1.0</p>
         </div>
       </section>
     </div>
@@ -274,7 +262,7 @@
               <el-input v-model="form.systemPrompt" type="textarea" :rows="5" resize="none" />
             </el-form-item>
 
-            <el-form-item label="提示词模板（点击填入）">
+            <el-form-item label="提示词模板">
               <div class="template-chips">
                 <button
                   v-for="t in PROMPT_TEMPLATES"
@@ -699,7 +687,7 @@ async function confirmRestore() {
 }
 
 async function clearData() {
-  await ElMessageBox.confirm('将删除所有论文、网页缓存、对话和配置，此操作不可恢复。确认继续？', '清空数据', { type: 'warning' })
+  await ElMessageBox.confirm('将删除所有文档、网页记录、对话、摘要和配置，此操作不可恢复。确认继续？', '清空数据', { type: 'warning' })
   await window.db.data.clear()
   ElMessage.success('已清空，刷新后生效')
   setTimeout(() => location.reload(), 800)
@@ -716,36 +704,21 @@ async function clearData() {
   height: 100%;
   overflow: hidden;
 }
-.view-header {
-  padding: 34px 40px 26px;
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-}
-.view-header h1 { font-size: 30px; font-weight: 500; text-wrap: balance; }
-.header-desc { margin-top: 10px; font-size: 12px; color: var(--text-muted); }
-
-.settings-body {
-  flex: 1;
-  overflow-y: auto;
-  padding: 28px 40px 40px;
+.view-header, .settings-body {
   width: 100%;
-  max-width: 1000px;
+  max-width: 980px;
   align-self: center;
 }
-
-.settings-card {
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 25px 28px;
-  margin-bottom: 18px;
-
-}
+.view-header { padding: 38px 40px 18px; }
+.view-header h1 { font-size: 26px; font-weight: 600; }
+.settings-body { flex: 1; overflow-y: auto; padding: 0 40px 40px; }
+.settings-card { padding: 24px 0; }
+.settings-card + .settings-card { border-top: 1px solid var(--border); }
 .settings-card h3 {
   font-size: 16px;
   font-weight: 600;
   color: var(--text-primary);
-  margin-bottom: 6px;
+  margin-bottom: 14px;
 }
 .card-desc {
   font-size: 13px;
@@ -755,13 +728,12 @@ async function clearData() {
 }
 .card-title-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
   margin-bottom: 16px;
 }
-.card-title-row > div { flex: 1; }
-.card-title-row .card-desc { margin-bottom: 0; }
+.card-title-row h3 { margin: 0; }
 
 .sag2-mode { width: min(100%, 290px); }
 .sag2-decision-form { max-width: 540px; margin-bottom: 20px; }
@@ -778,12 +750,12 @@ async function clearData() {
   padding: 12px 14px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  background: var(--bg-base);
+  background: var(--bg-input);
   transition: border-color 0.15s var(--ease-out);
 }
 .profile-row:hover { border-color: var(--border-light); }
-.profile-row.is-chat { border-color: var(--border-light); background: var(--bg-base); box-shadow: inset 3px 0 0 var(--accent); }
-.profile-info { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; flex: 1; }
+.profile-row.is-chat { background: var(--bg-sidebar); }
+.profile-info { overflow-wrap: anywhere; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; flex: 1; }
 .profile-name { font-size: 14px; font-weight: 600; color: var(--text-primary); }
 .profile-sub { font-size: 12px; color: var(--text-muted); }
 .profile-badges { display: flex; gap: 4px; margin-left: 4px; }
@@ -802,16 +774,19 @@ async function clearData() {
 .setting-row {
   display: flex;
   align-items: center;
-  gap: 16px;
-  margin-bottom: 18px;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
 }
-.setting-row label { width: 80px; font-size: 13px; color: var(--text-secondary); flex-shrink: 0; }
+.default-model { margin-top: 20px; }
+.setting-row:last-child, .setting-row .card-desc { margin-bottom: 0; }
+.setting-row label { width: 92px; font-size: 13px; color: var(--text-secondary); flex-shrink: 0; }
 
 .action-row { display: flex; gap: 8px; flex-wrap: wrap; }
 
 /* About */
 .about { display: flex; align-items: center; gap: 14px; }
-.about .card-desc { margin-bottom: 0; }
+.about h3, .about .card-desc { margin-bottom: 0; }
 .about-mark {
   width: 44px;
   height: 44px;
@@ -869,15 +844,14 @@ async function clearData() {
 }
 @media (max-width: 900px) {
   .view-header { padding: 28px; }
-  .settings-body { padding: 24px 28px; }
+  .settings-body { padding: 0 28px 24px; }
   .profile-info { align-items: flex-start; }
   .profile-sub { overflow-wrap: anywhere; }
 }
 @media (max-width: 600px) {
   .view-header { padding: 24px 20px 20px; }
-  .settings-body { padding: 18px 16px 28px; }
-  .settings-card { padding: 20px 18px; }
-  .card-title-row { flex-direction: column; gap: 12px; }
+  .settings-body { padding: 0 16px 28px; }
+  .settings-card { padding: 20px 0; }
   .profile-row { flex-wrap: wrap; gap: 14px; padding: 14px; }
   .profile-info { flex-basis: 100%; }
   .profile-sub { width: 100%; }

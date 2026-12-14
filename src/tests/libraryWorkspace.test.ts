@@ -185,11 +185,55 @@ describe('library workspace continuity and actions', () => {
   })
 })
 
+it('keeps document identity, status and real metadata in compact rows without filler text', async () => {
+  const { wrapper, store } = await mountLibrary()
+  store.documents = [
+    { ...paper('a'), title: '图像压缩', creators: ['Ada'], status: 'reading', description: '表示学习', tags: ['VAE'] },
+    { ...paper('b'), title: '', year: 0, type: 'docx', sourceName: '读书笔记.docx' },
+  ]
+  await flushPromises()
+  expect(wrapper.get('h1').text()).toBe('文献库')
+  const [first, second] = wrapper.findAll('.paper-card')
+  expect(first.get('.card-link').attributes('to')).toBe('/library/a')
+  expect(first.get('.card-title').text()).toBe('图像压缩')
+  expect(first.get('.card-authors').text()).toBe('Ada')
+  expect(first.get('.card-year').text()).toBe('2026')
+  expect(first.get('.card-abstract').text()).toBe('表示学习')
+  expect(first.get('.card-tags').text()).toContain('VAE')
+  expect(first.get('.status-pill').text()).toBe('在读')
+  expect(second.get('.card-title').text()).toBe('读书笔记.docx')
+  expect(second.get('.paper-format').text()).toBe('DOCX')
+  expect(second.find('.card-year').exists()).toBe(false)
+  expect(second.find('.card-abstract').exists()).toBe(false)
+  expect(second.text()).not.toContain('作者信息待补充')
+  expect(second.text()).not.toContain('阅读文档')
+})
+
+it('keeps the same cover after filtering and distinguishes an empty collection from no results', async () => {
+  const { wrapper, store } = await mountLibrary()
+  store.documents = [paper('a'), { ...paper('b'), status: 'reading' }]
+  await flushPromises()
+  const [first, second] = wrapper.findAll('.paper-cover')
+  const cover = second.attributes('data-cover')
+  expect(cover).toBeDefined()
+  expect(cover).not.toBe(first.attributes('data-cover'))
+  const buttons = wrapper.findAll('.status-filter')
+  await buttons.find(button => button.text() === '在读')!.trigger('click')
+  expect(wrapper.findAll('.paper-cover')).toHaveLength(1)
+  expect(wrapper.get('.paper-cover').attributes('data-cover')).toBe(cover)
+  await buttons.find(button => button.text() === '已读')!.trigger('click')
+  expect(wrapper.get('.search-empty').text()).toContain('没有匹配的文献')
+  await wrapper.findAll('.kb-tab')[2].trigger('click')
+  expect(wrapper.find('.search-empty').exists()).toBe(false)
+  expect(wrapper.get('.empty-state').text()).toContain('暂无文献')
+  expect(wrapper.text()).not.toContain('从一份文档开始')
+})
+
 it('renders all formats and composes type, search and status filters', async () => {
   const { wrapper, vm, store } = await mountLibrary()
   store.documents = [paper('a'), { ...paper('b'), type: 'docx' }, { ...paper('c'), type: 'markdown', creators: ['Ada'] }]
   await flushPromises()
-  expect(wrapper.findAll('.paper-mark span').map(mark => mark.text())).toEqual(['PDF', 'DOCX', 'Markdown'])
+  expect(wrapper.findAll('.paper-format').map(mark => mark.text())).toEqual(['PDF', 'DOCX', 'Markdown'])
   vm.typeFilter = 'markdown'; vm.searchQuery = 'Ada'
   await flushPromises()
   expect(wrapper.findAll('.card-title').map(title => title.text())).toEqual(['c'])

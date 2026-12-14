@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { ElMessageBox } from 'element-plus'
+import { ElButton, ElMessageBox } from 'element-plus'
 import WebPreviewView from '../views/WebPreviewView.vue'
 import { useWebPageHistory } from '../composables/useWebPageHistory'
 import type { PreviewApi, PreviewState } from '../types/webPreview'
@@ -116,7 +116,7 @@ async function mountView(routePath = '/web-preview') {
     routes: [{ path: '/web-preview', component: WebPreviewView }],
   })
   await routeRouter.push(routePath)
-  wrapper = mount(WebPreviewView, { global: { plugins: [routeRouter] } })
+  wrapper = mount(WebPreviewView, { global: { plugins: [routeRouter], components: { ElButton } } })
   await flushPromises()
   return wrapper
 }
@@ -173,6 +173,106 @@ afterEach(() => {
 })
 
 describe('live web preview page', () => {
+  it('starts on the address field without instructions or a disabled question panel', async () => {
+    const view = await mountView()
+    expect(view.find('.landing .entry').exists()).toBe(true)
+    expect(view.find('.recent').exists()).toBe(false)
+    expect(view.find('textarea').exists()).toBe(false)
+    expect(view.text()).not.toMatch(/从链接开始阅读|实时网页预览|按 Enter|想问些什么/)
+    const input = view.get('[aria-label="网页地址"]')
+    await input.setValue('http://example.org/')
+    await input.trigger('keydown.enter')
+    expect(view.get('[role="alert"]').text()).toContain('HTTPS')
+    expect(preview.open).not.toHaveBeenCalled()
+    expect(view.find('.landing').exists()).toBe(true)
+    await view.get('[data-action="external"]').trigger('click')
+    expect(preview.openExternal).toHaveBeenCalledWith('http://example.org/')
+  })
+
+  it('shows three recent pages, restores the full list, and measures the mounted slot before opening', async () => {
+    const records = Array.from({ length: 4 }, (_, i) => ({ ...page, id: 'page-' + i, title: '文章' + i }))
+    vi.mocked(window.db.webQa.listPages).mockResolvedValue(records)
+    const view = await mountView()
+    expect(view.findAll('.recent .web-row')).toHaveLength(3)
+    await view.get('.recent header button').trigger('click')
+    expect(view.findAll('.recent .web-row')).toHaveLength(4)
+    expect(view.text()).toContain('example.org')
+    expect(view.find('.preview-slot').exists()).toBe(false)
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains('preview-slot') ? new DOMRect(64, 56, 600, 700) : new DOMRect()
+    })
+    await view.get('[data-action="history-page"]').trigger('click')
+    await flushPromises()
+    expect(preview.open).toHaveBeenCalledWith(page.entryUrl, expect.objectContaining({ x: 64, y: 56, width: 600, height: 700 }))
+    await view.get('[data-action="back"]').trigger('click')
+    await flushPromises()
+    expect(preview.close).toHaveBeenCalledOnce()
+    expect(view.find('.landing').exists()).toBe(true)
+    expect(view.findAll('.recent .web-row')).toHaveLength(3)
+  })
+
+  it('never reopens the native preview if session loading finishes on a different screen', async () => {
+    const detail = Promise.withResolvers<typeof savedSession>()
+    vi.mocked(window.db.webQa.listPages).mockResolvedValue([page])
+    vi.mocked(window.db.webQa.listSessions).mockResolvedValue([savedSession])
+    vi.mocked(window.db.webQa.getSession).mockReturnValue(detail.promise)
+    const view = await mountView()
+    await view.get('[data-action="history-page"]').trigger('click')
+    await flushPromises()
+    expect(window.db.webQa.getSession).toHaveBeenCalledWith(savedSession.id)
+    view.unmount()
+    wrapper = undefined
+    detail.resolve(savedSession)
+    await flushPromises()
+    expect(preview.close).toHaveBeenCalledOnce()
+    expect(preview.open).not.toHaveBeenCalled()
+  })
+
+  it('stays on the landing page when a pending preview sends a late event during close', async () => {
+    const closing = Promise.withResolvers<void>()
+    vi.mocked(preview.close).mockReturnValueOnce(closing.promise)
+    vi.mocked(window.db.webQa.listPages).mockResolvedValue([page])
+    const view = await mountView('/web-preview?page=' + page.id)
+    await view.get('[data-action="back"]').trigger('click')
+    pushState?.({ ...emptyState, loading: true, url: page.lastFinalUrl })
+    pushState?.(emptyState)
+    closing.resolve()
+    await flushPromises()
+    expect(view.find('.landing').exists()).toBe(true)
+    expect(view.get<HTMLInputElement>('[aria-label="网页地址"]').element.value).toBe('')
+  })
+
+  it('resumes the latest session from recent pages, prioritizing an unfinished new question on return', async () => {
+    vi.mocked(window.db.webQa.listPages).mockResolvedValue([page])
+    const older = { ...savedSession, id: 'older', updatedAt: 1, firstQuestion: '更早的问题' }
+    vi.mocked(window.db.webQa.listSessions).mockResolvedValue([older, savedSession])
+    vi.mocked(window.db.webQa.getSession).mockResolvedValue(savedSession)
+    const view = await mountView()
+    await view.get('[data-action="history-page"]').trigger('click')
+    await flushPromises()
+    pushState?.({ ...emptyState, visible: true, url: page.lastFinalUrl })
+    await flushPromises()
+    expect(view.get('.web-qa-panel').text()).toContain('历史回答')
+    expect(window.db.webQa.getSession).toHaveBeenCalledWith(savedSession.id)
+    await view.get('[data-action="new-session"]').trigger('click')
+    await view.get('textarea').setValue('未发出的问题')
+    await view.get('[data-action="back"]').trigger('click')
+    pushState?.(emptyState)
+    await flushPromises()
+    await view.get('[data-action="history-page"]').trigger('click')
+    await flushPromises()
+    pushState?.({ ...emptyState, visible: true, url: page.lastFinalUrl })
+    await flushPromises()
+    expect(view.get('textarea').element.value).toBe('未发出的问题')
+    expect(view.get('.web-qa-panel').text()).not.toContain('历史回答')
+    expect(view.get('#web-qa-history').text()).toContain('新对话（草稿）')
+    await view.get('#web-qa-history').setValue(savedSession.id)
+    await flushPromises()
+    expect(view.get('.web-qa-panel').text()).toContain('历史回答')
+    await view.get('[data-action="new-session"]').trigger('click')
+    expect(view.get('textarea').element.value).toBe('未发出的问题')
+  })
+
   it('sends CSS slot coordinates with the current viewport on open and visual viewport resize', async () => {
     const viewport = new EventTarget()
     vi.stubGlobal('visualViewport', viewport)
@@ -230,13 +330,33 @@ describe('live web preview page', () => {
     vi.stubGlobal('matchMedia', () => ({ matches: true }))
     const view = await mountView()
     pushState?.({ ...emptyState, visible: true, url: page.lastFinalUrl })
+    await view.vm.$nextTick()
     await view.get('[aria-label="显示问答面板"]').trigger('click')
     window.dispatchEvent(new Event('resize'))
+    expect(preview.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ width: 0, height: 0 }))
+    await view.get('[aria-label="显示摘要面板"]').trigger('click')
     expect(preview.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ width: 0, height: 0 }))
     await view.get('[aria-label="显示网页面板"]').trigger('click')
     expect(preview.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({
       width: 900, height: 700, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
     }))
+  })
+
+  it('hides the native page for narrow history and opens selected pages back in the web pane', async () => {
+    vi.stubGlobal('matchMedia', () => ({ matches: true }))
+    vi.mocked(window.db.webQa.listPages).mockResolvedValue([page])
+    const view = await mountView()
+    await view.get('[data-action="history-page"]').trigger('click')
+    await flushPromises()
+    pushState?.({ ...emptyState, visible: true, url: page.lastFinalUrl })
+    await view.vm.$nextTick()
+    expect(view.get('[aria-label="显示网页面板"]').attributes('aria-pressed')).toBe('true')
+    await view.get('[aria-label="网页和对话历史"]').trigger('click')
+    expect(preview.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ width: 0, height: 0 }))
+    await view.get('[data-action="history-page"]').trigger('click')
+    await flushPromises()
+    expect(preview.open).toHaveBeenLastCalledWith(page.entryUrl, expect.objectContaining({ width: 900, height: 700 }))
+    expect(view.get('[aria-label="显示网页面板"]').attributes('aria-pressed')).toBe('true')
   })
 
   it('persists a page only after an explicit open and does not render cache controls', async () => {
@@ -318,7 +438,7 @@ describe('live web preview page', () => {
     expect(target.text()).toContain(nextUrl)
     expect(target.text()).toContain('新对话')
     expect(panel.text()).not.toContain('历史回答')
-    expect(panel.get('#web-qa-history').text()).not.toContain('历史问题')
+    expect(view.get('#web-qa-history').text()).not.toContain('历史问题')
     expect(input.element.value).toBe('')
     await input.setValue('第二页草稿')
     await navigate(page.lastFinalUrl, 3)
@@ -476,7 +596,7 @@ describe('live web preview page', () => {
     expect.soft(view.get('textarea').element.disabled).toBe(false)
     read.resolve(liveSource())
     await flushPromises()
-    expect(address.element.value).toBe(nextUrl)
+    expect(view.get<HTMLInputElement>('[aria-label="网页地址"]').element.value).toBe(nextUrl)
     expect(view.get('.web-qa-panel').text()).toContain(nextUrl)
   })
 
@@ -519,7 +639,9 @@ describe('live web preview page', () => {
     const comparisonText = /原文一致|原文已变化|暂无法比较|脚本阻止读取/
     expect(qa.get('.msg-source').text()).toContain(savedSourceHash)
     expect(qa.text()).toContain('历史回答')
-    expect(qa.text()).toContain('PaperMind 将读取当前网页内容并发送给所选模型服务。网页本身不会保存，问答或摘要结果会保存在本机。')
+    await qa.get('[aria-label="模型与数据说明"]').trigger('click')
+    expect(qa.text()).toContain('发送给所选模型服务')
+    expect(qa.text()).toContain('不保存网页正文')
     expect.soft(qa.text()).not.toMatch(comparisonText)
     await view.findAll('.right-tab')[1].trigger('click')
     await flushPromises()
@@ -528,7 +650,7 @@ describe('live web preview page', () => {
     expect(panel.text()).toContain('已保存摘要')
     const readTime = new Date(summary.sourceReadAt).toLocaleString('zh-CN')
     expect(panel.get('.source-note').text()).toBe(`读取于 ${readTime} · ${summary.sourceUrl}`)
-    expect(panel.text()).toContain('根据当前网页重新生成摘要')
+    expect(view.get('[data-action="regenerate"]').attributes('aria-label')).toBe('重新生成摘要')
     const status = panel.get('.source-comparison[role="status"]').text()
     if (outcome === 'failed') {
       expect(status).toContain('暂无法比较')
@@ -584,8 +706,9 @@ describe('live web preview page', () => {
     vi.mocked(window.db.webQa.listPages).mockResolvedValue([page])
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue(new Error('cancel'))
     const view = await mountView()
-    await view.get('[data-action="history-page"]').setValue(page.id)
+    await view.get('[data-action="history-page"]').trigger('click')
     await flushPromises()
+    await view.get('[aria-label="网页和对话历史"]').trigger('click')
     await view.get('[data-action="remove-page"]').trigger('click')
 
     expect(confirm).toHaveBeenCalledWith(
@@ -593,6 +716,22 @@ describe('live web preview page', () => {
       '删除网页记录',
       expect.any(Object),
     )
+  })
+
+  it('keeps the delete confirmation above the native page and restores its bounds on cancellation', async () => {
+    vi.mocked(window.db.webQa.listPages).mockResolvedValue([page])
+    const confirm = Promise.withResolvers<never>()
+    vi.spyOn(ElMessageBox, 'confirm').mockReturnValue(confirm.promise)
+    const view = await mountView('/web-preview?page=page-1')
+    pushState?.({ ...emptyState, visible: true, url: page.lastFinalUrl })
+    await view.vm.$nextTick()
+    await view.get('[aria-label="网页和对话历史"]').trigger('click')
+    await view.get('[data-action="remove-page"]').trigger('click')
+    expect(preview.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ width: 0, height: 0 }))
+    confirm.reject(new Error('cancel'))
+    await flushPromises()
+    expect(preview.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ width: 900, height: 700 }))
+    expect(window.db.webQa.removePage).not.toHaveBeenCalled()
   })
 
   it('restores a page route by selecting stored state before reopening the website', async () => {
@@ -620,12 +759,12 @@ describe('live web preview page', () => {
     vi.mocked(window.db.webQa.listPages).mockResolvedValue([page])
     vi.mocked(preview.prepareSummary).mockRejectedValueOnce(new Error('网页公式未能就绪'))
     const view = await mountView()
-    await view.get('[data-action="history-page"]').setValue(page.id)
+    await view.get('[data-action="history-page"]').trigger('click')
     await flushPromises()
     pushState?.({ ...emptyState, visible: true, url: page.lastFinalUrl, navigationGeneration: 7 })
     await flushPromises()
     await view.findAll('.right-tab')[1].trigger('click')
-    await view.get('.abstract-state el-button').trigger('click')
+    await view.get('.abstract-state button').trigger('click')
     await flushPromises()
     expect(preview.prepareSummary).toHaveBeenCalledWith(expect.objectContaining({
       pageId: page.id, finalUrl: page.lastFinalUrl, navigationGeneration: 7,
@@ -635,7 +774,7 @@ describe('live web preview page', () => {
   it.each(['question', 'summary'])('freezes the selected provider before deferred navigation resolves for %s', async action => {
     vi.mocked(window.db.webQa.listPages).mockResolvedValue([page])
     const view = await mountView()
-    await view.get('[data-action="history-page"]').setValue(page.id)
+    await view.get('[data-action="history-page"]').trigger('click')
     await flushPromises()
     const finalUrl = 'https://new-owner.example/'
     const navigatedPage = { ...page, id: 'navigated', entryUrl: finalUrl, lastFinalUrl: finalUrl }
@@ -669,7 +808,7 @@ describe('live web preview page', () => {
       await view.get('[data-action="send-question"]').trigger('click')
     } else {
       await view.findAll('.right-tab')[1].trigger('click')
-      await view.get('.abstract-state el-button').trigger('click')
+      await view.get('.abstract-state button').trigger('click')
     }
     expect(release).toBeTypeOf('function')
     chat.chatProfileId = second.id
@@ -682,13 +821,13 @@ describe('live web preview page', () => {
   it('suppresses a summary error that arrives after the webview navigates', async () => {
     vi.mocked(window.db.webQa.listPages).mockResolvedValue([page])
     const view = await mountView()
-    await view.get('[data-action="history-page"]').setValue(page.id)
+    await view.get('[data-action="history-page"]').trigger('click')
     await flushPromises()
     pushState?.({ ...emptyState, visible: true, url: page.lastFinalUrl, navigationGeneration: 7 })
     let reject!: (reason: Error) => void
     vi.mocked(preview.prepareSummary).mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail }))
     await view.findAll('.right-tab')[1].trigger('click')
-    await view.get('.abstract-state el-button').trigger('click')
+    await view.get('.abstract-state button').trigger('click')
     await flushPromises()
     pushState?.({ ...emptyState, visible: true, url: 'https://other.example/', navigationGeneration: 8 })
     reject(new Error('OLD preparation error'))
@@ -699,7 +838,7 @@ describe('live web preview page', () => {
     const { db, repo } = storedSummaries()
     try {
       const view = await mountView()
-      await view.get('[data-action="history-page"]').setValue(page.id)
+      await view.get('[data-action="history-page"]').trigger('click')
       await flushPromises()
       pushState?.({ ...emptyState, visible: true, url: page.lastFinalUrl, navigationGeneration: 7 })
       const source = { sourceUrl: page.lastFinalUrl, sourceTitle: 'Title', sourceHash: 'b'.repeat(64), sourceReadAt: 1 }
@@ -711,7 +850,7 @@ describe('live web preview page', () => {
       let fail!: (cause: Error) => void
       vi.mocked(requestParsedSummary).mockReset().mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject }))
       await view.findAll('.right-tab')[1].trigger('click')
-      await view.get('.abstract-state el-button').trigger('click')
+      await view.get('.abstract-state button').trigger('click')
       await flushPromises()
       expect(repo.listByPage(page.id)[0].status).toBe('generating')
       pushState?.({ ...emptyState, visible: true, url: 'https://other.example/b', navigationGeneration: 8 })
@@ -745,7 +884,7 @@ describe('live web preview page', () => {
       await flushPromises()
       expect(view.get<HTMLSelectElement>('#web-summary-history').element.value).toBe(old.id)
 
-      await view.get('.summary-heading el-button').trigger('click')
+      await view.get('[data-action="regenerate"]').trigger('click')
       await flushPromises()
 
       const [latest, previous] = repo.listByPage(page.id)

@@ -1,25 +1,12 @@
 <template>
-  <div class="chat-panel">
+  <div class="chat-panel chat-thread">
     <div class="chat-messages" ref="messagesRef" aria-live="polite" @scroll="onScroll">
-      <div v-if="!conversation || conversation.messages.length === 0" class="chat-empty">
-        <img class="empty-visual" :src="paperMindMark" alt="" />
-        <h2 class="font-display">{{ conversation ? '读到这里，想问些什么？' : '与论文展开对话' }}</h2>
-        <p>{{ conversation?.documentIds.length ? '从一个问题开始，理解论文背后的思路。\n也可以选中原文，把具体段落带入对话。' : '选择感兴趣的论文，梳理观点、比较方法，\n或从一个研究问题开始探索。' }}</p>
-        <div v-if="conversation?.documentIds.length" class="starter-questions">
-          <button v-for="starter in starterQuestions" :key="starter.label" type="button" class="starter-question" @click="choosePrompt(starter.question)">
-            <span>{{ starter.label }}</span><el-icon aria-hidden="true"><ArrowRight /></el-icon>
-          </button>
-        </div>
-        <el-button v-if="!conversation" class="start-conversation" @click="$emit('create')">开始新对话</el-button>
+      <div v-if="!conversation" class="chat-empty">
+        <el-button @click="emit('create')"><UiIcon name="pen" :size="16" />新对话</el-button>
       </div>
-
       <div v-for="(msg, index) in displayMessages" :key="msg.id" class="message" :class="msg.role">
-        <div class="msg-avatar" aria-hidden="true">
-          <span v-if="msg.role === 'user'">你</span>
-          <img v-else :src="paperMindMarkLight" alt="" />
-        </div>
+        <ChatAvatar :role="msg.role" />
         <div class="msg-body">
-          <div v-if="msg.role === 'assistant'" class="msg-author">PaperMind</div>
           <MarkdownContent v-if="msg.content" class="msg-content" :class="{ 'is-streaming': msg.streaming }" :content="msg.content" @open-source="emit('open-source', $event)" />
           <template v-if="msg.runStatus === 'preparing' || (msg.runStatus === 'streaming' && !msg.content)">
             <div class="typing" role="status" :aria-label="preparationLabel"><span /><span /><span /></div>
@@ -45,20 +32,24 @@
             <span>回答已达长度上限</span>
             <el-button size="small" text :loading="continuing === msg.id" @click="continueMsg(msg)">继续</el-button>
           </div>
-          <div v-if="msg.sources?.length" class="msg-sources">
-            <span class="sources-label"><el-icon aria-hidden="true"><Link /></el-icon> 参考来源</span>
-            <span
-              v-for="({ source, label, title }, i) in sourceChips[index]"
-              :key="i"
-              class="source-chip"
-              :title="title"
-              :aria-label="title"
-              :class="{ 'is-jumpable': isJumpable(source) }"
-              :role="isJumpable(source) ? 'button' : undefined"
-              :tabindex="isJumpable(source) ? 0 : undefined"
-              @click="isJumpable(source) && emit('open-source', source)"
-              @keydown.enter="isJumpable(source) && emit('open-source', source)"
-            >{{ label }}</span>
+          <div v-if="msg.sources?.length || canCopy(msg, index)" class="response-tools">
+            <div v-if="msg.sources?.length" class="msg-sources">
+              <span class="sources-label"><UiIcon name="book" :size="16" /><span>参考来源</span></span>
+              <span
+                v-for="({ source, label, title }, i) in sourceChips[index]"
+                :key="i"
+                class="source-chip"
+                :title="title"
+                :aria-label="title"
+                :class="{ 'is-jumpable': isJumpable(source) }"
+                :role="isJumpable(source) ? 'button' : undefined"
+                :tabindex="isJumpable(source) ? 0 : undefined"
+                @click="isJumpable(source) && emit('open-source', source)"
+                @keydown.enter="isJumpable(source) && emit('open-source', source)"
+                @keydown.space.prevent="isJumpable(source) && emit('open-source', source)"
+              >{{ label }}</span>
+            </div>
+            <ChatCopyButton v-if="canCopy(msg, index)" :content="msg.content" />
           </div>
         </div>
       </div>
@@ -83,16 +74,29 @@
           name="chat-message"
           autocomplete="off"
           :disabled="!conversation"
-          :placeholder="conversation ? '围绕论文提问…' : '新建对话后，即可在这里提问…'"
+          placeholder="向论文提问…"
           aria-label="输入问题"
+          aria-description="Enter 发送，Shift + Enter 换行"
           @keydown.enter="handleEnter"
         />
-        <div class="composer-footer">
-          <ChatProfileSelect class="composer-model" :profiles="chatStore.profiles" :model-value="chatStore.chatProfile?.id || ''" :disabled="loading || isRunActive" @update:model-value="chatStore.setChatProfileId($event)" />
-          <span class="input-hint">Enter 发送<span class="newline-hint">，Shift + Enter 换行</span></span>
-          <el-button v-if="isRunActive" size="small" text aria-label="停止生成" @click="stopRun">停止</el-button>
-          <el-button type="primary" :loading="loading" :disabled="!input.trim() || !conversation || isRunActive" aria-label="发送消息" @click="send" class="send-btn"><el-icon><Top /></el-icon></el-button>
-        </div>
+        <ChatComposerFooter :starters="starterQuestions" :disabled="!conversation?.documentIds.length || loading || isRunActive" @choose="choosePrompt">
+          <ChatProfileSelect :profiles="chatStore.profiles" :model-value="chatStore.chatProfile?.id || ''" :disabled="loading || isRunActive" @update:model-value="chatStore.setChatProfileId($event)" />
+          <template #privacy>
+            <p>问题、相关对话和选中的论文片段会发送给模型服务。</p>
+            <p>启用 JEV 时，检索问题和候选片段也会发送给该服务。</p>
+          </template>
+          <template #actions>
+            <button v-if="isRunActive" type="button" class="stop-button" aria-label="停止生成" @click="stopRun">停止</button>
+            <button
+              v-else type="button" class="send-btn send-button" :class="{ 'is-loading': loading }"
+              :disabled="loading || !input.trim() || !conversation" :aria-busy="loading"
+              aria-label="发送消息" title="Enter 发送，Shift + Enter 换行" @click="send"
+            >
+              <Loading v-if="loading" class="is-loading" aria-hidden="true" />
+              <UiIcon v-else name="send" />
+            </button>
+          </template>
+        </ChatComposerFooter>
       </div>
     </div>
   </div>
@@ -103,17 +107,18 @@ import { ref, computed, watch } from 'vue'
 import { useChatScroll } from '../utils/chatScroll'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Link, Document, Close, Top, ArrowRight } from '@element-plus/icons-vue'
+import { Document, Close, Loading } from '@element-plus/icons-vue'
 import { useChatStore, type Conversation, type Message } from '../stores/chat'
 import { useDocumentStore } from '../stores/document'
 import MarkdownContent from './MarkdownContent.vue'
+import ChatAvatar from './ChatAvatar.vue'
+import ChatComposerFooter from './ChatComposerFooter.vue'
+import ChatCopyButton from './ChatCopyButton.vue'
 import ChatProfileSelect from './ChatProfileSelect.vue'
+import UiIcon from './UiIcon.vue'
 import { useChatDraftStore } from '../stores/chatDrafts'
 import { isLegacyAbstractContext, LEGACY_ABSTRACT_NOTICE } from '../utils/chatContext'
 import { dedupeSourceRefs, isJumpable, type SourceRef } from '../utils/sourceRef'
-
-const paperMindMark = new URL('../../assets/brand/papermind-mark.svg', import.meta.url).href
-const paperMindMarkLight = new URL('../../assets/brand/papermind-mark-light.svg', import.meta.url).href
 
 const props = defineProps<{ conversation: Conversation | null }>()
 const emit = defineEmits<{ (e: 'create'): void; (e: 'open-source', ref: SourceRef): void }>()
@@ -133,6 +138,11 @@ const legacyAbstracts = computed(() => {
     return legacyQuestion || isLegacyAbstractContext(message.context)
   })
 })
+
+function canCopy(message: Message, index: number) {
+  return message.role === 'assistant' && !!message.content && !legacyAbstracts.value[index]
+    && !message.streaming && message.runStatus !== 'preparing' && message.runStatus !== 'streaming'
+}
 
 const sourceChips = computed(() => {
   const messages = props.conversation?.messages ?? []
@@ -176,7 +186,7 @@ const starterQuestions = [
 ]
 
 function choosePrompt(question: string) {
-  input.value = question
+  input.value = input.value ? input.value + '\n' + question : question
   inputRef.value?.focus()
 }
 const loading = computed(() => !!props.conversation && draftStore.sending.has(props.conversation.id))
@@ -279,165 +289,22 @@ async function send() {
 </script>
 
 <style scoped>
-.back-to-bottom { align-self: center; margin: 6px; padding: 6px 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg-base); color: var(--accent); cursor: pointer; font-size: 12px; }
-.chat-panel { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; overflow: hidden; background: var(--bg-surface); }
-.chat-messages { flex: 1; min-height: 0; overflow-y: auto; padding: 28px 24px; display: flex; flex-direction: column; gap: 28px; }
-.chat-empty { width: 100%; max-width: 380px; margin: auto; padding: 20px 0; display: flex; flex-direction: column; align-items: center; text-align: center; }
-.empty-visual { display: block; width: 64px; height: 64px; margin-bottom: 24px; object-fit: contain; }
-.chat-empty h2 { font-size: 24px; font-weight: 500; line-height: 1.5; color: var(--text-primary); }
-.chat-empty p { margin-top: 12px; font-size: 12px; line-height: 1.95; color: var(--text-muted); white-space: pre-line; }
-.starter-questions { display: flex; flex-direction: column; gap: 8px; width: 100%; max-width: 280px; margin-top: 28px; }
-.starter-question { display: flex; justify-content: space-between; align-items: center; gap: 16px; border: 1px solid var(--border); background: transparent; border-radius: 7px; padding: 11px 14px; color: var(--text-secondary); text-align: left; font-size: 12px; cursor: pointer; transition: background 0.15s, border-color 0.15s; }
-.starter-question > .el-icon { color: var(--text-muted); font-size: 12px; }
-.starter-question:hover { border-color: var(--border-light); background: var(--bg-base); color: var(--accent); }
-.start-conversation { margin-top: 25px; }
-.message { display: flex; gap: 10px; }
-.message.user { flex-direction: row-reverse; }
-.msg-avatar { width: 28px; height: 28px; border-radius: 6px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; font-size: 22px; color: var(--bg-surface); background: var(--accent); line-height: 1; }
-.msg-avatar img { display: block; width: 26px; height: 26px; }
-.message.user .msg-avatar { font-size: 11px; background: var(--bg-elevated); color: var(--text-secondary); border: 1px solid var(--border); }
-.msg-body { max-width: calc(100% - 38px); min-width: 0; flex: 1; }
-.message.user .msg-body { flex: 0 1 auto; max-width: 85%; }
-.msg-author { font-size: 11px; font-weight: 600; color: var(--accent); margin: 5px 0 10px; }
-.msg-content { font-size: 14px; line-height: 1.9; color: var(--text-primary); overflow-wrap: anywhere; }
-.msg-content.is-streaming::after { content: '▍'; margin-left: 2px; color: var(--accent); animation: caret-blink 1s steps(2) infinite; }
-@keyframes caret-blink { 50% { opacity: 0; } }
+.chat-empty { height: 100%; display: grid; place-items: center; }
+.preparation-status { font-size: 12px; color: var(--text-secondary); }
 .msg-error { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--danger-dim); border-radius: 8px; background: var(--danger-dim); }
 .msg-error-text { font-size: 12px; line-height: 1.7; color: var(--danger); overflow-wrap: anywhere; }
 .msg-error-actions { display: flex; gap: 8px; margin-top: 8px; }
 .msg-run-status { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; color: var(--text-muted); }
-.message.user .msg-content { background: var(--bg-elevated); border: 1px solid var(--border); padding: 11px 15px; border-radius: 10px 3px 10px 10px; font-size: 13px; line-height: 1.8; }
-.msg-content :deep(code) {
-  background: var(--bg-elevated);
-  padding: 1px 5px;
-  border-radius: 4px;
-  font-size: 13px;
-}
-
-.msg-content :deep(p) { margin: 0 0 0.75em; }
-.msg-content :deep(p:last-child) { margin-bottom: 0; }
-
-.msg-content :deep(h1),
-.msg-content :deep(h2),
-.msg-content :deep(h3),
-.msg-content :deep(h4),
-.msg-content :deep(h5),
-.msg-content :deep(h6) {
-  margin: 1em 0 0.5em;
-  color: var(--text-primary);
-  line-height: 1.35;
-}
-.msg-content :deep(h1:first-child),
-.msg-content :deep(h2:first-child),
-.msg-content :deep(h3:first-child) { margin-top: 0; }
-.msg-content :deep(h1) { font-size: 1.35em; }
-.msg-content :deep(h2) { font-size: 1.2em; }
-.msg-content :deep(h3) { font-size: 1.08em; }
-
-.msg-content :deep(ul),
-.msg-content :deep(ol) {
-  margin: 0.5em 0 0.75em;
-  padding-left: 1.5em;
-}
-.msg-content :deep(li + li) { margin-top: 0.25em; }
-.msg-content :deep(li > p) { margin-bottom: 0.35em; }
-
-.msg-content :deep(blockquote) {
-  margin: 0.75em 0;
-  padding: 0.25em 0 0.25em 0.9em;
-  color: var(--text-secondary);
-  border-left: 3px solid var(--accent);
-}
-
-.msg-content :deep(pre) {
-  margin: 0.75em 0;
-  padding: 12px 14px;
-  overflow-x: auto;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  line-height: 1.5;
-}
-.msg-content :deep(pre code) {
-  padding: 0;
-  background: transparent;
-  white-space: pre;
-}
-
-.msg-content :deep(.katex-display) {
-  margin: 0.85em 0;
-  padding: 0.2em 0;
-  overflow-x: auto;
-  overflow-y: hidden;
-}
-
-.msg-content :deep(table) {
-  display: block;
-  width: max-content;
-  max-width: 100%;
-  margin: 0.75em 0;
-  overflow-x: auto;
-  border-collapse: collapse;
-}
-.msg-content :deep(th),
-.msg-content :deep(td) {
-  padding: 6px 9px;
-  border: 1px solid var(--border);
-  text-align: left;
-}
-.msg-content :deep(th) { background: var(--bg-elevated); }
-
-.msg-content :deep(a) {
-  color: var(--accent);
-  text-decoration: none;
-  overflow-wrap: anywhere;
-}
-.msg-content :deep(a:hover) { text-decoration: underline; }
-.msg-content :deep(hr) {
-  margin: 1em 0;
-  border: 0;
-  border-top: 1px solid var(--border);
-}
-
-
-.msg-content :deep(img) { max-width: 100%; height: auto; }
-.msg-sources { font-size: 11px; color: var(--text-muted); margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.msg-sources { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text-muted); min-width: 0; }
 .msg-truncated { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; color: var(--gold); }
-.sources-label { display: flex; align-items: center; gap: 4px; margin-right: 4px; }
-.source-chip { background: var(--bg-base); padding: 3px 7px; border-radius: 4px; color: var(--text-secondary); border: 1px solid var(--border); overflow-wrap: anywhere; }
-.source-chip.is-jumpable { cursor: pointer; }
-.source-chip.is-jumpable:hover { border-color: var(--accent); color: var(--accent); }
-.typing { padding: 10px 0; display: flex; gap: 5px; width: fit-content; }
-.typing span { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); opacity: 0.45; animation: pulse 1.3s infinite; }
-.typing span:nth-child(2) { animation-delay: 0.2s; }
-.typing span:nth-child(3) { animation-delay: 0.4s; }
-@keyframes pulse { 0%, 60%, 100% { opacity: 0.3; } 30% { opacity: 1; } }
-.composer-wrap { flex-shrink: 0; padding: 0 20px 20px; }
-.chat-input-area { position: relative; border: 1px solid var(--border-light); border-radius: 11px; background: var(--bg-surface); box-shadow: var(--shadow-sm); transition: border-color 0.15s, box-shadow 0.15s; }
-.chat-input-area:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim); }
-.chat-input-area :deep(.el-textarea__inner) { background: transparent; border: 0; box-shadow: none; padding: 15px 15px 8px; font-size: 13px; line-height: 1.8; }
-.chat-input-area :deep(.el-textarea.is-disabled .el-textarea__inner) { background: transparent; }
-.context-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 10px 0; }
-.context-chip { display: flex; align-items: center; gap: 6px; padding: 5px 7px; background: var(--gold-dim); border: 1px solid #e2d2ab; border-radius: 5px; font-size: 11px; color: var(--gold); max-width: 100%; }
+.sources-label { display: flex; align-items: center; gap: 4px; color: var(--pine); }
+.sources-label span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.source-chip { padding: 3px 4px; border-radius: 5px; overflow-wrap: anywhere; }
+.source-chip.is-jumpable { color: var(--pine); cursor: pointer; }
+.source-chip.is-jumpable:hover { background: var(--bg-question); }
+.context-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 0 8px; max-height: 20vh; overflow: auto; }
+.context-chip { display: flex; align-items: center; gap: 6px; padding: 3px 7px; background: var(--gold-dim); border-radius: 5px; font-size: 12px; color: var(--gold); max-width: 100%; }
 .chip-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .chip-close { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; flex-shrink: 0; border: 0; background: transparent; color: inherit; cursor: pointer; border-radius: 4px; }
 .chip-close:hover { color: var(--danger); }
-.composer-footer { display: flex; align-items: center; gap: 10px; padding: 0 10px 10px 14px; }
-.composer-model { max-width: 42%; }
-.input-hint { font-size: 10px; color: var(--text-muted); margin-left: auto; white-space: nowrap; }
-.send-btn { width: 32px; height: 32px; padding: 0; flex-shrink: 0; border-radius: 7px; }
-.send-btn .el-icon { font-size: 17px; }
-@container (max-width: 480px) {
-  .newline-hint { display: none; }
-  .composer-model { max-width: 50%; }
-}
-@media (max-width: 900px) {
-  .chat-messages { padding: 22px 18px; gap: 24px; }
-  .composer-wrap { padding-left: 14px; padding-right: 14px; }
-  .newline-hint { display: none; }
-}
-@media (max-width: 520px) {
-  .chat-empty h2 { font-size: 23px; }
-  .chat-messages { padding: 20px 16px; }
-}
 </style>

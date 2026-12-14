@@ -368,6 +368,40 @@ describe('historical live webpage summaries', () => {
     panel.unmount()
   })
 
+  it('keeps provenance accessible without duplicating titles or hiding source changes', async () => {
+    const h = harness()
+    const selected = await h.controller.generate()
+    const older = { ...selected, id: 'older', content: '正文' }
+    const panel = mount(WebAbstractPanel, {
+      props: {
+        page: page(), summaries: [selected, older], selected, busy: false, loading: false,
+        progress: '', error: '', sourceMatch: 'same', comparisonError: '', headerActions: true,
+      },
+      global: { stubs: { ElButton: { template: '<button><slot /></button>' } } },
+    })
+    expect(panel.get('article h1').text()).toBe('Summary')
+    expect(panel.find('.summary-heading h2').exists()).toBe(false)
+    expect(panel.get('.source summary').text()).toBe('example.org')
+    expect(panel.get('.source .source-note').text()).toContain(selected.sourceUrl)
+    expect(panel.find('.source .same').exists()).toBe(true)
+    expect(panel.text()).not.toContain('重新生成')
+    const privacy = panel.get('details.privacy')
+    await privacy.get('summary').trigger('click')
+    expect(privacy.attributes('open')).toBeDefined()
+    await privacy.get('summary').trigger('keydown.esc')
+    expect(privacy.attributes('open')).toBeUndefined()
+    await panel.get('select').setValue('older')
+    expect(panel.emitted('select-summary')).toEqual([['older']])
+    await panel.setProps({ selected: older, sourceMatch: 'changed' })
+    expect(panel.get('.summary-heading h2').text()).toBe(older.sourceTitle)
+    expect(panel.get('.summary-heading > .changed').text()).toContain('原文已变化')
+    await panel.setProps({ busy: true, progress: '正在生成' })
+    expect(panel.get('.progress').text()).toContain('正在生成')
+    await panel.get('.progress button').trigger('click')
+    expect(panel.emitted('stop')).toHaveLength(1)
+    panel.unmount()
+  })
+
   it('resolves persisted web assets only through the web summary repository', async () => {
     const h = harness()
 

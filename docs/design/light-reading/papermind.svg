@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="PaperMind">
+  <circle cx="32" cy="32" r="32" fill="#F6E7D4"/>
+  <g stroke="#684329" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round">
+    <path fill="#CC9661" d="M16 19q0-5 5-5h16l10 12v23q0 5-5 5H21q-5 0-5-5Z" transform="rotate(-10 31 34)"/>
+    <path fill="#FFFDF6" d="M19 16q0-5 5-5h14l12 12v22q0 5-5 5H28l-9 5Z"/>
+    <path fill="#EBBC83" d="M38 11v8q0 4 4 4h8"/>
+    <path stroke-width="3.7" d="M28 29v4m13-4v4"/>
+    <path d="M31 39q3.5 3.5 7 0"/>
+  </g>
+</svg>

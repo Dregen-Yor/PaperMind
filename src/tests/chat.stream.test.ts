@@ -242,7 +242,8 @@ describe('ChatPanel 流式呈现（#6）', () => {
     answerCreated.resolve()
     await vi.waitFor(() => expect(conversation.messages.at(-1)?.runStatus).toBe('streaming'))
     await flushPromises()
-    expect(wrapper.findAll('.msg-author')).toHaveLength(1)
+    expect(wrapper.findAll('.msg-avatar[alt="PaperMind"]')).toHaveLength(1)
+    expect(wrapper.findAll('.msg-avatar[alt="你"]')).toHaveLength(1)
     expect(answer.find('.typing').exists()).toBe(true)
 
     controller!.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content: '你好' } }] })}\n\n`))
