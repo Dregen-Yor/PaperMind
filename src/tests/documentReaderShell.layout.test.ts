@@ -84,7 +84,10 @@ app.whenReady().then(async () => {
     expect(result.ready.hostInert).toBe(false)
     expect(result.duringRestore.height).toBe(result.ready.height)
     expect(result.duringRestore.width).toBe(result.ready.width)
-    expect(result.ready.scrollTop).toBeCloseTo((4000 - result.ready.height) * 0.5, 0)
+    // Chromium snaps a half-pixel midpoint to the nearest physical pixel at 1×.
+    const midpoint = (4000 - result.ready.height) / 2
+    expect(Math.abs(result.ready.scrollTop - midpoint)).toBeLessThanOrEqual(0.5)
+    expect(result.ready.scrollTop).toBe(result.duringRestore.scrollTop)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

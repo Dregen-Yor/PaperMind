@@ -55,6 +55,8 @@ vi.mock('electron', () => ({
 }))
 vi.mock('../../electron/db', () => ({ initDb: vi.fn() }))
 vi.mock('../../electron/ipc', () => ({ registerIpc: vi.fn() }))
+// A simulated platform must not select the native Sharp binary used by web previews.
+vi.mock('../../electron/webPreview', () => ({ registerPreviewWindow: vi.fn(), unregisterPreviewWindow: vi.fn() }))
 
 const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')!
 afterEach(() => {
