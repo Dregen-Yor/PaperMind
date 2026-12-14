@@ -22,6 +22,11 @@ it('keeps all selected papers visible across knowledge bases, including missing 
   expect(selected.text()).toContain('论文记录已缺失')
   await selected.get('[aria-label="移除论文 missing"]').trigger('click')
   expect(wrapper.emitted('toggle-paper')?.[0]).toEqual(['missing'])
+
+  await wrapper.setProps({ activeKbId: 'other-kb', selectedDocumentIds: ['other'] })
+  expect(wrapper.find('[aria-label="已选论文"]').exists()).toBe(false)
+  expect(wrapper.get('.pli-title').text()).toBe('Other library paper')
+  expect((wrapper.get('input[type="checkbox"]').element as HTMLInputElement).checked).toBe(true)
 })
 
 it('does not drag the reader down when streaming while they scroll through history', async () => {
@@ -41,10 +46,43 @@ it('does not drag the reader down when streaming while they scroll through histo
   expect(scroll.scrollTop).toBe(1000)
 })
 
+it('keeps starter questions and data details available without filling an empty paper chat', async () => {
+  const conversation: Conversation = { id: 'one', title: '', documentIds: ['paper'], createdAt: 0, messages: [] }
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div />' } }] })
+  await router.push('/')
+  wrapper = mount(ChatPanel, {
+    attachTo: document.body,
+    props: { conversation },
+    global: { plugins: [createPinia(), router, ElementPlus] },
+  })
+  expect(wrapper.get('.chat-messages').text()).toBe('')
+  expect(wrapper.find('.starter-question').exists()).toBe(false)
+  expect(wrapper.find('.privacy-note').exists()).toBe(false)
+  expect(wrapper.text()).not.toContain('Shift + Enter')
+
+  await wrapper.get('textarea').setValue('请用中文回答。')
+  const prompts = wrapper.get('[aria-label="快捷问题"]')
+  await prompts.trigger('click')
+  expect(prompts.attributes('aria-expanded')).toBe('true')
+  await wrapper.get('.starter-question').trigger('click')
+  expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('请用中文回答。\n这篇论文解决了什么问题？请概括它的核心贡献。')
+  expect(prompts.attributes('aria-expanded')).toBe('false')
+  expect(conversation.messages).toHaveLength(0)
+
+  const privacy = wrapper.get('[aria-label="模型与数据说明"]')
+  await privacy.trigger('click')
+  const note = wrapper.get('.privacy-note')
+  expect(note.text()).toContain('发送给模型服务')
+  expect(note.text()).toContain('JEV')
+  await note.trigger('keydown.esc')
+  expect(wrapper.find('.privacy-note').exists()).toBe(false)
+  expect(document.activeElement).toBe(privacy.element)
+})
+
 describe('web question keyboard', () => {
   it('uses Enter to send but protects Shift+Enter and IME composition', async () => {
     wrapper = mount(WebQaPanel, {
-      props: { session: null, sessions: [], busy: false, error: '', streamedText: '', canAsk: true, modelName: '' },
+      props: { session: null, busy: false, error: '', streamedText: '', canAsk: true, modelName: '' },
       global: { plugins: [createPinia()] },
     })
     const input = wrapper.get('textarea')
@@ -54,6 +92,6 @@ describe('web question keyboard', () => {
     expect(wrapper.emitted('send')).toBeUndefined()
     await input.trigger('keydown', { key: 'Enter' })
     expect(wrapper.emitted('send')).toEqual([['question']])
-    expect(wrapper.text()).toContain('Shift + Enter 换行')
+    expect(input.attributes('aria-description')).toContain('Shift + Enter 换行')
   })
 })

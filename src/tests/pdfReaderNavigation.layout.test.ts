@@ -61,7 +61,11 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'papermind-document', privileges
 app.whenReady().then(async () => {
   app.dock?.hide()
   protocol.handle('papermind-document', () => new Response(readFileSync(join(__dirname, 'navigation.pdf')), { headers: { 'Content-Type': 'application/pdf', 'Access-Control-Allow-Origin': '*' } }))
-  const window = new BrowserWindow({ width: 390, height: 844, show: false, webPreferences: { backgroundThrottling: false, sandbox: true, contextIsolation: true, nodeIntegration: false } })
+  // Give Chromium a visible surface in the private Xvfb display so smooth scroll animations advance.
+  const window = new BrowserWindow({
+    width: 390, height: 844, show: ${requiresDisplay},
+    webPreferences: { backgroundThrottling: false, sandbox: true, contextIsolation: true, nodeIntegration: false },
+  })
   const messages = []
   window.webContents.on('console-message', event => messages.push(event.message))
   try {

@@ -13,6 +13,8 @@
 | [ChatView](../../src/views/ChatView.vue) | `/chat` | 对话、选定论文与外部上下文 |
 | [SettingsView](../../src/views/SettingsView.vue) | `/settings` | 模型与检索配置、连接测试、备份与清空 |
 
+[ChatPanel](../../src/components/ChatPanel.vue) 用于论文问答和 PDF 侧栏。[WebQaPanel](../../src/components/WebQaPanel.vue) 按轮次展示网页来源。两者共用 [ChatAvatar](../../src/components/ChatAvatar.vue)、[ChatComposerFooter](../../src/components/ChatComposerFooter.vue) 和[对话样式](../../src/styles/chat.css)，草稿仍由各自的 store 管理。
+
 `src/components/document/` 包含共享的 `DocumentReaderShell.vue`、`RendererHost.vue` 和 3 个适配器。生命周期和控件归属见[统一阅读器契约](./overview.md#统一阅读器契约)。
 
 | 适配器 | 工作范围 |

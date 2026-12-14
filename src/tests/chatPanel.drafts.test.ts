@@ -4,6 +4,7 @@ import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import ElementPlus, { ElMessage } from 'element-plus'
 import ChatPanel from '../components/ChatPanel.vue'
+import { modelIconUrl } from '../utils/modelIcons'
 import { useChatStore, type Conversation } from '../stores/chat'
 import { useChatDraftStore } from '../stores/chatDrafts'
 
@@ -61,6 +62,29 @@ describe('conversation-owned composer drafts', () => {
     await flushPromises()
     const requests = vi.mocked(fetch).mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
     expect(requests.find(body => body.stream)?.model).toBe('second-model')
+  })
+
+  it('shows a short profile with a local model icon and keeps the full identity in the selector', async () => {
+    const store = useChatStore(pinia)
+    Object.assign(store.profiles[0], { name: '精读', provider: 'openai', model: 'deepseek-chat' })
+    const wrapper = await panel(conversation('model'))
+    expect(wrapper.get('.profile-name').text()).toBe('精读')
+    expect(wrapper.get('img.profile-icon').attributes('src')).toBe(modelIconUrl('openai', 'deepseek-chat', ''))
+    expect(wrapper.get('.profile-select option').text()).toBe('精读 · openai · deepseek-chat')
+  })
+
+  it('copies the finished answer separately from question and source controls', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const conv = conversation('copy')
+    conv.messages.push(
+      { id: 'a', role: 'user', content: '问题', timestamp: 1 },
+      { id: 'b', role: 'assistant', content: '精确**回答**', timestamp: 2, runStatus: 'completed' },
+    )
+    const wrapper = await panel(conv)
+    expect(wrapper.findAll('[aria-label="复制回答"]')).toHaveLength(1)
+    await wrapper.get('[aria-label="复制回答"]').trigger('click')
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('精确**回答**')
   })
 
   it.each(['constructor', '__proto__'])('owns drafts safely for persisted conversation ID %s', async id => {

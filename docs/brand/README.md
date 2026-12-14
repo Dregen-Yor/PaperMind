@@ -56,7 +56,7 @@
 
 ## 项目中的应用
 
-主方案已接入侧栏、问答头像、空白对话、设置页和 favicon。Electron 使用更新后的应用图标；Linux、macOS、Windows 的打包配置指向相应文件。
+主标志用于侧栏、设置页和 favicon。问答使用[捧书的读者](../../assets/brand/reader.svg)和[折角纸页](../../assets/brand/papermind.svg)分别表示用户和 PaperMind。网页起始页使用[书本与地球插画](../../assets/brand/web-reading.svg)。
 
 当前打包图标由 `assets/papermind-icon.svg` 生成到 `assets/icons/`：Linux 使用
 `assets/icons/linux/`，macOS 使用 `assets/icons/mac.icns`，Windows 使用

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>PaperMind 浅色界面预览</title>
+  <link rel="stylesheet" href="preview.css">
+</head>
+<body>
+  <nav id="review" aria-label="设计稿场景切换">
+    <strong>设计预览</strong>
+    <button data-view="first">首次打开</button>
+    <button data-view="home">最近网页</button>
+    <button data-view="chat">网页问答</button>
+    <button data-view="summary">网页摘要</button>
+    <button data-view="paper">论文问答</button>
+    <button data-view="library">文献库</button>
+    <label><input id="formal" type="checkbox">品牌头像</label>
+    <button data-do="hide" title="按 Esc 恢复预览条">隐藏预览条</button>
+  </nav>
+  <div id="app"></div>
+  <script src="preview.js"></script>
+</body>
+</html>

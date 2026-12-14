@@ -69,7 +69,7 @@
             <button v-for="action in documentErrorPresentation[state.error.code].actions" :key="action" type="button" :data-action="action" @click="recover(action)">{{ recoveryLabels[action] }}</button>
           </div>
         </div>
-        <div v-else-if="state.phase === 'idle'" class="reader-placeholder" role="status"><slot name="empty">选择一份文档开始阅读。</slot></div>
+        <div v-else-if="state.phase === 'idle'" class="reader-placeholder" role="status"><slot name="empty">暂无文档</slot></div>
         <RendererHost
           v-if="component && activeDocument"
           :class="{ 'is-initializing': busy }"
@@ -328,8 +328,8 @@ defineExpose({ reload, navigate: go, state, showExtension, switchPane })
 
 <style scoped>
 .document-reader-shell { display: flex; flex-direction: column; height: 100%; overflow: hidden; color: var(--text-primary); background: var(--bg-base); }
-.reader-topbar { display: flex; align-items: center; gap: 22px; padding: 18px 24px; min-height: 82px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
-.reader-heading { flex: 1; min-width: 0; border-left: 1px solid var(--border); padding-left: 22px; }
+.reader-topbar { display: flex; align-items: center; gap: 16px; padding: 11px 20px; min-height: 62px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.reader-heading { flex: 1; min-width: 0; border-left: 1px solid var(--border); padding-left: 16px; }
 .reader-title { font-size: 18px; font-weight: 600; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .reader-meta { margin-top: 5px; font-size: 11px; color: var(--text-muted); }
 button { padding: 8px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-secondary); font-size: 12px; cursor: pointer; }
@@ -344,8 +344,8 @@ button:focus-visible, input:focus-visible, [tabindex='-1']:focus-visible { outli
 .renderer-host.is-initializing { visibility: hidden; pointer-events: none; }
 .reader-loading { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
 .reader-extensions { flex: 1; min-width: 300px; display: flex; flex-direction: column; overflow: hidden; container-type: inline-size; background: var(--bg-surface); }
-.extension-tabs { display: flex; gap: clamp(10px, 2vw, 22px); padding: 0 20px; min-height: 51px; border-bottom: 1px solid var(--border); }
-.extension-tabs button { display: flex; align-items: center; gap: 7px; padding: 15px 1px 13px; border-radius: 0; border-bottom: 2px solid transparent; white-space: nowrap; }
+.extension-tabs { display: flex; gap: 20px; padding: 0 20px; min-height: 51px; border-bottom: 1px solid var(--border); }
+.extension-tabs button { display: flex; align-items: center; gap: 7px; font-size: 14px; font-weight: 500; padding: 12px 1px; border-radius: 0; border-bottom: 2px solid transparent; white-space: nowrap; }
 .extension-tabs button[aria-pressed='true'] { border-bottom-color: var(--accent); background: transparent; font-weight: 600; }
 .extension-content { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
 .reader-navigation { max-height: 45%; flex-shrink: 0; overflow: auto; padding: 10px 18px; background: var(--bg-surface); border-bottom: 1px solid var(--border); font-size: 12px; }
@@ -361,7 +361,12 @@ button:focus-visible, input:focus-visible, [tabindex='-1']:focus-visible { outli
 .reader-warning { padding: 10px 18px; font-size: 12px; background: var(--bg-surface); color: var(--text-secondary); }
 .reader-mode-switch { display: none; }
 .toolbar-icon { display: block; width: 14px; height: 14px; }
-.tab-icon { width: 15px; height: 15px; }
+.tab-icon { width: 16px; height: 16px; }
+@container (max-width: 370px) {
+  .extension-tabs { padding: 0 14px; gap: 15px; }
+  .extension-tabs button { font-size: 13px; }
+  .tab-icon { display: none; }
+}
 .page-indicator { color: var(--text-muted); white-space: nowrap; font-size: 12px; }
 .page-input { width: 3em; padding: 3px; border: 1px solid transparent; background: transparent; color: var(--text-primary); text-align: center; }
 .page-input:focus { border-color: var(--accent); outline: none; }
@@ -371,7 +376,7 @@ button:focus-visible, input:focus-visible, [tabindex='-1']:focus-visible { outli
 .resizer:hover, .resizer:focus-visible { background: var(--accent-dim); }
 @media (max-width: 800px) {
   .resizer { display: none; }
-  .reader-topbar { gap: 12px; padding: 15px 18px; min-height: 74px; }
+  .reader-topbar { gap: 10px; padding: 10px 15px; min-height: 56px; }
   .reader-heading { padding-left: 12px; }
   .reader-title { font-size: 16px; }
   .reader-mode-switch { display: flex; gap: 8px; padding: 7px 18px; border-bottom: 1px solid var(--border); background: var(--bg-surface); }

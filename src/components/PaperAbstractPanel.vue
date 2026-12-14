@@ -3,11 +3,7 @@
     <div v-if="loadingCache" class="abstract-state" role="status">正在读取已保存的摘要…</div>
 
     <div v-else :class="report ? 'abstract-document' : 'abstract-state abstract-empty'">
-      <template v-if="!report">
-        <div class="abstract-mark" aria-hidden="true"><el-icon><Document /></el-icon></div>
-        <h2>论文摘要</h2>
-      </template>
-      <header v-else class="abstract-document-header">
+      <header v-if="report" class="abstract-document-header">
         <h2>论文摘要 · {{ savedMode === 'quick' ? '速览' : '精读' }}</h2>
         <p>{{ savedDetails }}</p>
       </header>
@@ -50,7 +46,6 @@
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { Document } from '@element-plus/icons-vue'
 import MarkdownContent from './MarkdownContent.vue'
 import { useChatStore } from '../stores/chat'
 import { useVisualSummaryStore } from '../stores/visualSummary'
@@ -153,9 +148,8 @@ async function generate() {
 .abstract-panel { flex: 1; min-height: 0; overflow-y: auto; background: var(--bg-surface); }
 .abstract-state, .abstract-document { max-width: 760px; margin: 0 auto; padding: 34px 32px 64px; }
 .abstract-state { color: var(--text-secondary); font-size: 13px; }
-.abstract-empty { padding-top: min(13vh, 112px); text-align: left; }
-.abstract-mark { display: grid; place-items: center; width: 52px; height: 52px; margin-bottom: 28px; border: 1px solid var(--border-light); border-radius: 12px; color: var(--accent); background: var(--bg-base); font-size: 25px; }
-.abstract-empty h2, .abstract-document-header h2 { font-family: var(--font-reading); font-size: clamp(24px, 2.5vw, 31px); font-weight: 600; line-height: 1.3; color: var(--text-primary); }
+.abstract-empty { padding-top: min(13vh, 100px); text-align: center; }
+.abstract-document-header h2 { font-family: var(--font-reading); font-size: 25px; font-weight: 600; line-height: 1.3; color: var(--text-primary); }
 .abstract-modes { display: inline-flex; margin-top: 16px; padding: 3px; border-radius: 9px; background: var(--bg-elevated); }
 .abstract-modes label { position: relative; }
 .abstract-modes input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
@@ -165,12 +159,12 @@ async function generate() {
 .abstract-modes input:disabled { cursor: not-allowed; }
 .abstract-modes input:disabled + span { opacity: .7; }
 .abstract-actions { display: flex; align-items: center; flex-wrap: wrap; row-gap: 6px; margin-top: 12px; }
-.abstract-empty .abstract-actions .el-button:first-child { min-width: 128px; }
+.abstract-empty .abstract-actions { justify-content: center; margin-top: 22px; }
 .abstract-progress { margin-top: 18px; color: var(--text-secondary); line-height: 1.6; }
 .abstract-error { margin-top: 18px; color: var(--danger); font-size: 13px; line-height: 1.6; }
 .abstract-document-header { padding-bottom: 16px; border-bottom: 1px solid var(--border); }
 .abstract-document-header p { margin-top: 8px; color: var(--text-muted); font-size: 12px; }
-.abstract-content { padding-top: 26px; font-size: 14px; line-height: 1.9; }
+.abstract-content { padding-top: 26px; font-size: 15px; line-height: 1.85; }
 .quick-content :deep(.paper-evidence) { margin: 1rem 0 .5rem; padding-left: 0; border-left: 0; }
 .quick-content :deep(.paper-evidence--image .paper-evidence-label) { display: none; }
 .quick-content :deep(.paper-evidence--image figcaption) { justify-content: flex-end; padding-top: 4px; }

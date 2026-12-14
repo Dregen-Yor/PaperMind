@@ -2,11 +2,13 @@
   <DocumentReaderShell ref="reader" :document="source" :registry="registry" @recovery="recover" @select="onSelection">
     <template #heading>
       <h1 class="reader-title font-display" :title="entry?.title || entry?.sourceName">{{ entry?.title || entry?.sourceName || '文档阅读' }}</h1>
-      <p v-if="entry" class="reader-meta">{{ entry.creators.slice(0, 2).join(', ') || '作者信息待补充' }}<span v-if="entry.year">{{ entry.year }}</span></p>
+      <p v-if="entry && (entry.creators.length || entry.year)" class="reader-meta">
+        {{ entry.creators.slice(0, 2).join(', ') }}<span v-if="entry.year" :class="{ separated: entry.creators.length }">{{ entry.year }}</span>
+      </p>
     </template>
     <template #header-actions>
       <el-select v-if="entry" :model-value="entry.status" class="reading-status" size="small" aria-label="阅读状态" @update:model-value="updateStatus">
-        <el-option label="未读" value="unread" /><el-option label="阅读中" value="reading" /><el-option label="已完成" value="done" />
+        <el-option label="未读" value="unread" /><el-option label="在读" value="reading" /><el-option label="已读" value="done" />
       </el-select>
     </template>
     <template #empty>
@@ -26,7 +28,7 @@
         <el-select v-model="activeConversationId" size="small" placeholder="选择对话" aria-label="当前论文对话" class="conversation-select">
           <el-option v-for="conversation in conversations" :key="conversation.id" :label="conversation.title" :value="conversation.id" />
         </el-select>
-        <el-button size="small" text aria-label="新建论文对话" title="新建对话" @click="createConversation"><el-icon aria-hidden="true"><Plus /></el-icon></el-button>
+        <el-button size="small" text aria-label="新建论文对话" title="新建对话" @click="createConversation"><UiIcon name="pen" :size="17" /></el-button>
       </div>
       <ChatPanel ref="chatPanel" :conversation="activeConversation" @create="createConversation" @open-source="openSource" />
     </template>
@@ -49,7 +51,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Plus } from '@element-plus/icons-vue'
+import UiIcon from '../components/UiIcon.vue'
 import DocumentReaderShell from '../components/document/DocumentReaderShell.vue'
 import ChatPanel from '../components/ChatPanel.vue'
 import PaperAbstractPanel from '../components/PaperAbstractPanel.vue'
@@ -231,8 +233,8 @@ onBeforeUnmount(() => {
 <style scoped>
 .reader-title { font-size: 18px; font-weight: 600; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .reader-meta { margin-top: 5px; font-size: 11px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.reader-meta span { margin-left: 12px; padding-left: 12px; border-left: 1px solid var(--border); }
-.reading-status { width: 100px; flex-shrink: 0; }
+.reader-meta .separated { margin-left: 12px; padding-left: 12px; border-left: 1px solid var(--border); }
+.reading-status { width: 82px; flex-shrink: 0; }
 .conversation-notice { padding: 10px 20px; font-size: 11px; line-height: 1.6; color: var(--text-muted); }
 .chat-header { display: flex; align-items: center; gap: 8px; padding: 12px 20px 4px; flex-shrink: 0; }
 .conversation-select { flex: 1; min-width: 0; }
