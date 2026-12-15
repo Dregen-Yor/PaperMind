@@ -15,8 +15,8 @@ export const GROUNDING_INSTRUCTION = `Answer the user's question using the refer
 const GENERATE_HISTORY_WINDOW = 19
 const SENTENCE_CITATION_INSTRUCTION = `【必须遵守：句子级引用格式】
 参考内容中的每一句原文都以 [S1]、[S2] 等编号开头。
-- 你在回答中每写完一小段解释、关键结论、数据或公式说明后，必须紧跟对应的原文句子编号，例如：MLA 通过低秩联合压缩减少推理时的 KV 缓存占用 [S1][S3]。
-- 引用多句时写成 [S1][S2] 或 [S1, S2]（使用英文方括号）。
+- 每句论文结论、数据或公式说明只选最直接支持它的一句原文，在句末标点前写一个编号，例如：MLA 通过低秩联合压缩减少推理时的 KV 缓存占用 [S1]。
+- 不同结论需要不同证据时分句写。不要连续列出多个编号、手写页码或在文末附来源清单。
 - 只能引用参考内容中实际出现的编号；禁止编造编号，也不要自行输出 paper-source: 链接。
 - 仅在明确说明“参考内容未提及/无法确定”的句子后不加编号。`
 
