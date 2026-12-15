@@ -7,6 +7,7 @@
 | 设置键 | 所有权与用途 |
 |---|---|
 | `llm_profiles` | 对话模型列表。OpenAI 兼容接口和 Anthropic 需要 API Key，Ollama 可免填。论文与网页摘要都要求 OpenAI 兼容接口 |
+| `chat_reasoning_mode` | PDF 与网页问答共享快速（fast）、自动（auto，默认）、深度（deep）三档。自动根据问题长度和关键词选择快速或标准推理。已适配的 DeepSeek 和 OpenAI 直连模型使用原生参数，其余配置在手动模式下使用回答提示。仅用于最终问答，不改变检索、标题和摘要。 |
 | `llm_profile_chat` | 当前对话配置 ID。仍选中缺少密钥的非 Ollama 出厂配置时，成功保存另一可用配置会自动切换 |
 | `sag2_decision_config` | 检索决策的模式、根地址、模型和 API Key。未保存过配置时由对话模型决策，已保存的配置损坏时提示重新保存 |
 | `ek5_context_chars` | 沿用旧键保存 SAG2 参考内容上限，默认 120,000 字符，可设为 4,000 至 1,000,000，包含证据句编号 |
