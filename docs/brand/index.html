@@ -108,22 +108,22 @@
   <main class="sheet">
     <header class="masthead">
       <img src="../../assets/brand/papermind-wordmark.svg" alt="PaperMind">
-      <span class="edition">VISUAL IDENTITY · 2026.09</span>
+      <span class="edition">品牌标志 · 2026.12</span>
     </header>
     <div class="intro">
       <div>
         <p class="eyebrow">PaperMind · Logo design</p>
-        <h1>把提问，留在页间。</h1>
+        <h1>引页</h1>
       </div>
-      <p>为论文阅读与问答设计的「问页」标志。<br>一个打开内白的 P，延续米白与胡桃棕的学术气质。</p>
+      <p>左页翻起，右页收成后引号。<br>用一本书的轮廓，连接阅读与引用。</p>
     </div>
-    <section class="hero" aria-label="问页主标志，浅色与深色背景">
-      <div class="signature"><img src="../../assets/brand/papermind-logo.svg" alt="PaperMind 问页横版标志"></div>
-      <div class="reverse"><img src="../../assets/brand/papermind-mark-light.svg" alt="问页反白标志"></div>
+    <section class="hero" aria-label="引页主标志，浅色与深色背景">
+      <div class="signature"><img src="../../assets/brand/papermind-logo.svg" alt="PaperMind 引页横版标志"></div>
+      <div class="reverse"><img src="../../assets/brand/papermind-mark-light.svg" alt="引页反白标志"></div>
     </section>
     <section class="rationale">
-      <div><p class="eyebrow">Recommended direction</p><h2>问页 · Folio</h2></div>
-      <p>P 对应 PaperMind；斜向的页缝把封闭内白打开，也形成对话的入口。直线建立清晰轮廓，内弧保留柔和感。搭配衬线字标，让它同时适合学术阅读界面与独立应用图标。</p>
+      <div><h2>书页与引号</h2></div>
+      <p>书脊间留出一道空隙，左页的弧线向内折，右页向下弯成引号。在文献库里，标志以胡桃棕印在浅色侧栏上。桌面图标将书页反白，沿用相同的轮廓。</p>
     </section>
     <div class="section-label"><h2>应用与细节</h2><span>同一轮廓 · 不同尺寸</span></div>
     <section class="applications" aria-label="应用图标、尺寸与配色">
@@ -137,10 +137,10 @@
         <div class="size-row">
           <div class="size-example"><img src="../../public/papermind-favicon.svg" width="16" height="16" alt="16 像素网站图标"><span>16 px</span></div>
           <div class="size-example"><img src="../../assets/brand/papermind-mark.svg" width="24" height="24" alt="24 像素标志"><span>24 px</span></div>
-          <div class="size-example"><img src="../../assets/brand/papermind-mark.svg" width="32" height="32" alt="32 像素标志"><span>32 px</span></div>
+          <div class="size-example"><img src="../../assets/brand/papermind-mark.svg" width="36" height="36" alt="36 像素标志"><span>36 px</span></div>
           <div class="size-example"><img src="../../assets/brand/papermind-mark.svg" width="48" height="48" alt="48 像素标志"><span>48 px</span></div>
         </div>
-        <p class="caption">保留页缝与内白，适配侧栏和问答头像。</p>
+        <p class="caption">侧栏使用 36 px 单色标志，浏览器标签使用 16 px 图标。</p>
       </div>
       <div class="application">
         <p class="eyebrow">Colour</p>
@@ -153,7 +153,7 @@
       <button class="concept" data-concept="folio" aria-pressed="true">
         <span class="recommendation">推荐</span>
         <img src="../../assets/brand/concepts/folio/papermind-folio-icon-brand.svg" alt="">
-        <h3>01 / 问页</h3><p>以打开内白的 P 为记忆点，连接论文、阅读与提问。</p>
+        <h3>01 / 引页</h3><p>右页的弧形收尾借用了后引号的形状。</p>
       </button>
       <button class="concept" data-concept="open-leaf" aria-pressed="false">
         <img src="../../assets/brand/concepts/open-leaf/papermind-open-leaf-icon-brand.svg" alt="">
@@ -165,7 +165,7 @@
       </button>
     </section>
     <section class="playground" aria-label="标志交互预览">
-      <div class="preview" id="preview"><img id="preview-mark" src="../../assets/brand/concepts/folio/papermind-folio-icon-brand.svg" alt="问页标志预览"></div>
+      <div class="preview" id="preview"><img id="preview-mark" src="../../assets/brand/concepts/folio/papermind-folio-icon-brand.svg" alt="引页标志预览"></div>
       <div class="controls">
         <div class="theme-buttons" aria-label="背景">
           <button data-theme="brand" aria-pressed="true">米白</button>
@@ -185,7 +185,7 @@
   <script>
     let selectedConcept = 'folio'
     let selectedTone = 'brand'
-    const names = { folio: '问页', 'open-leaf': '文间', dialogue: '双引' }
+    const names = { folio: '引页', 'open-leaf': '文间', dialogue: '双引' }
     const backgrounds = { brand: '#fffdf8', reverse: '#73543c', black: '#ffffff' }
     function refresh() {
       const file = '../../assets/brand/concepts/' + selectedConcept + '/papermind-' + selectedConcept + '-icon-' + selectedTone + '.svg'

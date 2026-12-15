@@ -1,6 +1,6 @@
 # PaperMind 标志
 
-主方案为「问页 / Folio」：P 的内白沿斜向页缝打开，呼应论文阅读与提问。胡桃棕符号搭配墨棕衬线字标，延续现有界面的米白、棕色体系。
+「引页 / Folio」把翻开的书和后引号合在一起。侧栏使用胡桃棕单色标志，桌面图标使用胡桃棕圆角底板与象牙白书页。
 
 - [交互预览](index.html)：比较三个方向，切换背景、尺寸并下载 SVG。
 - [设计总览](index.png) · [主标预览](logo-preview.png)。
@@ -27,7 +27,7 @@
 
 | 方向 | 视觉特征 | 应用倾向 |
 | --- | --- | --- |
-| 问页 / folio，推荐 | 一条斜向开口贯穿 P 的内白与外轮廓 | PaperMind 的主要品牌标志，适合应用图标与界面 |
+| 引页 / folio，推荐 | 左页翻起，右页收成后引号 | PaperMind 的主要品牌标志，适合应用图标与界面 |
 | 文间 / open-leaf | 两片弧形书页围出开放的书脊 | 更偏重阅读、图书与出版的气质 |
 | 双引 / dialogue | 错位、呼应的两个引文形状 | 更偏重讨论与引用的抽象表达 |
 
@@ -48,15 +48,15 @@
 
 ## 尺寸与保护空间
 
-- 符号的设计画板为 128 × 128。轮廓外至少保留 16 单位空间；提供的图标 SVG 已包含该空间。
-- 独立符号建议不小于 24 px。浏览器标签等 16 px 场景使用专用 favicon，以保留底色和轮廓。
+- 符号的设计画板为 128 × 128。独立符号的画板已包含留白，侧栏按 36 × 36 px 显示。
+- 独立符号建议不小于 24 px。浏览器标签等 16 px 场景使用专用 favicon，其轮廓略大，深色模式下自动反白。
 - 横版组合标志建议不小于 160 px 宽，竖版建议不小于 120 px 宽。
-- 保持原始宽高比例和斜切角度，使用现成的反白或单色版本；导出时保留透明背景与画板边距。
+- 保持原始宽高比例、书脊留白与引号弧度。导出时保留透明背景与画板边距。
 - 应用图标的 PNG 为 1024 × 1024，含透明外边距。ICO 包含 16、24、32、48、64、128、256 px 尺寸；ICNS 包含 macOS 所需的多尺寸图像。
 
 ## 项目中的应用
 
-主标志用于侧栏、设置页和 favicon。问答使用[捧书的读者](../../assets/brand/reader.svg)和[折角纸页](../../assets/brand/papermind.svg)分别表示用户和 PaperMind。网页起始页使用[书本与地球插画](../../assets/brand/web-reading.svg)。
+主标志用于侧栏、独立设置页和 favicon。设置浮窗中的模型服务保留各自的图标。问答使用[捧书的读者](../../assets/brand/reader.svg)和[折角纸页](../../assets/brand/papermind.svg)分别表示用户和 PaperMind。网页起始页使用[书本与地球插画](../../assets/brand/web-reading.svg)。
 
 当前打包图标由 `assets/papermind-icon.svg` 生成到 `assets/icons/`：Linux 使用
 `assets/icons/linux/`，macOS 使用 `assets/icons/mac.icns`，Windows 使用
@@ -65,7 +65,7 @@
 
 矢量构形与配色参数记录在 [design-source.json](../../assets/brand/design-source.json)。在 Figma、Illustrator 或 Inkscape 中导入 SVG 即可继续编辑。
 
-## 标志制作时的验证记录
+## 初版标志的历史验证记录
 
 - `npm test`：25 个测试文件、302 项测试通过。
 - `npm run typecheck`：通过。
