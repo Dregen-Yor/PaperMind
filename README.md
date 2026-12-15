@@ -33,7 +33,7 @@ PaperMind 是一款本地优先的桌面阅读器。把论文、讲义和笔记�
 
 ## 快速开始
 
-目前可以从源码启动。支持 **Windows 11 x64**、**macOS 13+**（Apple Silicon 或 Intel）和 **Linux x64**（glibc 2.34+）。
+目前可以从源码启动。支持 **Windows 11 x64 / ARM64**、**macOS 13+**（Apple Silicon 或 Intel）和 **Linux x64 / ARM64**（glibc 2.34+）。
 
 1. 在仓库顶部选择 **Code → Download ZIP**，解压后在包含 `package.json` 的目录打开终端。
 2. 准备 Node.js `24.22.1` 和 npm `10.9.4`。兼容范围为 Node.js `>=24.22.1 <25` 与 npm `>=10.9.4 <12`。

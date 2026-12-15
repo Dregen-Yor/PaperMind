@@ -54,8 +54,15 @@ test('rejects versions outside the supported local range', () => {
   }
 })
 
+test('ARM64 runners retain the platform and glibc checks', () => {
+  assert.deepEqual(toolchainErrors({ ...supported, platform: 'win32', arch: 'arm64' }), [])
+  assert.deepEqual(toolchainErrors({ ...supported, platform: 'linux', arch: 'arm64', glibc: '2.35' }), [])
+  assert.ok(toolchainErrors({ ...supported, platform: 'linux', arch: 'arm64', glibc: '2.33' }).length)
+  assert.ok(toolchainErrors({ ...supported, platform: 'win32', arch: 'ia32' }).length)
+})
+
 test('rejects unsupported platforms and Linux glibc below 2.34', () => {
-  assert.ok(toolchainErrors({ ...supported, platform: 'linux', arch: 'arm64', glibc: '2.39' }).length)
+  assert.ok(toolchainErrors({ ...supported, platform: 'linux', arch: 'ia32', glibc: '2.39' }).length)
   assert.ok(toolchainErrors({ ...supported, platform: 'linux', arch: 'x64', glibc: '2.33' })
     .some(error => error.includes('glibc') && error.includes('2.34')))
 })
@@ -96,7 +103,9 @@ const validLock = {
     'node_modules/@img/sharp-darwin-arm64': { version: '0.34.5', integrity: 'sha512-fixture', optional: true },
     'node_modules/@img/sharp-darwin-x64': { version: '0.34.5', integrity: 'sha512-fixture', optional: true },
     'node_modules/@img/sharp-linux-x64': { version: '0.34.5', integrity: 'sha512-fixture', optional: true },
+    'node_modules/@img/sharp-linux-arm64': { version: '0.34.5', integrity: 'sha512-fixture', optional: true },
     'node_modules/@img/sharp-win32-x64': { version: '0.34.5', integrity: 'sha512-fixture', optional: true },
+    'node_modules/@img/sharp-win32-arm64': { version: '0.34.5', integrity: 'sha512-fixture', optional: true },
   },
 }
 

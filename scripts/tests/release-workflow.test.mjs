@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { plan } from '../release.mjs'
+import manifest from '../../package.json' with { type: 'json' }
 
 const workflow = readFileSync('.github/workflows/release.yml', 'utf8')
 
@@ -13,17 +15,21 @@ function assertExactGateOrder(source) {
   assert.ok(install > exact)
 }
 
-test('release builds all four targets on their native runners', () => {
-  const expected = [
-    ['ubuntu-22.04', '--linux --x64'],
-    ['macos-15-intel', '--mac --x64'],
-    ['macos-15', '--mac --arm64'],
-    ['windows-2025', '--win --x64'],
-  ]
-  for (const [runner, args] of expected) {
-    const pattern = new RegExp(`os: ${runner.replaceAll('.', '\\.')}[\\s\\S]{0,180}eb_args: ${args.replaceAll('-', '\\-')}`)
-    assert.match(workflow, pattern, `${runner} ${args}`)
+test('release uses native runners and filters manual builds', () => {
+  const tag = 'v' + manifest.version
+  assert.deepEqual(plan('all', tag).include.map(({ os, args }) => [os, args]), [
+    ['ubuntu-24.04', '--linux deb rpm --x64'],
+    ['ubuntu-24.04-arm', '--linux deb --arm64'],
+    ['macos-15-intel', '--mac dmg --x64'],
+    ['macos-15', '--mac dmg --arm64'],
+    ['windows-2025', '--win nsis --x64'],
+    ['windows-11-arm', '--win nsis --arm64'],
+  ])
+  for (const platform of ['linux', 'darwin', 'win32']) {
+    assert.deepEqual(plan(platform).include.map(item => item.name), [platform + '-x64', platform + '-arm64'])
   }
+  assert.throws(() => plan('invalid'))
+  assert.throws(() => plan('all', tag + '-wrong'))
 })
 
 test('every release matrix entry uses the reproducible install and source build contract', () => {
@@ -34,7 +40,7 @@ test('every release matrix entry uses the reproducible install and source build 
     'npm run verify:install',
     'git diff --exit-code -- package.json package-lock.json .npmrc',
     'npm run build:source',
-    'npm exec electron-builder -- ${{ matrix.eb_args }}',
+    'npm exec electron-builder -- ${{ matrix.args }} --publish never',
   ]) assert.ok(workflow.includes(command), command)
   assert.doesNotMatch(workflow, /python3 make g\+\+|npm ci --ignore-scripts|--omit=optional/)
   assertExactGateOrder(workflow)
@@ -45,8 +51,13 @@ test('every release matrix entry uses the reproducible install and source build 
   assert.throws(() => assertExactGateOrder(reordered))
 })
 
-test('release artifacts include per-file and aggregate SHA-256 checksums', () => {
-  assert.match(workflow, /\(cd "\$OUTDIR" && shasum -a 256 "\$DEST" > "\$DEST\.sha256"\)/)
-  assert.match(workflow, /sha256sum \* \| tee checksums-sha256\.txt/)
-  assert.match(workflow, /files: artifacts\/\*/)
+test('manual runs are read-only and only validated tags create drafts', () => {
+  const [build, draft] = workflow.split('  draft:')
+  assert.doesNotMatch(build, /contents: write|GH_TOKEN/)
+  assert.match(build, /retention-days: 7/)
+  assert.match(build, /node scripts\/release.mjs checksums/)
+  assert.ok(draft.includes("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"))
+  assert.match(draft, /needs: verify/)
+  assert.match(draft, /--verify-tag --draft --generate-notes/)
+  assert.doesNotMatch(draft, /actions\/checkout/)
 })
