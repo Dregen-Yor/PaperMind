@@ -1,3 +1,4 @@
+import { openSettings } from '../composables/useSettingsWindow'
 import { createRouter, createWebHashHistory } from 'vue-router'
 import LibraryView from '../views/LibraryView.vue'
 
@@ -10,6 +11,9 @@ export default createRouter({
     { path: '/library/:documentId', component: () => import('../views/DocumentReaderView.vue') },
     { path: '/web-preview', component: () => import('../views/WebPreviewView.vue') },
     { path: '/chat', component: () => import('../views/ChatView.vue') },
-    { path: '/settings', component: () => import('../views/SettingsView.vue') },
+    { path: '/settings', redirect: () => {
+      openSettings()
+      return '/library'
+    } },
   ],
 })

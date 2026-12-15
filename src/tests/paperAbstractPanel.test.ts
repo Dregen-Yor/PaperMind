@@ -4,9 +4,7 @@ import { flushPromises, shallowMount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import PaperAbstractPanel from '../components/PaperAbstractPanel.vue'
 import { useChatStore } from '../stores/chat'
-
-const push = vi.fn()
-vi.mock('vue-router', () => ({ useRouter: () => ({ push }) }))
+import { settingsOpen } from '../composables/useSettingsWindow'
 
 const db = () => (globalThis as any).mockDb
 const stubs = {
@@ -16,7 +14,7 @@ const stubs = {
 }
 
 beforeEach(() => {
-  push.mockClear()
+  settingsOpen.value = false
   db().paperAbstract.get.mockReset().mockResolvedValue(null)
   db().documentSummary.get.mockReset().mockResolvedValue(null)
 })
@@ -98,7 +96,7 @@ describe('paper abstract panel', () => {
     if (saved) expect(wrapper.get('.rendered-report').text()).toContain('Old')
     await button.trigger('click')
     await wrapper.get('.model-settings').trigger('click')
-    expect(push).toHaveBeenCalledWith('/settings')
+    expect(settingsOpen.value).toBe(true)
     expect(generate).not.toHaveBeenCalled()
 
     store.chatProfile.apiKey = 'private-key'

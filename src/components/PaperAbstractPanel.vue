@@ -33,7 +33,7 @@
         >
           {{ actionLabel }}
         </el-button>
-        <el-button class="model-settings" text size="small" @click="router.push('/settings')">模型设置</el-button>
+        <el-button class="model-settings" text size="small" @click="openSettings()">模型设置</el-button>
       </div>
       <p v-if="busy" class="abstract-progress" role="status">{{ progress }} <el-button v-if="!visualState?.publishing" text size="small" @click="chatStore.stopPaperAbstract(props.documentId)">停止</el-button></p>
       <p v-if="error" class="abstract-error" role="alert">{{ error }}</p>
@@ -45,7 +45,7 @@
 
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { openSettings } from '../composables/useSettingsWindow'
 import MarkdownContent from './MarkdownContent.vue'
 import { useChatStore } from '../stores/chat'
 import { useVisualSummaryStore } from '../stores/visualSummary'
@@ -56,7 +56,7 @@ import type { PaperAbstractReport, PaperSummaryMode } from '../utils/paperAbstra
 
 const props = defineProps<{ documentId: string }>()
 const emit = defineEmits<{ (event: 'open-source', source: SourceRef): void }>()
-const router = useRouter()
+
 const profileErrorId = useId()
 const modeId = useId()
 const selection = ref<PaperSummaryMode>()

@@ -11,6 +11,14 @@ function backupWith(key: string, value: unknown) {
 }
 
 describe('backup settings validation', () => {
+  it('validates model lists while accepting single-model backups', () => {
+    const service = { ...profile, model: 'a', models: ['a', 'b'], availableModels: ['a', 'b', 'c'], custom: true }
+    expect(() => validateBackupInput(backupWith('llm_profiles', [profile, { ...service, id: 'second' }]))).not.toThrow()
+    for (const models of [[], ['b'], ['a', 'a'], ['a', null], 'a']) {
+      expect(() => validateBackupInput(backupWith('llm_profiles', [{ ...service, models }]))).toThrow(/llm_profiles/)
+    }
+  })
+
   it('drops legacy Docling credentials during import', () => {
     expect(normalizeSettingForImport({
       key: 'docling_config',

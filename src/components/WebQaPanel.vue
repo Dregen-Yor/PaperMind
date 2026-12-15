@@ -45,7 +45,7 @@
           rows="2" placeholder="向网页提问…" :disabled="busy || !canAsk" @keydown.enter="handleEnter" />
         <ChatComposerFooter :starters="starterQuestions" :disabled="busy || !canAsk" @choose="choosePrompt">
           <ChatProfileSelect class="composer-model" :profiles="profiles || []" :model-value="profileId || ''" :fallback-name="modelName"
-            :disabled="busy" @update:model-value="emit('select-profile', $event)" />
+            :disabled="busy" />
           <template #privacy>
             <p>提问时，当前网页内容、问题和本次对话记录会发送给所选模型服务。</p>
             <p>本机保留网页记录、问答、摘要及其引用图片，不保存网页正文。</p>
@@ -87,7 +87,6 @@ const props = defineProps<{
   profileId?: string
 }>()
 const emit = defineEmits<{
-  'select-profile': [id: string]
   send: [question: string]
   retry: []
   stop: []
