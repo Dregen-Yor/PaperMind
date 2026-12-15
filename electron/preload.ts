@@ -73,6 +73,10 @@ const db: DbApi = {
     remove: (id: string) => invoke('highlight:remove', id),
     update: (id, patch) => invoke('highlight:update', id, patch),
   },
+  jev: {
+    request: (id, config, body) => invoke('jev:request', id, config, body),
+    cancel: id => invoke('jev:cancel', id),
+  },
   settings: {
     get: (key: string) => invoke('settings:get', key),
     set: (key: string, value: unknown) => invoke('settings:set', key, value),

@@ -94,6 +94,7 @@
             <el-button data-test="sag2-probe" :loading="testingSag2" @click="testSag2Connection">测试连接</el-button>
             <el-button type="primary" native-type="submit" data-test="sag2-save" :loading="savingSag2">保存</el-button>
           </div>
+          <p v-if="jevResult" role="status" class="jev-result" :class="{ 'restore-error': !jevResult.ok }">{{ jevResult.message }}</p>
         </el-form>
         <div class="setting-row">
           <label>参考内容上限</label>
@@ -332,6 +333,8 @@ const rebuildingIndexes = ref(false)
 const sag2Draft = reactive<Sag2DecisionConfig>({ ...sag2DecisionConfig.value })
 const savingSag2 = ref(false)
 const testingSag2 = ref(false)
+const jevResult = ref<{ ok: boolean, message: string }>()
+watch(sag2Draft, () => { jevResult.value = undefined })
 let sag2ProbeController: AbortController | undefined
 watch(sag2DecisionConfig, (config, previous) => {
   if (sag2Draft.mode === previous.mode && sag2Draft.baseUrl === previous.baseUrl
@@ -386,12 +389,13 @@ async function testSag2Connection() {
   if (testingSag2.value || savingSag2.value) return
   const controller = new AbortController()
   sag2ProbeController = controller
+  jevResult.value = undefined
   testingSag2.value = true
   try {
-    await probeSystemOne({ ...sag2Draft }, { signal: controller.signal })
-    if (!controller.signal.aborted) ElMessage.success('JEV 连接成功，已收到有效的 System One 响应')
+    const detail = await probeSystemOne({ ...sag2Draft }, { signal: controller.signal })
+    if (!controller.signal.aborted) jevResult.value = { ok: true, message: 'JEV 连接成功，已收到有效的 System One 响应。' + (detail ?? '') }
   } catch (error) {
-    if (!controller.signal.aborted) ElMessage.error(error instanceof Error ? error.message : 'JEV 连接失败')
+    if (!controller.signal.aborted) jevResult.value = { ok: false, message: error instanceof Error ? error.message : 'JEV 连接失败' }
   } finally {
     testingSag2.value = false
     sag2ProbeController = undefined
@@ -699,6 +703,7 @@ defineExpose({ restoreBusy })
 <style scoped>
 .restore-preview { line-height: 1.7; }
 .restore-preview p + p { margin-top: 12px; }
+.jev-result { color: var(--pine); margin-top: 10px; line-height: 1.6; font-size: 13px; user-select: text; }
 .restore-error { color: var(--danger); }
 .settings-view {
   display: flex;

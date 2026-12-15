@@ -1,4 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { createJevClient } from './jev'
+import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron'
 import { pathToFileURL } from 'node:url'
 import { isTrustedApplicationFrame } from './ipcSecurity'
 import { writeFileSync } from 'fs'
@@ -19,6 +20,18 @@ import { webSummaryTaskRegistry } from './webSummaryTasks'
 // Register all IPC handlers. Each channel maps to a db api call.
 // Renderer invokes via window.db.* (see preload.ts).
 export function registerIpc() {
+  const clients = new WeakMap<Electron.WebContents, ReturnType<typeof createJevClient>>()
+  function jevFor(sender: Electron.WebContents) {
+    let client = clients.get(sender)
+    if (!client) {
+      const network = session.fromPartition('papermind-jev', { cache: false })
+      client = createJevClient((url, options) => network.fetch(url, options), url => network.resolveProxy(url))
+      clients.set(sender, client)
+      sender.once('destroyed', client.dispose)
+      sender.on('render-process-gone', client.dispose)
+    }
+    return client
+  }
   const documentRepository = getDocumentRepository()
   const documents = createDocumentImporter({
     repository: documentRepository, files: getDocumentFiles(), root: getDocumentsRoot(),
@@ -154,6 +167,8 @@ export function registerIpc() {
     'highlight:remove': (_e, id) => { highlightApi.remove(id) },
     'highlight:update': (_e, id, patch) => highlightApi.update(id, patch),
     // settings
+    'jev:request': (event, id, config, body) => jevFor(event.sender).request(id, config, body),
+    'jev:cancel': (event, id) => clients.get(event.sender)?.cancel(id),
     'settings:get': (_e, key) => settingsApi.get(key),
     'settings:set': (_e, key, value) => settingsApi.set(key, value),
     // data management

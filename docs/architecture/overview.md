@@ -6,9 +6,9 @@ PaperMind 是 Electron 桌面应用。文献库管理本地 PDF、DOCX 和 Markd
 
 | 边界 | 所有权 |
 |---|---|
-| Vue 3 + Pinia 渲染进程 | 路由、阅读器、草稿与生成任务，直接向配置的模型服务发请求 |
+| Vue 3 + Pinia 渲染进程 | 路由、阅读器、草稿与生成任务，直接调用对话模型，通过专用 IPC 请求 JEV |
 | Electron preload | 通过 `contextBridge` 暴露 `window.db` 与 `window.preview`，只转发约定的调用和事件 |
-| Electron 主进程 | 原生文件选择、受管目录、协议、SQLite、备份、网页预览控制和临时网页材料 |
+| Electron 主进程 | 原生文件选择、受管目录、协议、SQLite、备份、网页预览控制、临时网页材料和 JEV 网络请求 |
 | 网页 `WebContentsView` | 独立 Chromium 会话，无应用 preload，不能调用应用 IPC |
 | Node/tsx 评测 | 独立运行，复用部分算法和类型，不参与桌面请求 |
 

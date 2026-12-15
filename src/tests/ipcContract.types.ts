@@ -31,6 +31,9 @@ type NoSnapshotChannels = Assert<Equal<Extract<IpcChannel,
 declare const invoke: TypedInvoke
 
 function compileOnly() {
+  invoke('jev:cancel', 'id')
+  // @ts-expect-error Only typed JEV configuration is accepted, never arbitrary fetch options.
+  invoke('jev:request', 'id', { url: 'https://example.org' }, '{}')
   invoke('document:update', 'id', { title: 'Title', status: 'reading' })
   invoke('preview:readCurrentSource', { finalUrl: 'https://example.org/', navigationGeneration: 1, pageId: 'page-1', entryUrl: 'https://example.org' })
   invoke('webSummary:listByPage', 'page-1')

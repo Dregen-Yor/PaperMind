@@ -41,14 +41,15 @@ with runtime boundaries, product flows, IPC and data model changes.
   for each question or summary. Keep page metadata, conversation history,
   source metadata, summaries and their referenced images. Never archive
   the page body, HTML snapshots or transient summary candidates.
-- The renderer calls providers directly. LLM and JEV credentials are stored
+- The renderer calls chat providers directly. JEV uses dedicated main-process
+  request and cancel channels. LLM and JEV credentials are stored
   in plaintext SQLite settings and are visible to the renderer. Keep them
   out of logs, fixtures and repository files.
 
 ## Database and IPC changes
 
-The current schema has 22 tables. `window.db` exposes 12 namespaces with 58
-invoke channels. `window.preview` adds 9 invoke channels for 67 total.
+The current schema has 22 tables. `window.db` exposes 13 namespaces with 60
+invoke channels. `window.preview` adds 9 invoke channels for 69 total.
 `preview:state` is a separate one-way event. See the
 [IPC inventory](docs/architecture/modules.md#ipc-surface).
 
