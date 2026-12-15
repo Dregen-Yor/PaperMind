@@ -18,7 +18,10 @@ export function llmProfileError(profile: LLMProfile): string {
   return ''
 }
 
-// LLMProfile 只含标量。复制后冻结，避免后续切换配置或原地编辑改变请求。
+// 复制后冻结，避免后续切换配置或原地编辑改变请求。
 export function snapshotLlmProfile(profile: LLMProfile): Readonly<LLMProfile> {
-  return Object.freeze({ ...profile })
+  const copy = { ...profile }
+  if (profile.models) copy.models = [...profile.models]
+  if (profile.availableModels) copy.availableModels = [...profile.availableModels]
+  return Object.freeze(copy)
 }

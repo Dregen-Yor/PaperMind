@@ -29,6 +29,10 @@ export interface LLMProfile {
   name: string
   provider: 'openai' | 'anthropic' | 'ollama'
   model: string
+  /** 旧配置仅有 model。每条服务记录共享一个密钥。 */
+  models?: string[]
+  availableModels?: string[]
+  custom?: boolean
   apiKey: string
   baseUrl: string
   temperature: number
@@ -131,7 +135,7 @@ const LEGACY_DEFAULT_MAX_TOKENS = 4096
 /** 一次性迁移标记：迁过之后用户再显式设回 4096 也不会被下次启动抹掉。 */
 const MAX_TOKENS_MIGRATED_KEY = 'llm_max_tokens_unlimited_migrated'
 
-const DEFAULT_PROFILE: LLMProfile = {
+export const DEFAULT_PROFILE: LLMProfile = {
   id: 'default',
   name: '默认配置',
   provider: 'openai',
@@ -266,7 +270,7 @@ export const useChatStore = defineStore('chat', () => {
   // Electron IPC uses structured clone and cannot serialize Vue reactive proxies.
   // Copy the array and every profile into plain objects before crossing the bridge.
   async function persistProfiles() {
-    const plainProfiles = profiles.value.map(profile => ({ ...profile }))
+    const plainProfiles = profiles.value.map(snapshotLlmProfile)
     await window.db.settings.set('llm_profiles', plainProfiles)
   }
 
@@ -406,11 +410,20 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function removeProfile(id: string) {
-    if (profiles.value.length <= 1) return  // 至少保留一个
-    profiles.value = profiles.value.filter(p => p.id !== id)
-    // 若删除的是当前选中项，自动切换到第一个
-    if (chatProfileId.value === id) await setChatProfileId(profiles.value[0].id)
-    await persistProfiles()
+    if (!profiles.value.some(p => p.id === id)) return
+    const previous = profiles.value
+    const remaining = previous.filter(p => p.id !== id)
+    profiles.value = remaining.length ? remaining : [{ ...DEFAULT_PROFILE }]
+    try {
+      await persistProfiles()
+    } catch (error) {
+      profiles.value = previous
+      throw error
+    }
+    if (chatProfileId.value === id) {
+      const next = profiles.value.find(p => !llmProfileError(p)) ?? profiles.value[0]
+      if (next.id !== id) await setChatProfileId(next.id)
+    }
   }
 
   const reasoningMode = ref<ReasoningMode>('auto')
@@ -420,8 +433,21 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function setChatProfileId(id: string) {
+    const previous = chatProfileId.value
     chatProfileId.value = id
-    await window.db.settings.set('llm_profile_chat', id)
+    try {
+      await window.db.settings.set('llm_profile_chat', id)
+    } catch (error) {
+      if (chatProfileId.value === id) chatProfileId.value = profiles.value.find(p => p.id === previous)?.id ?? profiles.value[0].id
+      throw error
+    }
+  }
+
+  async function selectChatModel(id: string, model: string) {
+    const profile = profiles.value.find(p => p.id === id)
+    if (!profile || !(profile.models ?? [profile.model]).includes(model)) return
+    if (profile.model !== model) await updateProfile(id, { model })
+    if (chatProfileId.value !== id) await setChatProfileId(id)
   }
 
   // ---------- LLM Call ----------
@@ -1175,7 +1201,7 @@ export const useChatStore = defineStore('chat', () => {
     loaded, indexingPapers, indexedPapers, abstractProgress, paperAbstractStates,
     init,
     addProfile, updateProfile, removeProfile, probeLlmProvider,
-    setChatProfileId, reasoningMode, setReasoningMode,
+    selectChatModel, setChatProfileId, reasoningMode, setReasoningMode,
     newConversation, addMessage, updateMessage, removeConversation, discardEmptyConversation, syncDocumentIds, autoTitleConversation,
     sendMessage, retryMessage, continueMessage, stopConversationRun, generatePaperAbstract, stopPaperAbstract, requestCompletion,
     collectIndexedPapers, indexPaper,

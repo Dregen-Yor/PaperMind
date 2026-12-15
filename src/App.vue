@@ -37,9 +37,9 @@
             </el-dropdown-menu>
           </template>
         </el-dropdown>
-        <router-link to="/settings" class="nav-item" title="设置" aria-label="设置">
+        <button type="button" @click="openSettings" class="nav-item" title="设置" aria-label="设置">
           <UiIcon name="settings" :size="20" />
-        </router-link>
+        </button>
       </div>
     </aside>
 
@@ -50,12 +50,15 @@
         </transition>
       </router-view>
     </main>
+    <SettingsWindow v-if="settingsOpen" />
   </div>
 </template>
 
 <script setup lang="ts">
+import { settingsOpen, openSettings } from './composables/useSettingsWindow'
 import { computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import SettingsWindow from './components/SettingsWindow.vue'
 import UiIcon from './components/UiIcon.vue'
 import { useDocumentStore } from './stores/document'
 import { useChatStore } from './stores/chat'
