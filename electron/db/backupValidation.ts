@@ -107,6 +107,9 @@ function validateSetting(key: string, raw: unknown) {
     case 'llm_config':
       if (value !== null) validateLlmSettings(value, detail, true)
       return
+    case 'chat_reasoning_mode':
+      if (value !== 'fast' && value !== 'auto' && value !== 'deep') invalid(detail)
+      return
     case 'llm_profile_chat':
     case 'llm_profile_index':
     case 'huggingface_token':

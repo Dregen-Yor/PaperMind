@@ -24,11 +24,12 @@
       <p v-if="busy" class="progress" role="status">
         {{ progress }} <el-button text size="small" @click="emit('stop')">停止</el-button>
       </p>
-      <div v-if="!selected" class="abstract-state">
+      <MarkdownContent v-if="busy && draft" class="summary-text" :content="draft" asset-source="web-summary" />
+      <div v-else-if="!selected" class="abstract-state">
         <el-button type="primary" :loading="busy" :disabled="busy" @click="emit('generate', false)">生成摘要</el-button>
         <p class="disclosure">网页文字和相关图片将发送给所选模型服务。</p>
       </div>
-      <article v-else :key="selected.id" class="abstract-document">
+      <article v-else-if="selected" :key="selected.id" class="abstract-document">
         <header class="summary-heading">
           <h2 v-if="!hasHeading">{{ selected.sourceTitle || page.title || '网页摘要' }}</h2>
           <details class="source">
@@ -49,8 +50,10 @@
         <p v-if="!selected.content && !busy && !error" class="abstract-error" role="status">
           {{ selected.error || statusLabel(selected.status) }}
         </p>
-        <p v-if="error" class="abstract-error" role="alert">{{ error }}</p>
-        <MarkdownContent v-if="selected.content" class="summary-text" :content="selected.content" asset-source="web-summary" :summary-id="selected.id" />
+        <p v-if="error" class="abstract-error" role="alert">{{ error }}
+          <el-button v-if="!busy" text size="small" @click="emit('generate', true)">重试</el-button>
+        </p>
+        <MarkdownContent v-if="selected.content" web-navigation @locate-web="emit('locate-web', $event, selected)" class="summary-text" :content="cleanLegacyWebReferences(selected.content)" asset-source="web-summary" :summary-id="selected.id" />
       </article>
       <p v-if="!selected && error" class="abstract-error" role="alert">{{ error }}</p>
     </div>
@@ -58,9 +61,11 @@
 </template>
 
 <script setup lang="ts">
+import { cleanLegacyWebReferences } from '../utils/webCitations'
 import { computed } from 'vue'
 import MarkdownContent from './MarkdownContent.vue'
 import UiIcon from './UiIcon.vue'
+import type { WebCitationTarget } from '../types/webPreview'
 import type { WebSummarySourceMatch } from '../composables/useWebSummary'
 import type { LiveWebPageSummary } from '../types/webQa'
 import type { WebSummaryRecord, WebSummaryStatus } from '../types/webSummary'
@@ -74,10 +79,12 @@ const props = defineProps<{
   busy: boolean
   loading: boolean
   progress: string
+  draft?: string
   error: string
   headerActions?: boolean
 }>()
 const emit = defineEmits<{
+  (event: 'locate-web', target: WebCitationTarget, source: WebSummaryRecord): void
   (event: 'select-summary', id: string): void
   (event: 'generate', force: boolean): void
   (event: 'stop'): void

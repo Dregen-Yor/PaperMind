@@ -140,6 +140,7 @@ export function registerIpc() {
     'preview:close': e => previewControllerForSender(e.sender).close(),
     'preview:openExternal': (e, url) => previewControllerForSender(e.sender).openExternal(url),
     'preview:readCurrentSource': (e, request) => previewControllerForSender(e.sender).readCurrentSource(request),
+    'preview:locateCitation': (e, request) => previewControllerForSender(e.sender).locateCitation(request),
     'preview:prepareSummary': (e, request) => previewControllerForSender(e.sender).prepareSummary(request),
     // chat
     'chat:listConversations': () => chatApi.listConversations(),

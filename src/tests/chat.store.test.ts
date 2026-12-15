@@ -36,6 +36,28 @@ describe('useChatStore', () => {
     ;(globalThis as any).mockDb.index.list.mockResolvedValue([])
   })
 
+  it('persists the selected reasoning mode and scopes native controls to the answer call', async () => {
+    const store = useChatStore()
+    vi.mocked(window.db.settings.get).mockImplementation(async key => key === 'chat_reasoning_mode' ? 'deep' : null)
+    await store.init()
+    expect(store.reasoningMode).toBe('deep')
+    await store.setReasoningMode('fast')
+    expect(window.db.settings.set).toHaveBeenCalledWith('chat_reasoning_mode', 'fast')
+    const profile = { ...store.chatProfile, provider: 'openai' as const, apiKey: 'test',
+      baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash' }
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(
+      JSON.stringify({ choices: [{ message: { content: 'answer' } }] })))
+    try {
+      for (const mode of ['fast', 'auto', 'deep', undefined] as const) {
+        await store.requestCompletion([{ role: 'user', content: '为什么？' }], profile,
+          mode ? { reasoning: { mode, question: '为什么？' } } : {})
+      }
+      const bodies = fetcher.mock.calls.map(call => JSON.parse(String(call[1]?.body)))
+      expect(bodies.map(body => body.thinking?.type)).toEqual(['disabled', 'enabled', 'enabled', undefined])
+      expect(bodies.map(body => body.reasoning_effort)).toEqual([undefined, 'high', 'max', undefined])
+    } finally { fetcher.mockRestore() }
+  })
+
   it('init loads conversations and default profile', async () => {
     const store = useChatStore()
     await store.init()

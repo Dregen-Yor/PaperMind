@@ -6,6 +6,7 @@ import {
   DEFAULT_SAG2_DECISION_CONFIG, SAG2_DECISION_CONFIG_KEY, isSystemOneKeyMissing, validateSag2DecisionConfig,
   type Sag2DecisionConfig,
 } from '../utils/sag2/decisionConfig'
+import { reasoningParams, type AnswerReasoning, type ReasoningMode } from '../utils/chatReasoning'
 import { createSystemOneDecision } from '../utils/sag2/systemOneDecision'
 import type { ChatTurn } from '../utils/queryRewrite'
 import { createSag2Store } from '../utils/sag2/store'
@@ -58,6 +59,7 @@ interface ActiveChatRun {
   conversationId: string
   readonly documentIds: readonly string[]
   readonly profile: Readonly<LLMProfile>
+  readonly reasoningMode: ReasoningMode
   assistant: Message
   controller: AbortController
   requestedStop: boolean
@@ -335,6 +337,8 @@ export const useChatStore = defineStore('chat', () => {
     // 标记必须在配置落盘之后写：中途失败时下次启动仍会重跑迁移，不会漏掉用户
     if (!tokensMigrated) await window.db.settings.set(MAX_TOKENS_MIGRATED_KEY, true)
 
+    const savedReasoning = await window.db.settings.get('chat_reasoning_mode')
+    if (savedReasoning === 'fast' || savedReasoning === 'deep' || savedReasoning === 'auto') reasoningMode.value = savedReasoning
     const savedChatId = await window.db.settings.get('llm_profile_chat')
     if (savedChatId && profiles.value.some(p => p.id === savedChatId)) {
       chatProfileId.value = savedChatId
@@ -409,6 +413,12 @@ export const useChatStore = defineStore('chat', () => {
     await persistProfiles()
   }
 
+  const reasoningMode = ref<ReasoningMode>('auto')
+  async function setReasoningMode(mode: ReasoningMode) {
+    reasoningMode.value = mode
+    await window.db.settings.set('chat_reasoning_mode', mode)
+  }
+
   async function setChatProfileId(id: string) {
     chatProfileId.value = id
     await window.db.settings.set('llm_profile_chat', id)
@@ -430,11 +440,16 @@ export const useChatStore = defineStore('chat', () => {
   async function requestCompletionRaw(
     messages: { role: string; content: string }[],
     profileOrId?: string | LLMProfile,
-    opts: { onToken?: (token: string) => void; timeoutMs?: number; signal?: AbortSignal } = {},
+    opts: { reasoning?: AnswerReasoning; onToken?: (token: string) => void; timeoutMs?: number; signal?: AbortSignal } = {},
   ): Promise<{ content: string; truncated: boolean }> {
     const profile = resolveLlmProfile(profileOrId)
     // 落库值可能是备份导入进来的任意数字，发送前统一合法化（0 = 不限制）
     const maxTokens = normalizeMaxTokens(profile.maxTokens)
+    const reasoning = reasoningParams(profile, opts.reasoning)
+    if (opts.reasoning && opts.reasoning.mode !== 'auto' && !Object.keys(reasoning).length) {
+      const instruction = opts.reasoning.mode === 'fast' ? '直接回答，保留必要依据，尽量简明。' : '深入分析，交叉核对依据、假设和局限，给出充分的解释。'
+      messages = [{ role: 'system', content: instruction }, ...messages]
+    }
 
     if (profile.provider === 'ollama') {
       const body: Record<string, unknown> = { model: profile.model, messages, stream: !!opts.onToken }
@@ -518,6 +533,7 @@ export const useChatStore = defineStore('chat', () => {
       messages,
       // 温度与输出上限按模型代次决定发不发、发哪个字段名（见 generationParams）
       ...generationParams(profile.model, maxTokens, profile.temperature),
+      ...reasoning,
       ...(opts.onToken ? { stream: true } : {}),
     }
 
@@ -537,7 +553,7 @@ export const useChatStore = defineStore('chat', () => {
   async function requestCompletion(
     messages: { role: string; content: string }[],
     profileOrId?: string | LLMProfile,
-    opts: { onToken?: (token: string) => void; timeoutMs?: number; signal?: AbortSignal } = {},
+    opts: { reasoning?: AnswerReasoning; onToken?: (token: string) => void; timeoutMs?: number; signal?: AbortSignal } = {},
   ): Promise<{ content: string; truncated: boolean }> {
     try {
       const result = await requestCompletionRaw(messages, profileOrId, opts)
@@ -737,7 +753,7 @@ export const useChatStore = defineStore('chat', () => {
     })
     if (!assistant) throw new Error('无法创建回答')
     const run: ActiveChatRun = {
-      id, conversationId, documentIds, profile, assistant, controller: new AbortController(), requestedStop: false, sag2Decision,
+      id, conversationId, documentIds, profile, reasoningMode: reasoningMode.value, assistant, controller: new AbortController(), requestedStop: false, sag2Decision,
       lastSavedContent: assistant.content, writes: Promise.resolve(),
     }
     activeChatRuns.set(conversationId, run)
@@ -969,6 +985,7 @@ export const useChatStore = defineStore('chat', () => {
   async function streamReply(
     run: ActiveChatRun,
     messages: Parameters<typeof requestCompletion>[0],
+    question: string,
     citations?: ReadonlyMap<string, SentenceCitation>,
     previous = '',
   ) {
@@ -978,6 +995,7 @@ export const useChatStore = defineStore('chat', () => {
     await queueRunPatch(run, { runStatus: 'streaming' })
     let raw = ''
     return requestCompletion(messages, run.profile, {
+      reasoning: { mode: run.reasoningMode, question },
       signal,
       onToken: token => {
         if (signal.aborted) return
@@ -1022,7 +1040,7 @@ export const useChatStore = defineStore('chat', () => {
     const { retrieval, papers } = await retrieveChatContext(run, question.content, history, question.context)
     let truncated = false
     const { answer } = await awaitOrCancel(generateRagAnswer(retrieval, question.content, history, async messages => {
-      const outcome = await streamReply(run, messages, retrieval.sentenceCitations)
+      const outcome = await streamReply(run, messages, question.content, retrieval.sentenceCitations)
       truncated = outcome.truncated
       return outcome.content
     }, run.profile.systemPrompt), signal)
@@ -1140,7 +1158,7 @@ export const useChatStore = defineStore('chat', () => {
         { sentenceCitations: !!retrieval.sentenceCitations?.size },
       )
       const { sentenceCitations } = retrieval
-      const outcome = await streamReply(run, messages, sentenceCitations, previous)
+      const outcome = await streamReply(run, messages, question.content, sentenceCitations, previous)
       const sources = dedupeSourceRefs([...(target.sources ?? []), ...retrievalSourceRefs(retrieval.retrievals, papers)])
       return {
         answer: renderAnswer(outcome.content, sentenceCitations, 'final', previous),
@@ -1157,7 +1175,7 @@ export const useChatStore = defineStore('chat', () => {
     loaded, indexingPapers, indexedPapers, abstractProgress, paperAbstractStates,
     init,
     addProfile, updateProfile, removeProfile, probeLlmProvider,
-    setChatProfileId,
+    setChatProfileId, reasoningMode, setReasoningMode,
     newConversation, addMessage, updateMessage, removeConversation, discardEmptyConversation, syncDocumentIds, autoTitleConversation,
     sendMessage, retryMessage, continueMessage, stopConversationRun, generatePaperAbstract, stopPaperAbstract, requestCompletion,
     collectIndexedPapers, indexPaper,

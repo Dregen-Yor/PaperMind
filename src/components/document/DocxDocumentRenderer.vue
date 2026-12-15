@@ -6,6 +6,7 @@
 </template>
 
 <script setup lang="ts">
+import { indexFlowAnchors } from '../../utils/flowAnchors'
 import { onBeforeUnmount, reactive, ref } from 'vue'
 import { renderAsync } from 'docx-preview'
 import type { DocumentCapabilities, DocumentDescriptor, DocumentLocation, DocumentPosition, DocumentSelection } from '../../types/document'
@@ -52,6 +53,7 @@ let context: DocumentRendererContext | undefined
 let identity: DocumentDescriptor | undefined
 let disposed = false
 let ready = false
+let anchors: ReturnType<typeof indexFlowAnchors> | undefined
 let root: ShadowRoot | undefined
 let flow: HTMLElement | undefined
 let outlineItems: DocumentOutlineItem[] = []
@@ -122,6 +124,7 @@ async function load(source: DocumentDescriptor, _generation: number, nextContext
   flow.addEventListener('error', imageFailed, true)
   root = host.value.shadowRoot ?? host.value.attachShadow({ mode: 'open' })
   root.replaceChildren(style, flow)
+  anchors = indexFlowAnchors(flow)
   outlineItems = indexed.outline
   index = indexed.index
   warning.value = safe.missingImages ? '部分图片不可用，仍可阅读正文。' : ''
@@ -131,6 +134,8 @@ async function dispose() {
   if (disposed) return
   disposed = true
   ready = false
+  anchors?.dispose()
+  anchors = undefined
   requests.abort()
   context?.signal.removeEventListener('abort', abort)
   clearHighlight()
@@ -146,8 +151,6 @@ async function dispose() {
   releaseObjectUrls()
   for (const key of Object.keys(capabilities) as Array<keyof DocumentCapabilities>) capabilities[key] = false
 }
-function anchors() { return Array.from(flow?.querySelectorAll<HTMLElement>('[data-document-anchor]') ?? []) }
-function anchored(anchor: string | undefined) { return anchor ? anchors().find(element => element.dataset.documentAnchor === anchor) : undefined }
 function scrollToTop(top: number) {
   if (scroll.value) scroll.value.scrollTop += top - scroll.value.getBoundingClientRect().top
 }
@@ -155,19 +158,19 @@ function getPosition(): DocumentPosition {
   const viewport = scroll.value
   if (!viewport || !current() || !ready) return { mode: 'flow', scrollRatio: 0 }
   const top = viewport.getBoundingClientRect().top
-  const anchor = anchors().filter(element => element.getBoundingClientRect().top <= top + 8).at(-1)?.dataset.documentAnchor
+  const anchor = anchors?.at(top + 8)
   return { mode: 'flow', ...(anchor ? { anchor } : {}), scrollRatio: clamp(viewport.scrollTop / Math.max(1, viewport.scrollHeight - viewport.clientHeight)) }
 }
 async function restorePosition(position: DocumentPosition) {
   if (!current() || !ready || !scroll.value || position.mode !== 'flow') return
-  const target = anchored(position.anchor)
+  const target = anchors?.get(position.anchor)
   if (target) scrollToTop(target.getBoundingClientRect().top)
   else scroll.value.scrollTop = clamp(position.scrollRatio) * Math.max(0, scroll.value.scrollHeight - scroll.value.clientHeight)
 }
 async function navigate(location: DocumentLocation) {
   if (!current() || !ready || location.position.mode !== 'flow') return
   clearHighlight()
-  const target = anchored(location.position.anchor)
+  const target = anchors?.get(location.position.anchor)
   const range = target && location.quote ? findTextRange(target, location.quote) : null
   if (!range) return restorePosition(location.position)
   const registry = highlights()
@@ -238,6 +241,7 @@ const adapter: DocumentRendererExpose = {
   async outline() { return current() && ready ? outlineItems : [] },
   async search(query) { return current() && ready ? searchDocumentTextIndex(index, query) : [] },
   setTypography(settings) {
+    anchors?.invalidate()
     if (!current() || !ready || !flow) return
     // Word layout is kept until the reader asks for something else: type size
     // scales the page, while width and leading reflow it.

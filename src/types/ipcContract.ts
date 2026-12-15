@@ -1,7 +1,7 @@
 import type { DocumentImportResult, DocumentResourceDescriptor, LocalDocument, DocumentMetadataPatch, KnowledgeBase, Highlight } from './document'
 import type { PaperAbstractReport } from '../utils/paperAbstract'
 import type { ChatMessageWrite, ChatMessagePatch } from './chatRun'
-import type { LiveWebReadRequest, LiveWebSource, LiveWebSummaryRequest, PreviewBounds, WebOpenResult } from './webPreview'
+import type { LiveWebReadRequest, LiveWebSource, LiveWebSummaryRequest, WebCitationRequest, PreviewBounds, WebOpenResult } from './webPreview'
 import type { Conversation } from './chat'
 import type { LiveWebPageSummary, LiveWebQaSavedSession, LiveWebQaSessionSummary, WebPageUpsertInput, WebQaMessagePatch, WebQaTurnInput } from './webQa'
 import type { WebSummaryCompleteInput, WebSummaryPreparation, WebSummaryRecord, WebSummaryStartInput } from './webSummary'
@@ -101,6 +101,7 @@ export interface PreviewInvokeApi {
   close: () => Promise<void>
   openExternal: (url: string) => Promise<void>
   readCurrentSource: (request: LiveWebReadRequest) => Promise<LiveWebSource>
+  locateCitation: (request: WebCitationRequest) => Promise<void>
   prepareSummary: (request: LiveWebSummaryRequest) => Promise<WebSummaryPreparation>
 }
 

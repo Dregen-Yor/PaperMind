@@ -15,9 +15,10 @@ type PdfSummaryChannels = Assert<Equal<
   'docling:readAsset' | 'paperAbstract:get' | 'paperAbstract:save'
     | 'documentSummary:get' | 'documentSummary:save' | 'documentSummary:saveAsset' | 'documentSummary:readAsset'
 >>
+type NoLiveHtml = Assert<Equal<'html' extends keyof IpcResult<'preview:readCurrentSource'> ? true : false, false>>
 type LivePreviewChannels = Assert<Equal<
-  Extract<IpcChannel, 'preview:readCurrentSource' | 'preview:prepareSummary'>,
-  'preview:readCurrentSource' | 'preview:prepareSummary'
+  Extract<IpcChannel, 'preview:readCurrentSource' | 'preview:locateCitation' | 'preview:prepareSummary'>,
+  'preview:readCurrentSource' | 'preview:locateCitation' | 'preview:prepareSummary'
 >>
 type WebSummaryChannels = Assert<Equal<
   Extract<IpcChannel, `webSummary:${string}`>,
@@ -64,6 +65,7 @@ void (null as unknown as NoPaperChannel)
 void (null as unknown as NoPaperNamespace)
 void (null as unknown as NoMaintenanceNamespaces)
 void (null as unknown as PdfSummaryChannels)
+void (null as unknown as NoLiveHtml)
 void (null as unknown as LivePreviewChannels)
 void (null as unknown as WebSummaryChannels)
 void (null as unknown as NoSnapshotChannels)

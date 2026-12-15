@@ -106,6 +106,7 @@ Object.defineProperty(globalThis, 'window', { value: globalThis, writable: true 
   close: vi.fn().mockResolvedValue(undefined),
   openExternal: vi.fn().mockResolvedValue(undefined),
   readCurrentSource: vi.fn().mockRejectedValue(new Error('未配置实时网页来源')),
+  locateCitation: vi.fn().mockResolvedValue(undefined),
   prepareSummary: vi.fn().mockRejectedValue(new Error('未配置实时网页摘要材料')),
   onState: vi.fn(() => () => {}),
 } satisfies PreviewApi

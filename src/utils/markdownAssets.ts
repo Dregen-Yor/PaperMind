@@ -208,8 +208,18 @@ export function findSummaryImages(content: string, includePaperLinks = false): S
   return images.sort((a, b) => a.start - b.start)
 }
 
-export function replaceSummaryAssets(content: string, allowed: Set<string>): string {
+export function replaceSummaryAssets(content: string, allowed: Set<string>, aliases?: ReadonlyMap<string, string>): string {
   for (const image of findSummaryImages(content).reverse()) {
+    const alias = /^asset:(I\d+)$/.exec(image.destination ?? '')?.[1]
+    const id = alias && aliases?.get(alias)
+    if (id && allowed.has(id)) {
+      const original = content.slice(image.start, image.end)
+      const resolved = original.replace(/\(asset:I\d+\)$/, '(asset:' + id + ')')
+      if (resolved !== original) {
+        content = content.slice(0, image.start) + resolved + content.slice(image.end)
+        continue
+      }
+    }
     const match = /^asset:([a-f0-9]{64})$/.exec(image.destination ?? '')
     if (match && allowed.has(match[1])) continue
     const alt = image.description.replace(/\s+/g, ' ').trim()
