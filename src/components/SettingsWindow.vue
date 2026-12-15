@@ -63,7 +63,10 @@
             </div>
             <div class="divider row">
               <b>可选模型</b><small>已启用 {{ enabled.length }}</small>
-              <button class="green right" :disabled="loading" @click="discover"><Refresh />{{ loading ? '获取中…' : '获取模型' }}</button>
+              <button class="green right" :disabled="loading" @click="discover()"><Refresh />{{ loading && !checking ? '获取中…' : '获取模型' }}</button>
+              <button class="green" data-test="probe-connection" :disabled="loading" @click="discover(true)">
+                <ConnectionPulse />{{ loading && checking ? '测试中…' : '测试连接' }}
+              </button>
             </div>
             <p class="status" role="status">{{ status }}</p>
             <input v-if="known.length > 8" v-model="filter" class="field block" placeholder="搜索模型 ID" />
@@ -104,6 +107,8 @@
           <ModelChoices :profiles="services.filter(ready)" :model-value="store.chatProfileId" />
           <button class="green add" @click="navigate('services')"><Connection />管理模型服务</button>
         </div>
+        <DecisionSettings v-else-if="tab === 'retrieval'" v-show="stage !== 'nav' || !narrow"
+          ref="decision" @saved="settingsOpen = false" />
         <SettingsView v-else v-show="stage !== 'nav' || !narrow" ref="legacy" :section="tab" />
       </div>
     </div>
@@ -114,12 +119,15 @@
 import { computed, ref, nextTick, onBeforeUnmount, defineAsyncComponent } from 'vue'
 import { Back, Close, Search, Filter, Plus, Connection, Box, Reading, Folder, Link, Lock, Refresh, Cpu, Delete } from '@element-plus/icons-vue'
 import { ElMessageBox, ElMessage } from 'element-plus'
+import ConnectionPulse from './ConnectionPulse.vue'
 import ModelChoices from './ModelChoices.vue'
 import { settingsOpen } from '../composables/useSettingsWindow'
 import { PROMPT_TEMPLATES, ChatProfileActivationError, DEFAULT_PROFILE, MAX_TOKENS_LIMIT, useChatStore, type LLMProfile } from '../stores/chat'
 import { llmProfileError } from '../utils/llmProfile'
 import { modelIconUrl } from '../utils/modelIcons'
 
+const DecisionSettings = defineAsyncComponent(() => import('./DecisionSettings.vue'))
+const decision = ref<InstanceType<typeof DecisionSettings>>()
 const SettingsView = defineAsyncComponent(() => import('../views/SettingsView.vue'))
 const store = useChatStore()
 const legacy = ref<InstanceType<typeof SettingsView>>()
@@ -216,10 +224,11 @@ function load(p: LLMProfile) {
 function current() { return services.value.find(p => p.id === store.chatProfileId) ?? services.value[0] }
 load(current())
 async function canLeave() {
-  if (saving.value || legacy.value?.restoreBusy) return false
-  if (!dirty.value) return true
+  if (saving.value || legacy.value?.restoreBusy || decision.value?.busy) return false
+  if (!dirty.value && !decision.value?.dirty) return true
   try {
     await ElMessageBox.confirm('离开后将丢弃尚未保存的修改。', '未保存的修改', { confirmButtonText: '放弃修改', cancelButtonText: '继续编辑' })
+    decision.value?.reset()
     return true
   } catch { return false }
 }
@@ -267,7 +276,9 @@ function connection() {
   if (p.provider === 'anthropic' && /\/v1$/.test(baseUrl)) error.value = 'Anthropic 会自动补全 /v1，请去掉地址末尾的 /v1'
   if (!error.value) return { baseUrl, apiKey, provider: p.provider }
 }
-async function discover() {
+const checking = ref(false)
+async function discover(checkOnly = false) {
+  checking.value = checkOnly
   const target = connection()
   if (!target) return
   invalidate()
@@ -276,6 +287,13 @@ async function discover() {
   try {
     const result = await store.probeLlmProvider(target)
     if (request !== version) return
+    if (checkOnly) {
+      if (result.ok) status.value = '连接成功'
+      else if (result.message.startsWith('API Key 无效')) error.value = 'API Key 无效或无权限'
+      else if (result.message.startsWith('服务可达，但未提供模型列表')) status.value = '服务可达，未提供模型列表，无法验证密钥'
+      else error.value = '连接测试失败，请检查地址、密钥和网络'
+      return
+    }
     if (!result.ok || !result.models.length) {
       status.value = result.message.startsWith('API Key 无效') ? 'API Key 无效或无权限' : '未获取到模型，请检查连接或手动添加'
       return
@@ -285,7 +303,7 @@ async function discover() {
     if (!enabled.value.length && result.models.length === 1) toggle(result.models[0])
     status.value = result.message
   } catch {
-    if (request === version) status.value = '未获取到模型，请检查连接或手动添加'
+    if (request === version) error.value = checkOnly ? '连接测试失败' : '未获取到模型，请检查连接或手动添加'
   } finally {
     if (request === version) loading.value = false
   }
@@ -416,7 +434,7 @@ label { display: block; font-size: 13px; font-weight: 500; margin-bottom: 6px; }
 .field span { font-family: ui-monospace,monospace; letter-spacing: .8px; white-space: nowrap; overflow: hidden; }
 .pair { display: grid; gap: 15px; grid-template-columns: 1fr 1fr; }
 .block { margin-bottom: 11px; }
-.divider { border-top: 1px solid var(--edge); margin: 4px 0 3px; padding-top: 8px; }
+.divider { flex-wrap: wrap; border-top: 1px solid var(--edge); margin: 4px 0 3px; padding-top: 8px; }
 .model { gap: 11px; min-height: 37px; font-size: 14px; }
 .model img { width: 20px; height: 20px; }
 .toggle { width: 32px; height: 19px; border-radius: 14px; background: #d8dcd7; padding: 3px; justify-content: start; flex: none; }
@@ -446,7 +464,6 @@ label { display: block; font-size: 13px; font-weight: 500; margin-bottom: 6px; }
   #detail { padding: 16px; }
   .field { gap: 4px; }
   .hero { margin-bottom: 12px; }
-  .divider { flex-wrap: wrap; }
 
  }
 #detail > * { flex-shrink: 0; }

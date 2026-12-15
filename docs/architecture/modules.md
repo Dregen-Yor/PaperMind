@@ -91,7 +91,7 @@
 | `index` | `list`、`get`、`set` |
 | `preview` | `open`、`setBounds`、`back`、`forward`、`reload`、`close`、`openExternal`、`readCurrentSource`、`prepareSummary` |
 
-[JEV 请求](../../electron/jev.ts)按发送窗口隔离取消标识。主进程验证配置和请求体，只向指定根地址追加 `/systemone` 发出 POST。响应返回经过校验的分数或固定分类的错误。测试连接时并行查询系统代理策略，只显示直连、代理或混合策略，不显示代理地址或原始服务错误。
+[JEV 请求](../../electron/jev.ts)按发送窗口隔离取消标识。主进程验证配置和请求体，只向指定根地址追加 `/systemone` 发出 POST。仅方舟官方北京决策地址追加 `ark-beta-systemone-api: true` 请求头。响应返回经过校验的分数或固定分类的错误。测试连接时并行查询系统代理策略，只显示直连、代理或混合策略，不显示代理地址或原始服务错误。
 
 `data:export-file` 对应 `window.db.data.exportFile`。`preview:state` 是单向事件，由 `window.preview.onState` 订阅，单独计数。
 
