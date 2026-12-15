@@ -5,34 +5,44 @@ on:
     tags:
       - 'v[0-9]*'
   workflow_dispatch:
+    inputs:
+      platform:
+        description: 测试打包平台（仅上传 Actions 附件）
+        type: choice
+        default: all
+        options: [all, win32, darwin, linux]
 
 permissions:
   contents: read
 
+env:
+  PLATFORM: ${{ inputs.platform || 'all' }}
+
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: '.nvmrc'
+          check-latest: false
+
+      - id: targets
+        run: node scripts/release.mjs plan "$PLATFORM" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: plan
     name: Build · ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: linux-x64
-            os: ubuntu-22.04
-            eb_args: --linux --x64
-
-          - name: darwin-x64
-            os: macos-15-intel
-            eb_args: --mac --x64
-
-          - name: darwin-arm64
-            os: macos-15
-            eb_args: --mac --arm64
-
-          - name: win32-x64
-            os: windows-2025
-            eb_args: --win --x64
-
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,79 +76,87 @@ jobs:
       - name: Build renderer, main and preload sources
         run: npm run build:source
 
-      - name: Build unsigned installer
+      - name: Install native Linux packaging tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm ruby-dev
+          sudo gem install fpm --version 1.16.0 --no-document
+
+      - name: Package and verify native runtime
+        shell: bash
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npm exec electron-builder -- ${{ matrix.eb_args }}
-
-      # 将 electron-builder 产物重命名为统一的 <name>-<version>-<platform>.* 格式
-      - name: Rename artifacts
-        shell: bash
+          USE_SYSTEM_FPM: 'true'
         run: |
-          VERSION=$(node -p "require('./package.json').version")
-          APP=$(node -p "require('./package.json').name")
-          TAG="${GITHUB_REF_NAME:-v${VERSION}}"
-          OUTDIR="release"
-
-          case "${{ matrix.name }}" in
-            linux-*)
-              SRC=$(ls "$OUTDIR"/*.AppImage | head -1)
-              DEST="${APP}-${TAG}-${{ matrix.name }}.AppImage"
+          options=()
+          case "$RUNNER_OS" in
+            Linux)
+              options+=(--config.linux.maintainer="PaperMind contributors")
+              options+=(--config.extraMetadata.homepage="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY")
+              options+=(--config.extraMetadata.description="PaperMind desktop paper reader")
               ;;
-            darwin-*)
-              SRC=$(ls "$OUTDIR"/*.dmg | head -1)
-              DEST="${APP}-${TAG}-${{ matrix.name }}.dmg"
-              ;;
-            win32-*)
-              SRC=$(ls "$OUTDIR"/*.exe | head -1)
-              DEST="${APP}-${TAG}-${{ matrix.name }}.exe"
-              ;;
+            macOS) options+=(--config.afterPack=./scripts/release-mac.cjs) ;;
           esac
+          npm exec electron-builder -- ${{ matrix.args }} --publish never "${options[@]}"
+          node scripts/release.mjs collect "${{ matrix.name }}"
 
-          mv "$SRC" "$OUTDIR/$DEST"
-          ASSET="$OUTDIR/$DEST"
-          (cd "$OUTDIR" && shasum -a 256 "$DEST" > "$DEST.sha256")
-          echo "ASSET=$ASSET" >> "$GITHUB_ENV"
-          echo "CHECKSUM=$ASSET.sha256" >> "$GITHUB_ENV"
-          echo "DEST=$DEST" >> "$GITHUB_ENV"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pkg-${{ matrix.name }}
-          path: |
-            ${{ env.ASSET }}
-            ${{ env.CHECKSUM }}
+          path: installers/
           if-no-files-found: error
-          retention-days: 1
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
 
-  release:
-    name: Create Release
+  verify:
     needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Download all artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: '.nvmrc'
+          check-latest: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: pkg-*
           merge-multiple: true
           path: artifacts
-
-      - name: Generate SHA-256 checksums
-        working-directory: artifacts
-        run: sha256sum * | tee checksums-sha256.txt
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+      - name: Check expected files and generate SHA-256 manifest
+        run: |
+          node scripts/release.mjs checksums "$PLATFORM"
+          cd artifacts
+          sha256sum -c checksums-sha256.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: artifacts/*
+          name: checksums
+          path: artifacts/checksums-sha256.txt
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  draft:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+          path: artifacts
+      - name: Create draft for an existing version tag
+        working-directory: artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c checksums-sha256.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --generate-notes papermind-* checksums-sha256.txt

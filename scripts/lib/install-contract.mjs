@@ -62,7 +62,7 @@ export function toolchainErrors({ node, npm, platform, arch, release, glibc }, {
   }
 
   if (platform === 'linux') {
-    if (arch !== 'x64') errors.push(`Unsupported platform: platform=${platform} arch=${arch}`)
+    if (!['x64', 'arm64'].includes(arch)) errors.push(`Unsupported platform: platform=${platform} arch=${arch}`)
     if (!glibc || compareVersions(glibc, '2.34') < 0) {
       errors.push(`Unsupported glibc: expected=>=2.34 actual=${glibc ?? 'unknown'}`)
     }
@@ -71,7 +71,7 @@ export function toolchainErrors({ node, npm, platform, arch, release, glibc }, {
     if (!['x64', 'arm64'].includes(arch) || !Number.isInteger(darwinMajor) || darwinMajor < 22) {
       errors.push(`Unsupported platform: platform=${platform} arch=${arch} release=${release ?? 'unknown'}`)
     }
-  } else if (platform !== 'win32' || arch !== 'x64') {
+  } else if (platform !== 'win32' || !['x64', 'arm64'].includes(arch)) {
     errors.push(`Unsupported platform: platform=${platform} arch=${arch}`)
   }
 
@@ -109,7 +109,9 @@ const SHARP_TARGETS = [
   '@img/sharp-darwin-arm64',
   '@img/sharp-darwin-x64',
   '@img/sharp-linux-x64',
+  '@img/sharp-linux-arm64',
   '@img/sharp-win32-x64',
+  '@img/sharp-win32-arm64',
 ]
 
 function parseNpmrc(source) {

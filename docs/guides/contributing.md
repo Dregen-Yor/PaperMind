@@ -95,3 +95,15 @@ gh pr view PR_NUMBER --repo OWNER/REPO --json url,state,mergedAt,mergeCommit
 ```
 
 以返回状态确认结果，排队时仅报告已排队。合并后抓取远端，在主分支所属工作树安全时用 `git merge --ff-only origin/main` 同步。发生分叉时停止并核查。待任务结束、写入停止、依赖已处理且改动已保留，检查未跟踪和忽略文件。获得清理授权后，从其他目录用 `git worktree remove WORKTREE_PATH` 移除工作树，另行处理分支。若 `git branch -d TASK_BRANCH` 拒绝删除，先核对 PR 和保留的提交。
+
+## 安装包和发布草稿
+
+在 Actions → Release → Run workflow 选择分支和平台。默认的 `all` 构建全部七个安装包，也可选 `win32`、`darwin` 或 `linux`。手动运行只生成附件，保留 7 天。解压对应的 `pkg-*` 和 `checksums` 后，用清单核对安装包的 SHA-256。
+
+| 平台 | x64 | ARM64 |
+| --- | --- | --- |
+| Windows | EXE | EXE |
+| macOS | DMG | DMG |
+| Linux | DEB、RPM | DEB |
+
+正式发布前，确认目标提交、版本号和发布授权。推送与 `package.json` 版本对应的标签（如 `v0.1.0`）会触发全部平台打包。所有构建和校验通过后，工作流创建附带更新说明、安装包和 `checksums-sha256.txt` 的 Release 草稿。维护者检查草稿和真机测试结果后手动发布。Windows 包未做发布者签名，macOS 使用本地临时签名，未公证。
