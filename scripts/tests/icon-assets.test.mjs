@@ -8,6 +8,22 @@ import { checkIcons, encodeIcns, encodeIco, generateIcons, renderIcon } from '..
 
 const svg = await readFile(new URL('../../assets/papermind-icon.svg', import.meta.url))
 
+test('sidebar, wordmark lockup, favicon and desktop master share the recommended symbol', async () => {
+  const root = new URL('../../', import.meta.url)
+  const brand = JSON.parse(await readFile(new URL('assets/brand/design-source.json', root), 'utf8'))
+  const selected = brand.concepts.filter(concept => concept.recommended)
+  assert.equal(selected.length, 1)
+  const path = selected[0].body.match(/<path d="([^"]+)"/)?.[1]
+  assert.ok(path)
+  for (const file of [
+    'assets/brand/papermind-mark.svg', 'assets/brand/papermind-mark-light.svg',
+    'assets/brand/papermind-logo.svg', 'public/papermind-favicon.svg', 'assets/papermind-icon.svg',
+  ]) {
+    const source = await readFile(new URL(file, root), 'utf8')
+    assert.ok(source.includes(`d="${path}"`), file)
+  }
+})
+
 test('mac icon has transparent padding and a centered opaque body', async () => {
   const png = await renderIcon(svg, 1024, 0.92)
   const { data, info } = await sharp(png).ensureAlpha().raw().toBuffer({ resolveWithObject: true })

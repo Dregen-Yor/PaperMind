@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { mount, flushPromises } from '@vue/test-utils'
-import ElementPlus, { ElMessage, ElSelect } from 'element-plus'
+import ElementPlus, { ElMessage } from 'element-plus'
 import SettingsView from '../views/SettingsView.vue'
 import { useChatStore } from '../stores/chat'
 import { DEFAULT_SAG2_DECISION_CONFIG, SAG2_DECISION_CONFIG_KEY } from '../utils/sag2/decisionConfig'
@@ -27,26 +27,39 @@ describe('SAG2 settings', () => {
     expect(wrapper.text()).not.toContain('本地模型')
     wrapper.unmount()
   })
-  it('keeps JEV edits in a draft, copies only on click, and clears the key on address changes', async () => {
+  it('consumes Escape only while the platform menu is open', async () => {
+    const { wrapper } = setup()
+    await wrapper.get('[data-test="sag2-mode"] button:last-child').trigger('click')
+    const trigger = wrapper.get('[data-test="platform"]')
+    const outer = vi.fn()
+    wrapper.element.addEventListener('keydown', outer)
+    await trigger.trigger('click')
+    await wrapper.get('[data-platform="ark"]').trigger('keydown', { key: 'Escape' })
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    expect(outer).not.toHaveBeenCalled()
+    await trigger.trigger('keydown', { key: 'Escape' })
+    expect(outer).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+  it('keeps JEV edits in a draft, links only matching profiles, and clears the key on address changes', async () => {
     const { store, wrapper } = setup()
     await store.updateProfile(store.chatProfile.id, {
       baseUrl: DEFAULT_SAG2_DECISION_CONFIG.baseUrl + '/', apiKey: 'chat-key',
     })
-    const selector = wrapper.findAllComponents(ElSelect).find(select => select.attributes('data-test') === 'sag2-mode')!
-    selector.vm.$emit('update:modelValue', 'jev')
-    selector.vm.$emit('change', 'jev')
-    await flushPromises()
+    await wrapper.get('[data-test="sag2-mode"] button:last-child').trigger('click')
+    expect(wrapper.get('[data-test="platform"]').text()).toContain('OpenRouter')
+    expect(wrapper.get('.linked').text()).toContain('自动复用')
+    expect(wrapper.html()).not.toContain('chat-key')
+    await wrapper.get('[data-test="platform"]').trigger('click')
+    await wrapper.get('[data-platform="custom"]').trigger('click')
     const base = wrapper.get('[data-test="sag2-base-url"] input')
     const model = wrapper.get('[data-test="sag2-model"] input')
     const key = wrapper.get('[data-test="sag2-api-key"] input')
-    expect((base.element as HTMLInputElement).value).toBe(DEFAULT_SAG2_DECISION_CONFIG.baseUrl)
-    expect((model.element as HTMLInputElement).value).toBe(DEFAULT_SAG2_DECISION_CONFIG.model)
     expect((key.element as HTMLInputElement).value).toBe('')
-    await wrapper.get('[data-test="sag2-copy-key"]').trigger('click')
-    expect((key.element as HTMLInputElement).value).toBe('chat-key')
+    await key.setValue('previous')
     await base.setValue('https://api.typesafe.ai/v1/')
     expect((key.element as HTMLInputElement).value).toBe('')
-    expect(wrapper.find('[data-test="sag2-copy-key"]').exists()).toBe(false)
+    expect(wrapper.find('.linked').exists()).toBe(false)
     await key.setValue('typesafe-key')
     await model.setValue('jev-native')
     expect(store.sag2DecisionConfig.mode).toBe('chat')
@@ -56,10 +69,10 @@ describe('SAG2 settings', () => {
     await wrapper.get('[data-test="sag2-probe"]').trigger('click')
     await flushPromises()
     expect(probe).toHaveBeenCalledWith({
-      mode: 'jev', baseUrl: 'https://api.typesafe.ai/v1/', apiKey: 'typesafe-key', model: 'jev-native',
+      mode: 'jev', custom: true, baseUrl: 'https://api.typesafe.ai/v1', apiKey: 'typesafe-key', model: 'jev-native',
     }, { signal: expect.any(AbortSignal) })
     expect(store.sag2DecisionConfig.mode).toBe('chat')
-    expect(wrapper.text()).toContain('会将候选论文片段发送给')
+    expect(wrapper.text()).toContain('问题和候选段落将发送至')
     expect(wrapper.get('.jev-result').text()).toContain('连接成功')
     expect(wrapper.get('.jev-result').text()).toContain('代理')
     probe.mockRejectedValueOnce(new Error('JEV 访问被拒绝（HTTP 403）。'))
@@ -72,10 +85,10 @@ describe('SAG2 settings', () => {
     await wrapper.get('.sag2-decision-form').trigger('submit')
     await flushPromises()
     expect(store.sag2DecisionConfig).toEqual({
-      mode: 'jev', baseUrl: 'https://api.typesafe.ai/v1', apiKey: 'typesafe-key', model: 'jev-native',
+      mode: 'jev', custom: true, baseUrl: 'https://api.typesafe.ai/v1', apiKey: 'typesafe-key', model: 'jev-native',
     })
-    selector.vm.$emit('update:modelValue', 'chat')
-    selector.vm.$emit('change', 'chat')
+    await wrapper.get('[data-test="sag2-mode"] button:first-child').trigger('click')
+    await wrapper.get('[data-test="sag2-save"]').trigger('click')
     await flushPromises()
     expect(store.sag2DecisionConfig.mode).toBe('chat')
     expect(wrapper.find('.sag2-decision-form').exists()).toBe(false)
@@ -83,6 +96,33 @@ describe('SAG2 settings', () => {
     probe.mockRestore()
   })
 
+  it('stores the reference alone and requires the same workspace after a profile edit', async () => {
+    const { store, wrapper } = setup()
+    const id = store.chatProfile.id
+    const baseUrl = 'https://ws-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1'
+    await store.updateProfile(id, { baseUrl, apiKey: 'sample' })
+    await wrapper.get('[data-test="sag2-mode"] button:last-child').trigger('click')
+    expect(wrapper.find('.connection-pulse').exists()).toBe(true)
+    await wrapper.get('[data-test="sag2-save"]').trigger('click')
+    await flushPromises()
+    expect(window.db.settings.set).toHaveBeenCalledWith(SAG2_DECISION_CONFIG_KEY, {
+      baseUrl, mode: 'jev', apiKey: '', keyProfileId: id, model: 'decision-model',
+    })
+    expect(store.sag2DecisionStatus).toBe('ready')
+    await store.updateProfile(id, { baseUrl: 'https://example.com/v1' })
+    expect(store.sag2DecisionStatus).toBe('missing-key')
+    const probe = vi.spyOn(systemOne, 'probeSystemOne').mockResolvedValue(undefined)
+    await wrapper.get('[data-test="sag2-probe"]').trigger('click')
+    expect(probe).not.toHaveBeenCalled()
+    expect(wrapper.get('.jev-result').text()).toContain('不可用')
+    await store.updateProfile(id, { baseUrl, apiKey: 'rotated' })
+    await wrapper.get('[data-test="sag2-probe"]').trigger('click')
+    expect(probe).toHaveBeenCalledWith({
+      mode: 'jev', apiKey: 'rotated', baseUrl, model: 'decision-model',
+    }, { signal: expect.any(AbortSignal) })
+    probe.mockRestore()
+    wrapper.unmount()
+  })
   it('persists the combined context guard', async () => {
     const { store, wrapper } = setup()
     await store.setRetrievalContextChars(50000)

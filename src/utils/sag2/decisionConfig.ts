@@ -5,6 +5,8 @@ export type Sag2DecisionConfig = {
   baseUrl: string
   model: string
   apiKey: string
+  keyProfileId?: string
+  custom?: true
 }
 
 export const SAG2_DECISION_CONFIG_KEY = 'sag2_decision_config'
@@ -44,14 +46,22 @@ export function validateSag2DecisionConfig(value: unknown): Sag2DecisionConfig {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('JEV 决策配置格式无效。')
   }
-  const { mode, baseUrl, model, apiKey } = value as Record<string, unknown>
+  const { mode, baseUrl, model, apiKey, keyProfileId, custom } = value as Record<string, unknown>
   if ((mode !== 'chat' && mode !== 'jev') || typeof baseUrl !== 'string'
     || typeof model !== 'string' || !model.trim() || typeof apiKey !== 'string') {
     throw new Error('JEV 决策配置格式无效。')
   }
   const key = apiKey.trim()
   if (!/^[\x21-\x7e]*$/.test(key)) throw new Error('JEV API Key 格式无效。')
-  return { mode, baseUrl: normalizeSystemOneBaseUrl(baseUrl), model: model.trim(), apiKey: key }
+  if (custom !== undefined && custom !== true) throw new Error('无效的自定义服务设置。')
+  if (keyProfileId !== undefined && (typeof keyProfileId !== 'string' || !keyProfileId.trim() || key || custom)) {
+    throw new Error('无效的决策密钥来源。')
+  }
+  return {
+    mode, baseUrl: normalizeSystemOneBaseUrl(baseUrl), model: model.trim(), apiKey: key,
+    ...(keyProfileId ? { keyProfileId } : {}),
+    ...(custom ? { custom } : {}),
+  }
 }
 
 export function isSystemOneKeyMissing(config: Sag2DecisionConfig): boolean {

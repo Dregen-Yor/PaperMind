@@ -3,10 +3,10 @@
   "concepts": [
     {
       "id": "folio",
-      "title": "问页",
+      "title": "引页",
       "recommended": true,
-      "description": "P 的内白向外打开，形成一条斜向页缝，也带出对话的轮廓。",
-      "body": "<path d=\"M24 16H72C96 16 112 31 112 52C112 73 96 88 72 88H50V110H24V89L50 68H70C80 68 88 62 88 52C88 42 80 36 70 36H50V50L24 71Z\" transform=\"translate(-4 1)\"/>"
+      "description": "左页翻起，右页收成后引号，呼应论文中的原文引用。",
+      "body": "<path d=\"M14 25C32 24 47 30 59 41V105Q39 87 14 87V66Q32 66 43 76Q36 57 14 54Z M69 41C81 30 96 24 114 25V58C114 82 99 99 69 107V90Q86 79 91 61Q79 63 69 73Z\" transform=\"translate(64 64) scale(1.05) translate(-64 -66)\"/>"
     },
     {
       "id": "open-leaf",

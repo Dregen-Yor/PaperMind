@@ -83,13 +83,17 @@ const WAIT_FOR_RENDERED_CONTENT = `
     .filter(element => element.scrollHeight > element.clientHeight + 8)
     .filter(element => element === document.scrollingElement
       || /auto|scroll/.test(getComputedStyle(element).overflowY))
-  const candidates = scrollable.slice(0, 24)
+    // Collapsed sidebars can have thousands of pixels of content but no viewport.
+    // Skip non-content panes before counting probes, without changing the snapshot.
+    .filter(element => element === document.scrollingElement || (element.clientHeight > 0
+      && !element.closest?.('nav,aside,footer,[hidden],[aria-hidden=true],[role=navigation],[role=banner],[role=contentinfo]')))
+  const probes = staticArticle ? scrollable.filter(element => element !== document.scrollingElement
+    && !element.contains(article) && !article.contains(element)) : scrollable
+  const candidates = probes.slice(0, 24)
   let virtualized = false
   let infinite = false
-  let unbounded = scrollable.length > candidates.length || candidates.some(element => element.scrollHeight > 5_000_000)
+  let unbounded = probes.length > candidates.length || scrollable.some(element => element.scrollHeight > 5_000_000)
   for (const element of candidates) {
-    if (staticArticle && (element === document.scrollingElement || element.contains(article)
-      || article.contains(element))) continue
     const original = element.scrollTop
     let previousHeight = element.scrollHeight
     let previousText = element.textContent || ''
