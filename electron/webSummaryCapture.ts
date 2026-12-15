@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { WEB_SUMMARY_ASSET_LIMIT, WEB_SUMMARY_TOTAL_ASSET_LIMIT, WEB_SUMMARY_PIXEL_LIMIT } from '../src/utils/webSummaryAssets'
 import type { WebContents } from 'electron'
 import sharp from 'sharp'
-import type { LiveWebSource } from '../src/types/webPreview'
+import type { LiveWebSnapshot } from './liveWebSource'
 import type { ParsedSummaryInput } from '../src/utils/parsedSummary'
 import { sourceMetadataFromLive } from '../src/utils/liveWebSource'
 import { parseRenderedHtml, type RenderedWebResource } from './htmlSummary'
@@ -51,24 +51,41 @@ function safeCaptureRect(value: RenderedWebResource['rect']) {
   }
 }
 
-type ResourceLocation = { rect?: RenderedWebResource['rect']; currentSrc?: string }
+type ResourceLocation = { rect?: RenderedWebResource['rect']; currentSrc?: string; pending?: boolean; loaded?: boolean }
 
 async function locateResources(contents: WebContents, resources: RenderedWebResource[]): Promise<ResourceLocation[]> {
   const bindings = resources.map(({ path, tag }) => ({ path, tag }))
-  return contents.executeJavaScript(`
-    (() => ${JSON.stringify(bindings)}.map(({ path, tag }) => {
-      let node = document.documentElement
-      for (const index of path) node = node?.children[index]
-      if (node?.localName !== tag) return {}
-      const bounds = node.getBoundingClientRect()
-      const x = Math.max(0, bounds.left), y = Math.max(0, bounds.top)
-      const right = Math.min(innerWidth, bounds.right), bottom = Math.min(innerHeight, bounds.bottom)
-      return {
-        rect: right > x && bottom > y ? { x, y, width: right - x, height: bottom - y } : undefined,
-        currentSrc: tag === 'img' ? node.currentSrc : undefined,
+  return contents.mainFrame.executeJavaScript(`
+    (async () => {
+      const bindings = ${JSON.stringify(bindings)}
+      const resolveNode = ({ path, tag }) => {
+        let node = document.documentElement
+        for (const index of path) node = node?.children[index]
+        return node?.localName === tag ? node : null
       }
-    }))()
-  `)
+      const pending = node => node?.localName === 'img' && node.loading !== 'lazy'
+        && node.isConnected && !node.complete && !!(node.currentSrc || node.src)
+      // Give in-flight images a shared grace period without issuing duplicate downloads.
+      const images = bindings.map(resolveNode).filter(pending)
+      const deadline = performance.now() + 2000
+      while (images.some(pending) && performance.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 100))
+      }
+      return bindings.map(binding => {
+        const node = resolveNode(binding)
+        if (!node) return {}
+        const bounds = node.getBoundingClientRect()
+        const x = Math.max(0, bounds.left), y = Math.max(0, bounds.top)
+        const right = Math.min(innerWidth, bounds.right), bottom = Math.min(innerHeight, bounds.bottom)
+        return {
+          rect: right > x && bottom > y ? { x, y, width: right - x, height: bottom - y } : undefined,
+          currentSrc: binding.tag === 'img' ? node.currentSrc : undefined,
+          pending: pending(node),
+          loaded: binding.tag === 'img' && node.complete && node.naturalWidth > 0,
+        }
+      })
+    })()
+  `) as Promise<ResourceLocation[]>
 }
 
 async function readImageStream(response: Response, limit: number, signal: AbortSignal): Promise<Uint8Array> {
@@ -106,12 +123,68 @@ async function readImageStream(response: Response, limit: number, signal: AbortS
   }
 }
 
-async function liveResourceBytes(contents: WebContents, resource: RenderedWebResource, signal: AbortSignal): Promise<Buffer> {
+async function readFrameImage(contents: WebContents, url: string, signal: AbortSignal, cacheOnly: boolean): Promise<Buffer> {
+  const key = JSON.stringify('__papermindImage_' + randomUUID())
+  const abort = () => {
+    if (!contents.isDestroyed()) void contents.mainFrame.executeJavaScript(`globalThis[${key}]?.abort()`).catch(() => {})
+  }
+  signal.addEventListener('abort', abort, { once: true })
+  try {
+    const result = await contents.mainFrame.executeJavaScript(`
+      (async () => {
+        const controller = globalThis[${key}] = new AbortController()
+        const timer = setTimeout(() => controller.abort(), 15000)
+        try {
+          const response = await fetch(${JSON.stringify(url)}, {
+            signal: controller.signal,
+            ...(${cacheOnly} ? { mode: 'same-origin', cache: 'only-if-cached', redirect: 'error' } : {}),
+          })
+          if (!response.ok || !response.body) throw new Error('网页摘要图片读取失败')
+          const reader = response.body.getReader()
+          let binary = ''
+          let size = 0
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            size += value.length
+            if (size > ${MAX_LIVE_IMAGE_BYTES}) {
+              controller.abort()
+              throw new Error('网页摘要图片大小超出安全上限')
+            }
+            for (let i = 0; i < value.length; i += 0x8000) binary += String.fromCharCode(...value.subarray(i, i + 0x8000))
+          }
+          return btoa(binary)
+        } finally {
+          clearTimeout(timer)
+          delete globalThis[${key}]
+        }
+      })()
+    `) as string
+    if (typeof result !== 'string' || result.length > Math.ceil(MAX_LIVE_IMAGE_BYTES / 3) * 4) {
+      throw new Error('网页摘要图片无效')
+    }
+    return Buffer.from(result, 'base64')
+  } finally { signal.removeEventListener('abort', abort) }
+}
+
+async function liveResourceBytes(contents: WebContents, resource: RenderedWebResource, signal: AbortSignal,
+  loaded: boolean): Promise<Buffer> {
   signal.throwIfAborted()
   if (resource.kind === 'url' && resource.url) {
     const url = new URL(resource.url)
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
       throw new Error('网页摘要图片地址无效')
+    }
+    // The page cache is keyed by the top-level site. A main-process fetch
+    // alone can download the same image again under a different cache key.
+    if (loaded && url.origin === new URL(contents.getURL()).origin) {
+      try { return await readFrameImage(contents, url.href, signal, true) }
+      catch {
+        signal.throwIfAborted()
+        if (contents.isDestroyed() || url.origin !== new URL(contents.getURL()).origin) {
+          throw new Error('网页已变化，请重试')
+        }
+      }
     }
     const response = await contents.session.fetch(url.href, { credentials: 'include', redirect: 'follow', signal })
     return Buffer.from(await readImageStream(response, MAX_LIVE_IMAGE_BYTES, signal))
@@ -123,44 +196,7 @@ async function liveResourceBytes(contents: WebContents, resource: RenderedWebRes
       if (!match) throw new Error('网页摘要 data 图片无效')
       return Buffer.from(match[1], 'base64')
     }
-    const key = JSON.stringify('__papermindImage_' + randomUUID())
-    const abort = () => {
-      if (!contents.isDestroyed()) void contents.executeJavaScript(`globalThis[${key}]?.abort()`).catch(() => {})
-    }
-    signal.addEventListener('abort', abort, { once: true })
-    try {
-      const result = await contents.executeJavaScript(`
-        (async () => {
-          const controller = globalThis[${key}] = new AbortController()
-          const timer = setTimeout(() => controller.abort(), 15000)
-          try {
-            const response = await fetch(${JSON.stringify(resource.url)}, { signal: controller.signal })
-            if (!response.ok || !response.body) throw new Error('网页摘要 blob 图片读取失败')
-            const reader = response.body.getReader()
-            let binary = ''
-            let size = 0
-            for (;;) {
-              const { done, value } = await reader.read()
-              if (done) break
-              size += value.length
-              if (size > ${MAX_LIVE_IMAGE_BYTES}) {
-                controller.abort()
-                throw new Error('网页摘要图片大小超出安全上限')
-              }
-              for (let i = 0; i < value.length; i += 0x8000) binary += String.fromCharCode(...value.subarray(i, i + 0x8000))
-            }
-            return btoa(binary)
-          } finally {
-            clearTimeout(timer)
-            delete globalThis[${key}]
-          }
-        })()
-      `) as string
-      if (typeof result !== 'string' || result.length > Math.ceil(MAX_LIVE_IMAGE_BYTES / 3) * 4) {
-        throw new Error('网页摘要 blob 图片无效')
-      }
-      return Buffer.from(result, 'base64')
-    } finally { signal.removeEventListener('abort', abort) }
+    return readFrameImage(contents, resource.url, signal, false)
   }
   const rect = safeCaptureRect(resource.rect)
   if (!rect) throw new Error('网页摘要图形不在当前可见区域')
@@ -170,7 +206,7 @@ async function liveResourceBytes(contents: WebContents, resource: RenderedWebRes
 
 /** Acquire transient images through the same live Chromium session; never writes source or candidates. */
 export async function prepareLiveWebSummary(contents: WebContents, summaryId: string,
-  source: LiveWebSource, ownerSignal?: AbortSignal): Promise<PreparedLiveWebSummary> {
+  source: LiveWebSnapshot, ownerSignal?: AbortSignal, analysis?: ReturnType<typeof parseRenderedHtml>): Promise<PreparedLiveWebSummary> {
   const timeout = AbortSignal.timeout(30_000)
   const signal = ownerSignal ? AbortSignal.any([ownerSignal, timeout]) : timeout
   signal.throwIfAborted()
@@ -178,13 +214,16 @@ export async function prepareLiveWebSummary(contents: WebContents, summaryId: st
   if (!/^[\w-]{1,128}$/.test(summaryId) || !source || contents.isDestroyed()
     || contents.getURL() !== source.finalUrl
     || generation !== undefined && generation !== source.navigationGeneration) throw new Error('网页已变化，请重试')
-  const parsed = parseRenderedHtml(source)
+  // Image IDs, bytes, live rectangles and warnings belong exclusively to this summary task.
+  const parsed = analysis ? structuredClone(analysis) : parseRenderedHtml(source)
   const candidates: CandidateAsset[] = []
   try {
     const locations = await waitForLiveOperation(locateResources(contents, parsed.resources), signal)
     const byId = new Map<string, CandidateAsset>()
     let totalBytes = 0
-    for (const [index, resource] of parsed.resources.entries()) {
+    const imageBudget = AbortSignal.timeout(6000)
+    const imageSignal = AbortSignal.any([signal, imageBudget])
+    const acquire = async (resource: RenderedWebResource, index: number) => {
       signal.throwIfAborted()
       if (contents.isDestroyed() || contents.getURL() !== source.finalUrl
         || generation !== undefined && liveWebNavigationGeneration(contents) !== generation) {
@@ -196,35 +235,48 @@ export async function prepareLiveWebSummary(contents: WebContents, summaryId: st
         resource.url = location.currentSrc
         resource.kind = /^(blob|data):/.test(resource.url) ? 'blob' : 'url'
       }
-      try {
-        const bytes = await waitForLiveOperation(liveResourceBytes(contents, resource, signal), signal)
-        const normalized = await normalizeLiveImage(bytes)
-        if (contents.isDestroyed() || contents.getURL() !== source.finalUrl
-          || generation !== undefined && liveWebNavigationGeneration(contents) !== generation) {
-          throw new Error('网页已变化，请重试')
-        }
-        const id = webSummaryAssetId(summaryId, normalized.mime, normalized.bytes)
-        let candidate = byId.get(id)
-        const duplicate = !!candidate
-        if (candidate) normalized.bytes.fill(0)
-        else {
-          if (candidates.length >= MAX_LIVE_IMAGES || totalBytes + normalized.bytes.length > MAX_LIVE_TOTAL_BYTES) {
-            normalized.bytes.fill(0)
-            throw new Error('网页摘要图片总量超出安全上限')
+      if (location?.pending) throw new Error('原图仍在加载，请稍后重新生成以包含此图')
+      imageSignal.throwIfAborted()
+      const bytes = await waitForLiveOperation(liveResourceBytes(contents, resource, imageSignal, !!location?.loaded), imageSignal)
+      return normalizeLiveImage(bytes)
+    }
+    // Bound peak decode memory and commit results in DOM order, including duplicate IDs.
+    const batchSize = 3
+    for (let offset = 0; offset < parsed.resources.length; offset += batchSize) {
+      const batch = parsed.resources.slice(offset, offset + batchSize)
+      const results = await Promise.allSettled(batch.map((resource, i) => acquire(resource, offset + i)))
+      for (const [index, result] of results.entries()) {
+        const resource = batch[index]
+        try {
+          if (result.status === 'rejected') throw result.reason
+          const normalized = result.value
+          if (contents.isDestroyed() || contents.getURL() !== source.finalUrl
+            || generation !== undefined && liveWebNavigationGeneration(contents) !== generation) {
+            throw new Error('网页已变化，请重试')
           }
-          totalBytes += normalized.bytes.length
-          candidate = { id, materialId: resource.materialId, ...normalized }
-          byId.set(id, candidate)
-          candidates.push(candidate)
+          const id = webSummaryAssetId(summaryId, normalized.mime, normalized.bytes)
+          let candidate = byId.get(id)
+          const duplicate = !!candidate
+          if (candidate) normalized.bytes.fill(0)
+          else {
+            if (candidates.length >= MAX_LIVE_IMAGES || totalBytes + normalized.bytes.length > MAX_LIVE_TOTAL_BYTES) {
+              normalized.bytes.fill(0)
+              throw new Error('网页摘要图片总量超出安全上限')
+            }
+            totalBytes += normalized.bytes.length
+            candidate = { id, materialId: resource.materialId, ...normalized }
+            byId.set(id, candidate)
+            candidates.push(candidate)
+          }
+          const item = parsed.document.items.find(value => value.id === resource.materialId)
+          item?.images.push(duplicate ? { assetId: id } : {
+            assetId: id, data: `data:${candidate.mime};base64,${candidate.bytes.toString('base64')}`,
+          })
+        } catch (error) {
+          signal.throwIfAborted()
+          if (error instanceof Error && error.message === '网页已变化，请重试') throw error
+          parsed.document.warnings.push(`${resource.materialId} 图片不可用：${imageBudget.aborted ? '图片读取超时' : error instanceof Error ? error.message : '读取失败'}`)
         }
-        const item = parsed.document.items.find(value => value.id === resource.materialId)
-        item?.images.push(duplicate ? { assetId: id } : {
-          assetId: id, data: `data:${candidate.mime};base64,${candidate.bytes.toString('base64')}`,
-        })
-      } catch (error) {
-        signal.throwIfAborted()
-        if (error instanceof Error && error.message === '网页已变化，请重试') throw error
-        parsed.document.warnings.push(`${resource.materialId} 图片不可用：${error instanceof Error ? error.message : '读取失败'}`)
       }
     }
     if (contents.isDestroyed() || contents.getURL() !== source.finalUrl
@@ -235,7 +287,7 @@ export async function prepareLiveWebSummary(contents: WebContents, summaryId: st
     return {
       input: {
         kind: 'web', sourceId: source.pageId, title: source.title,
-        sourceHash: source.contentHash, parserKey: 'rendered-live-web-v1', document: parsed.document,
+        sourceHash: source.contentHash, parserKey: 'structured-live-web-v2', document: parsed.document,
       },
       source: sourceMetadataFromLive(source),
       candidates,

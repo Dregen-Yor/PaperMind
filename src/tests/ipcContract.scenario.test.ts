@@ -71,7 +71,7 @@ describe('same backup import task before and after IPC boundary changes', () => 
     registerIpc()
     const channels = new Set(appPath.handlers.keys())
     for (const channel of [
-      'preview:readCurrentSource', 'preview:prepareSummary',
+      'preview:readCurrentSource', 'preview:locateCitation', 'preview:prepareSummary',
       'webQa:upsertPage', 'webQa:listPages', 'webQa:getPage', 'webQa:listSessions',
       'webQa:getSession', 'webQa:createSession', 'webQa:appendTurn', 'webQa:updateMessage',
       'webQa:removeSession', 'webQa:removePage',
@@ -85,7 +85,7 @@ describe('same backup import task before and after IPC boundary changes', () => 
 
     const unknown = { sender: {}, senderFrame: { url: 'https://evil.test' } }
     const subframe = { sender: trustedSender, senderFrame: { url: 'https://evil.test/frame' } }
-    for (const channel of ['preview:readCurrentSource', 'preview:prepareSummary', 'webQa:listPages', 'webSummary:listByPage']) {
+    for (const channel of ['preview:readCurrentSource', 'preview:locateCitation', 'preview:prepareSummary', 'webQa:listPages', 'webSummary:listByPage']) {
       const handler = appPath.handlers.get(channel)!
       expect(() => handler(unknown, { pageId: 'page-1', entryUrl: 'https://example.org' }), channel).toThrow('拒绝')
       expect(() => handler(subframe, { pageId: 'page-1', entryUrl: 'https://example.org' }), channel).toThrow('拒绝')

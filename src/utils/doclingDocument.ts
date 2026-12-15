@@ -27,6 +27,10 @@ export interface DocumentItem {
   images: DocumentImage[]
   level?: number
   anchor?: string
+  webKey?: string
+  sectionId?: string
+  relatedIds?: string[]
+  code?: boolean
   table?: DocumentTable
   formulaFormat?: 'latex' | 'mathml'
 }

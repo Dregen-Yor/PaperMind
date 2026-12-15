@@ -10,7 +10,8 @@
           <div class="msg-body">
             <p v-if="message.role === 'user'" class="msg-content plain">{{ content }}</p>
             <template v-else>
-              <MarkdownContent v-if="content" :content="content" class="msg-content" :class="{ 'is-streaming': message.status === 'streaming' }" />
+              <MarkdownContent v-if="content" :web-navigation="!!source?.sourceUrl && !!source?.sourceHash"
+                @locate-web="source && emit('locate-web', $event, source)" :content="content" class="msg-content" :class="{ 'is-streaming': message.status === 'streaming' }" />
               <div v-else-if="message.status === 'streaming'" class="typing" role="status" aria-label="正在生成回答"><span /><span /><span /></div>
               <p v-if="message.status !== 'completed' && message.status !== 'streaming'" class="message-error" role="alert">
                 {{ message.error || '回答未完成' }}
@@ -28,7 +29,7 @@
                     <button type="button" @click="emit('open-source', source.sourceUrl)">打开原网址 <UiIcon name="external" :size="13" /></button>
                   </div>
                 </details>
-                <ChatCopyButton v-if="content" :content="content" />
+                <ChatCopyButton v-if="content" :content="readableWebReferences(content)" />
               </footer>
             </template>
           </div>
@@ -51,6 +52,7 @@
             <p>本机保留网页记录、问答、摘要及其引用图片，不保存网页正文。</p>
           </template>
           <template #actions>
+            <ChatReasoningSelect :disabled="busy" />
             <button v-if="busy" type="button" class="stop-button" data-action="stop-question" @click="emit('stop')">停止</button>
             <button v-else type="button" class="send-button" data-action="send-question" aria-label="发送消息"
               title="Enter 发送，Shift + Enter 换行" :disabled="!canAsk || !draft.trim()" @click="submit"><UiIcon name="send" /></button>
@@ -62,16 +64,19 @@
 </template>
 
 <script setup lang="ts">
+import { cleanLegacyWebReferences, readableWebReferences } from '../utils/webCitations'
 import { computed, ref, watch } from 'vue'
 import UiIcon from './UiIcon.vue'
 import { useChatScroll } from '../utils/chatScroll'
 import { useWebQaDraftStore } from '../stores/webQaDrafts'
 import MarkdownContent from './MarkdownContent.vue'
 import ChatAvatar from './ChatAvatar.vue'
+import ChatReasoningSelect from './ChatReasoningSelect.vue'
 import ChatComposerFooter from './ChatComposerFooter.vue'
 import ChatCopyButton from './ChatCopyButton.vue'
 import ChatProfileSelect, { type ChatProfileOption } from './ChatProfileSelect.vue'
-import type { LiveWebQaSavedSession } from '../types/webQa'
+import type { WebCitationTarget } from '../types/webPreview'
+import type { LiveWebQaSavedSession, WebQaMessage } from '../types/webQa'
 
 const props = defineProps<{
   session: LiveWebQaSavedSession | null
@@ -92,6 +97,7 @@ const emit = defineEmits<{
   retry: []
   stop: []
   'open-source': [url: string]
+  'locate-web': [target: WebCitationTarget, source: WebQaMessage]
 }>()
 const starterQuestions = [
   { label: '概括核心观点', question: '请概括这篇网页的核心观点和主要结论。' },
@@ -116,7 +122,8 @@ const rows = computed(() => props.session?.messages.map((message, index, message
   return {
     message,
     source: previous?.role === 'user' ? previous : null,
-    content: live ? props.streamedText || message.content : message.content,
+    content: live ? props.streamedText || message.content
+      : message.role === 'assistant' ? cleanLegacyWebReferences(message.content) : message.content,
   }
 }) ?? [])
 const messagesRef = ref<HTMLElement>()

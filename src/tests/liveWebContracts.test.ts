@@ -1,3 +1,4 @@
+import { parseRenderedHtml } from '../../electron/htmlSummary'
 import { describe, expect, expectTypeOf, it } from 'vitest'
 import type { LiveWebBackup } from '../types/backup'
 import type { LiveWebSource, WebSourceMetadata } from '../types/webPreview'
@@ -15,7 +16,7 @@ describe('live webpage contracts', () => {
       readAt: 42,
       contentHash: 'a'.repeat(64),
       navigationGeneration: 3,
-      html: '<html><body>Rendered</body></html>',
+      document: parseRenderedHtml({ html: '<html><body>Rendered</body></html>', finalUrl: 'https://example.org/article' }).document,
     }
 
     expect(sourceMetadataFromLive(source)).toEqual({

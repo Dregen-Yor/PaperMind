@@ -1,3 +1,4 @@
+import type { ParsedDocument } from '../utils/doclingDocument'
 import type { WebSummaryPreparation } from './webSummary'
 
 /** Slot and layout viewport measured together in the host renderer's CSS pixels. */
@@ -36,7 +37,7 @@ export interface LiveWebSource {
   readAt: number
   contentHash: string
   navigationGeneration: number
-  html: string
+  document: ParsedDocument
 }
 
 export interface WebOpenResult {
@@ -53,6 +54,15 @@ export interface LiveWebReadRequest extends LiveWebNavigation {
   entryUrl: string
 }
 
+export interface WebCitationTarget {
+  label: string
+  locator: string
+}
+
+export interface WebCitationRequest extends LiveWebReadRequest, WebCitationTarget {
+  sourceHash: string
+}
+
 export interface LiveWebSummaryRequest extends LiveWebReadRequest {
   summaryId: string
 }
@@ -66,6 +76,7 @@ export interface PreviewApi {
   close: () => Promise<void>
   openExternal: (url: string) => Promise<void>
   readCurrentSource: (request: LiveWebReadRequest) => Promise<LiveWebSource>
+  locateCitation: (request: WebCitationRequest) => Promise<void>
   prepareSummary: (request: LiveWebSummaryRequest) => Promise<WebSummaryPreparation>
   onState: (callback: (state: PreviewState) => void) => () => void
 }

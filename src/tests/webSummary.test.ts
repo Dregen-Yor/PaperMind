@@ -14,6 +14,7 @@ type RequestSummary = (
   profile: LLMProfile,
   previous?: string,
   signal?: AbortSignal,
+  onToken?: (token: string) => void,
 ) => Promise<{ content: string; truncated: boolean; usage: null; elapsedMs: number }>
 type WebPreparationFixture = {
   taskId: string
@@ -169,6 +170,23 @@ function harness(initial: WebSummaryRecord[] = []) {
 beforeEach(() => vi.restoreAllMocks())
 
 describe('historical live webpage summaries', () => {
+  it('previews the current draft before completion and never saves partial text', async () => {
+    const h = harness()
+    const finished = Promise.withResolvers<Awaited<ReturnType<RequestSummary>>>()
+    h.requestSummary.mockImplementationOnce((_input, _profile, _previous, _signal, onToken) => {
+      onToken?.('第一段')
+      return finished.promise
+    })
+    const run = h.controller.generate()
+    await vi.waitFor(() => expect(h.controller.draft.value).toBe('第一段'))
+    expect(h.controller.progress.value).toContain('正在生成摘要')
+    expect(h.repository.complete).not.toHaveBeenCalled()
+    finished.resolve({ content: '完整结果', truncated: false, usage: null, elapsedMs: 100 })
+    await run
+    expect(h.controller.draft.value).toBe('')
+    expect(h.controller.selectedSummary.value?.content).toBe('完整结果')
+  })
+
   it('reserves an ID before capture, starts persistence before the model, and completes with the exact task', async () => {
     const h = harness()
 

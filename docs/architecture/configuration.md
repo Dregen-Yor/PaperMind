@@ -27,17 +27,17 @@
 | [PDF 版面提取](../../src/utils/pdfLayout.ts) | 每页最多 4,000 个文本片段、2,000 条图形线索、100,000 个绘制操作、1,024 个结构节点。全篇最多 120,000 个布局元素。超限时记录警告，限制布局分析，保留逐页全文和上下文页图 |
 | [PDF 对象分析](../../src/utils/pdfFigures.ts) | 每页至多 48 个候选对象。图注超过该上限时跳过该页对象分组，保留阅读材料 |
 | PDF 速览 | 最多 2 张图、1 张表。每个入选图表最多关联 1 条公式，合计最多 2 条。缺少文字的扫描件最多提供 3 张整页图片。仅在使用 DeepSeek 官方 `deepseek-flash` 生成速览时关闭思考模式 |
-| [摘要请求](../../src/utils/parsedSummary.ts) | 文本含提示词、图表目录和续写上下文最多 2 MiB，图片最多 120 张、解码后单张 12 MiB、合计 48 MiB。超限停止发送，生成时限 15 分钟 |
+| [摘要请求](../../src/utils/parsedSummary.ts) | 文本含提示词、图表目录和续写上下文最多 2 MiB，图片最多 120 张、解码后单张 12 MiB、合计 48 MiB。超限停止发送，生成时限 15 分钟。网页摘要连续 90 秒没有收到正文时终止，使用 DeepSeek 官方 `deepseek-flash` 时关闭思考模式 |
 | [PDF 插图](../../src/utils/pdfSummaryReferences.ts) | 每份报告最多 60 个插图对象，单张 12 MiB、合计 24 MiB。按原 PDF 局部渲染，长边目标 1,920 像素，等效页面长边封顶 8,192 像素，JPEG 质量参数 0.94。无法生成或超限的插图保留可核实的来源链接 |
 | [论文摘要存储](../../electron/db/documentSummary.ts) | 材料、任务和解析报告分别存储，每条 JSON 负载至多 96 MiB。保存素材时核对格式、文件签名和大小 |
-| [实时来源](../../electron/liveWebSource.ts) | 稳定性检查限 8 秒，顶层 HTML 最多 8 MiB。网页摘要解析另限 200,000 个节点、深度 512 |
+| [实时来源](../../electron/liveWebSource.ts) | 稳定性检查限 8 秒，顶层 HTML 最多 8 MiB。网页问答和摘要共用的解析器另限 200,000 个节点、深度 512 |
 | [网页摘要图片](../../electron/webSummaryCapture.ts) | 材料采集限 30 秒。PNG、JPEG、WebP 每张最多 16,000,000 像素和 12 MiB，去重后至多 120 张、共 48 MiB。[临时任务](../../electron/webSummaryTasks.ts) 默认 16 分钟过期 |
 
 ## 网页与本地内容
 
 - [预览控制器](../../electron/webPreview.ts) 使用独立的 `persist:papermind-preview` 分区。只允许无凭据 HTTPS 顶层导航，拒绝权限、下载及新窗口。合规的新窗口链接可在原视图打开。用户主动交给系统浏览器的网页地址另按无凭据 HTTP/HTTPS 校验。
 - 预览槽传 CSS 像素矩形和同次测量的视口尺寸。主进程分轴换算为设备无关像素，缺少视口时使用页面缩放因子，取整并裁剪到父视图内。缩放或布局变化后重新计算，避免网站遮住应用控件。
-- [主窗口 CSP](../../index.html) 在 `connect-src` 和 `img-src` 放行 `papermind-document:`。本地文档链接与网页预览的外部打开策略独立。实时来源和素材只用于当前任务，网页记录与备份范围见[数据流](./data-flow.md)。
+- [主窗口 CSP](../../index.html) 在 `connect-src` 和 `img-src` 放行 `papermind-document:`。本地文档链接与网页预览的外部打开策略独立。解析结构仅在当前预览内复用，图片素材按任务隔离，网页记录与备份范围见[数据流](./data-flow.md)。
 
 ## 项目维护的运行环境
 
@@ -45,6 +45,6 @@
 
 ## 仅供评测的 Docling 转换
 
-桌面端没有 Docling 设置、连接测试或转换通道。启动和备份导入会丢弃旧 `docling_config`，历史图片仍可在本地读取。PDF 摘要由 PDF.js 准备材料，网页摘要由 [htmlSummary.ts](../../electron/htmlSummary.ts) 解析实时来源。
+桌面端没有 Docling 设置、连接测试或转换通道。启动和备份导入会丢弃旧 `docling_config`，历史图片仍可在本地读取。PDF 摘要由 PDF.js 准备材料，网页问答和摘要由 [htmlSummary.ts](../../electron/htmlSummary.ts) 解析实时来源。
 
 [评测入口](../../bench/src/productCli.ts) 显式指定 `--docling-official` 才启用官方转换，或用 `--docling-json` 提供绑定原 PDF 哈希的离线材料。两者互斥。[项目配置](../../config/docling-service.json) 固定 HTTPS 根地址、时限、OCR、公式、表格、布局和图片选项，[加载器](../../src/utils/doclingConfig.ts) 拒绝多余字段及凭据并深度冻结配置。`https://docling.example.com` 是占位地址，尚未部署时预期失败。[客户端](../../electron/doclingClient.ts) 禁止重定向，时限 60 秒，并发至多 2 个请求，PDF 与 JSON 响应各限 64 MiB。
