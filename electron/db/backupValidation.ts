@@ -71,6 +71,15 @@ function validateLlmSettings(value: unknown, detail: string, legacy: boolean) {
   if (!legacy || config.name !== undefined) text(config.name, `${detail}.name`)
   if (typeof config.provider !== 'string' || !['openai', 'anthropic', 'ollama'].includes(config.provider)) invalid(`${detail}.provider`)
   for (const key of ['model', 'apiKey', 'baseUrl', 'systemPrompt']) text(config[key], `${detail}.${key}`)
+  if (config.custom !== undefined && typeof config.custom !== 'boolean') invalid(detail)
+  for (const key of ['models', 'availableModels']) {
+    const models = config[key]
+    if (models === undefined) continue
+    if (!Array.isArray(models) || models.some(id => typeof id !== 'string' || !id.trim())
+      || new Set(models).size !== models.length || (key === 'models' && !models.includes(config.model))) {
+      invalid(`${detail}.${key}`)
+    }
+  }
   if (typeof config.temperature !== 'number' || !Number.isFinite(config.temperature)) invalid(`${detail}.temperature`)
   // Older backups can omit maxTokens; init normalizes it to unlimited. Keep
   // numeric legacy sentinels and fractions for that same normalization path.

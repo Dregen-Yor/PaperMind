@@ -53,7 +53,8 @@ describe('conversation-owned composer drafts', () => {
     store.conversations = [conv]
     const wrapper = await panel(conv)
     await wrapper.get('textarea').setValue('保留草稿')
-    await wrapper.get('select[aria-label="选择对话配置"]').setValue('second')
+    await wrapper.get('.profile-select').trigger('click')
+    await wrapper.get('[data-model="second-model"]').trigger('click')
     await flushPromises()
     expect(text(wrapper)).toBe('保留草稿')
     expect(store.chatProfileId).toBe('second')
@@ -66,11 +67,11 @@ describe('conversation-owned composer drafts', () => {
 
   it('shows a short profile with a local model icon and keeps the full identity in the selector', async () => {
     const store = useChatStore(pinia)
-    Object.assign(store.profiles[0], { name: '精读', provider: 'openai', model: 'deepseek-chat' })
+    Object.assign(store.profiles[0], { name: '精读', provider: 'openai', model: 'deepseek-chat', apiKey: 'test' })
     const wrapper = await panel(conversation('model'))
     expect(wrapper.get('.profile-name').text()).toBe('精读')
     expect(wrapper.get('img.profile-icon').attributes('src')).toBe(modelIconUrl('openai', 'deepseek-chat', ''))
-    expect(wrapper.get('.profile-select option').text()).toBe('精读 · openai · deepseek-chat')
+    expect(wrapper.get('.profile-select').attributes('title')).toBe('精读 · openai · deepseek-chat')
   })
 
   it('copies the finished answer separately from question and source controls', async () => {

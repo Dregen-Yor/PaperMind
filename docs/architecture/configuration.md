@@ -6,7 +6,7 @@
 
 | 设置键 | 所有权与用途 |
 |---|---|
-| `llm_profiles` | 对话模型列表。OpenAI 兼容接口和 Anthropic 需要 API Key，Ollama 可免填。论文与网页摘要都要求 OpenAI 兼容接口 |
+| `llm_profiles` | 每个服务保存一次地址与凭据。`models` 是启用列表，`availableModels` 是候选列表，`custom` 标记自定义服务。`model` 是当前模型，缺少列表的旧配置按单模型使用。聊天框和默认模型共用选择，切换不改变进行中的请求快照。OpenAI 兼容接口和 Anthropic 需要 API Key，Ollama 可免填。论文与网页摘要都要求 OpenAI 兼容接口 |
 | `llm_profile_chat` | 当前对话配置 ID。仍选中缺少密钥的非 Ollama 出厂配置时，成功保存另一可用配置会自动切换 |
 | `sag2_decision_config` | 检索决策的模式、根地址、模型和 API Key。未保存过配置时由对话模型决策，已保存的配置损坏时提示重新保存 |
 | `ek5_context_chars` | 沿用旧键保存 SAG2 参考内容上限，默认 120,000 字符，可设为 4,000 至 1,000,000，包含证据句编号 |

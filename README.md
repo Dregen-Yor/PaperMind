@@ -44,7 +44,9 @@ npm run dev
 
 ## 配置模型
 
-在「设置 → 模型配置 → 新增配置」选择 OpenAI 兼容服务、Anthropic 或 Ollama，填写地址、模型和所需凭据，再在「默认使用配置」选择对话模型。客户端直接请求所选服务。**对话和 JEV 的 API Key 以明文保存在本机 SQLite 中。**
+打开「设置 → 模型服务」，选择 DeepSeek、OpenAI、Anthropic 或 Ollama。也可以点「添加服务」填写自定义 Base URL 和接口协议。粘贴 API Key 后点「获取模型」，启用需要的模型，或手动添加模型 ID。Ollama 无需 Key。
+
+保存后，可在聊天框底部切换模型。同一服务的模型共用一份 Key。客户端直接请求所选服务。**对话和 JEV 的 API Key 以明文保存在本机 SQLite 中。**
 
 ### 论文问答
 

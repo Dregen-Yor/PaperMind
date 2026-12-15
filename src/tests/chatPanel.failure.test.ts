@@ -1,3 +1,4 @@
+import { settingsOpen } from '../composables/useSettingsWindow'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { reactive } from 'vue'
@@ -136,7 +137,7 @@ describe('ChatPanel 失败卡（#2）', () => {
     expect(continueRun).toHaveBeenCalledWith('c1', 'm2')
   })
 
-  it('渲染失败卡，重试调用 store，跳转按钮进设置', async () => {
+  it('渲染失败卡，重试调用 store，打开设置浮窗并保留当前页面', async () => {
     const pinia = createPinia()
     const chatStore = useChatStore(pinia)
     const retry = vi.spyOn(chatStore, 'retryMessage').mockResolvedValue()
@@ -163,7 +164,9 @@ describe('ChatPanel 失败卡（#2）', () => {
 
     await wrapper.findAll('button').find(b => b.text() === '打开设置')!.trigger('click')
     await flushPromises()
-    expect(router.currentRoute.value.path).toBe('/settings')
+    expect(router.currentRoute.value.path).toBe('/')
+    expect(settingsOpen.value).toBe(true)
+    settingsOpen.value = false
   })
 
   it('store 未落失败卡时用 toast 兜底提示原因', async () => {

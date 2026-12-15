@@ -11,7 +11,7 @@
 | [ReadingMapView](../../src/views/ReadingMapView.vue) | `/reading-map` | 按标题和类型筛选 PDF 与网页，核对目标后跳转到阅读页或预览页 |
 | [WebPreviewView](../../src/views/WebPreviewView.vue) | `/web-preview` | 实时预览、网页历史、问答与摘要 |
 | [ChatView](../../src/views/ChatView.vue) | `/chat` | 对话、选定论文与外部上下文 |
-| [SettingsView](../../src/views/SettingsView.vue) | `/settings` | 模型与检索配置、连接测试、备份与清空 |
+| [SettingsWindow](../../src/components/SettingsWindow.vue) | 应用浮窗，旧 `/settings` 入口在文献库打开 | 模型服务与默认模型，内嵌 [SettingsView](../../src/views/SettingsView.vue) 的检索和数据管理。打开时隐藏网页原生视图，返回后恢复布局 |
 
 [ChatPanel](../../src/components/ChatPanel.vue) 用于论文问答和 PDF 侧栏。[WebQaPanel](../../src/components/WebQaPanel.vue) 按轮次展示网页来源。两者共用 [ChatAvatar](../../src/components/ChatAvatar.vue)、[ChatComposerFooter](../../src/components/ChatComposerFooter.vue) 和[对话样式](../../src/styles/chat.css)，草稿仍由各自的 store 管理。
 
