@@ -40,6 +40,14 @@ describe('PDF layout evidence', () => {
     expect(layout.elements[0].box.height).toBeCloseTo(0.05)
   })
 
+  it('uses the font size when embedded font metrics collapse to zero', async () => {
+    const font = { ...content.styles.font, ascent: 0, descent: 0 }
+    const layout = await extractPdfLayout(page(), 0, { ...content, styles: { font } }, viewport, ops)
+    expect(layout.warnings).toEqual([])
+    expect(layout.elements[0]).toMatchObject({ kind: 'text', box: { y: 0.66 } })
+    expect(layout.elements[0].box.height).toBeCloseTo(0.05)
+  })
+
   it('maps non-zero crop origins and a quarter-turn at double scale into normalized bounds', async () => {
     const rotated = { ...viewport, width: 400, height: 200, transform: [0, 2, 2, 0, -40, -20], rotation: 90 }
     const layout = await extractPdfLayout(page(), 0, content, rotated as PageViewport, ops)

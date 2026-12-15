@@ -59,8 +59,11 @@ function addText(layout: PdfLayoutPage, content: TextContent, warnings: Set<stri
     }
     const [m, n, p, q, tx, ty] = matrix
     const style = content.styles?.[item.fontName]
-    const ascent = Number.isFinite(style?.ascent) ? style.ascent : 0.8
-    const descent = Number.isFinite(style?.descent) ? style.descent : -0.2
+    // Some embedded fonts report two finite zeros, collapsing every line on the page.
+    const usableMetrics = Number.isFinite(style?.ascent) && Number.isFinite(style?.descent)
+      && style.ascent > style.descent
+    const ascent = usableMetrics ? style.ascent : 0.8
+    const descent = usableMetrics ? style.descent : -0.2
     // PDF.js text starts at the baseline. Use the font's vertical axis and advance
     // rather than a box extending down from that point in screen coordinates.
     const vertical = style?.vertical
