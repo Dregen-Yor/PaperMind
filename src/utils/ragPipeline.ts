@@ -291,6 +291,7 @@ export async function retrieveRagContext(
           llmCalls++
           return llm(prompt)
         }, {
+          originalQuestion: query,
           decision: deps.sag2Decision,
           systemOne,
           ...(systemOne ? { expand: (expandLlm: LLMFn) => sharedExpansion ??= expandSag2Query(retrievalQuery, expandLlm) } : {}),
