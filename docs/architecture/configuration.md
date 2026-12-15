@@ -8,10 +8,12 @@
 |---|---|
 | `llm_profiles` | 每个服务保存一次地址与凭据。`models` 是启用列表，`availableModels` 是候选列表，`custom` 标记自定义服务。`model` 是当前模型，缺少列表的旧配置按单模型使用。聊天框和默认模型共用选择，切换不改变进行中的请求快照。OpenAI 兼容接口和 Anthropic 需要 API Key，Ollama 可免填。论文与网页摘要都要求 OpenAI 兼容接口 |
 | `llm_profile_chat` | 当前对话配置 ID。仍选中缺少密钥的非 Ollama 出厂配置时，成功保存另一可用配置会自动切换 |
-| `sag2_decision_config` | 检索决策的模式、根地址、模型和 API Key。未保存过配置时由对话模型决策，已保存的配置损坏时提示重新保存 |
+| `sag2_decision_config` | 检索决策的模式、根地址、模型、自定义标记和独立 API Key 或对话配置 ID。未保存过配置时由对话模型决策，已保存的配置损坏时提示重新保存 |
 | `ek5_context_chars` | 沿用旧键保存 SAG2 参考内容上限，默认 120,000 字符，可设为 4,000 至 1,000,000，包含证据句编号 |
 
-[模型配置校验](../../src/utils/llmProfile.ts) 禁止 URL 凭据、查询串和片段，远程服务要求 HTTPS，本机回环允许 HTTP。开启 JEV 后，[决策配置](../../src/utils/sag2/decisionConfig.ts) 预填 `https://openrouter.ai/api/v1` 和 `typesafe/jev-1.14`。填写根地址，客户端追加 `/systemone`。只有 `localhost`、`127.0.0.1` 可在 JEV 下使用 HTTP 或留空 Key。连接测试发送示例，检索请求会包含问题和候选段或已选证据。
+[模型配置校验](../../src/utils/llmProfile.ts) 禁止 URL 凭据、查询串和片段，远程服务要求 HTTPS，本机回环允许 HTTP。[决策服务](../../src/utils/sag2/decisionProviders.ts) 提供百炼（北京业务空间）、方舟、EdgeOne、Modelink、OpenRouter 和自定义 System One。旧配置保留原地址、模型与独立密钥。填写根地址，客户端追加 `/systemone`。只有 `localhost`、`127.0.0.1` 可在 JEV 下使用 HTTP 或留空 Key。连接测试发送示例，检索请求会包含问题和候选段或已选证据。
+
+复用时只将对话服务 ID 写入 `keyProfileId`，决策配置的 `apiKey` 为空。测试和每轮检索开始时按 ID 核对 OpenAI 兼容服务的完整规范化地址，百炼要求相同业务空间，方舟允许同一北京服务的对话路径 `/api/v3` 对应决策路径 `/api/v1`。来源删除、地址不匹配或缺少密钥时停止并提示重新配置。自定义地址仅用单独填写的密钥。对话服务的测试连接请求模型列表，不更改启用项。
 
 [默认导出](../../src/utils/exportSanitize.ts) 保留模型配置，清空 `llm_profiles`、旧版 `llm_config` 和 JEV 中的 API Key 以及兼容项 `huggingface_token`。JEV 配置只保留白名单字段，损坏行会丢弃。远程 JEV 恢复后缺 Key 时需补填。显式勾选导出密钥会把凭据以明文写入文件。即使默认脱敏，备份也包含文档、消息、网页地址与摘要，应按私有资料保管。
 

@@ -1,3 +1,4 @@
+import { providers } from './decisionProviders'
 import { readBoundedJson, ServiceResponseSizeError } from '../serviceSecurity'
 import { isSystemOneKeyMissing, validateSag2DecisionConfig, type Sag2DecisionConfig } from './decisionConfig'
 
@@ -115,7 +116,11 @@ export async function requestJev(config: Sag2DecisionConfig, body: string, signa
     try {
       response = await send(`${baseUrl}/systemone`, {
         method: 'POST', redirect: 'error', credentials: 'omit', body, signal: controller.signal,
-        headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+          ...(baseUrl === providers.ark.baseUrl ? { 'ark-beta-systemone-api': 'true' } : {}),
+        },
       })
     } catch (error) { return networkError(error) }
     if (response.redirected) {
