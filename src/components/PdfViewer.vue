@@ -273,21 +273,27 @@ async function renderPdf() {
   }
 
   let top = PAGE_TOP
-  for (let n = 1; n <= pdfDoc.numPages; n++) {
-    if (generation !== renderGeneration) return
-    const page = n === 1 ? firstPage : await pdfDoc.getPage(n)
-    if (generation !== renderGeneration) return
+  function placePage(n: number, page: typeof firstPage) {
     const viewport = page.getViewport({ scale: scale.value })
     const pageDiv = document.createElement('div')
     pageDiv.className = 'pdf-page'
     pageDiv.dataset.page = String(n)
     pageDiv.style.width = `${viewport.width}px`
     pageDiv.style.height = `${viewport.height}px`
-    pagesRef.value.appendChild(pageDiv)
+    pagesRef.value!.appendChild(pageDiv)
     pageLayouts.push({ num: n, top, height: viewport.height, div: pageDiv })
     top += viewport.height + PAGE_GAP
     // Start the first visible page while dimensions for later pages load.
     if (n === 1 && !anchor) queuePage(1, true)
+  }
+  placePage(1, firstPage)
+  // Pipeline worker requests without queueing the whole document ahead of page one.
+  const batchSize = 12
+  for (let start = 2; start <= pdfDoc.numPages; start += batchSize) {
+    const length = Math.min(batchSize, pdfDoc.numPages - start + 1)
+    const pages = await Promise.all(Array.from({ length }, (_, i) => pdfDoc.getPage(start + i)))
+    if (generation !== renderGeneration) return
+    pages.forEach((page, i) => placePage(start + i, page))
   }
   layoutReady = true
   if (anchor && scrollRef.value) {
@@ -428,7 +434,7 @@ async function renderPage(num: number, generation: number) {
 function capturePosition() {
   if (!scrollRef.value || !pageLayouts.length) return null
   const top = scrollRef.value.scrollTop
-  const layout = [...pageLayouts].reverse().find(page => page.top <= top) ?? pageLayouts[0]!
+  const layout = pageLayouts.findLast(page => page.top <= top) ?? pageLayouts[0]!
   return { page: layout.num, offset: Math.max(0, Math.min(1, (top - layout.top) / layout.height)) }
 }
 
@@ -801,19 +807,15 @@ async function loadDocument() {
   hitRegions.clear()
   clearNavigationMarks()
   fitOnNextRender = fitMode
-  try {
-    await highlightStore.loadHighlights(props.documentId)
-    if (generation !== documentGeneration) return
-  } catch {
-    if (generation !== documentGeneration) return
-    highlightError.value = '加载高亮失败，请重新打开论文'
-  }
-  if (generation !== documentGeneration) return
-  highlightBusy.value = false
+  const marks = highlightStore.loadHighlights(props.documentId).catch(() => {
+    if (generation === documentGeneration) highlightError.value = '加载高亮失败，请重新打开论文'
+  }).finally(() => {
+    if (generation === documentGeneration) highlightBusy.value = false
+  })
   try {
     const task = pdfjsLib.getDocument({ url: props.src })
     loadingTask = task
-    const loaded = await task.promise
+    const [loaded] = await Promise.all([task.promise, marks])
     if (generation !== documentGeneration) return
     pdfDoc = loaded
     await renderPdf()
