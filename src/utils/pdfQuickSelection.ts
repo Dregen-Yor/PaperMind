@@ -10,7 +10,7 @@ const secondary = /(?:parameter count|trainable parameters|resource usage|datase
 function rank(visual: CatalogEntry, context: string) {
   const caption = visual.caption ?? ''
   const evidence = caption + ' ' + context
-  if (secondary.test(caption) || /\b(?:logo|prior work|previous work)\b|标志图|已有工作/i.test(caption)) return 0
+  if (secondary.test(caption) || /\b(?:logo|prior work|previous work)\b|标志图|已有工作/i.test(caption)) return -1
   if (visual.kind === 'table') {
     if (result.test(evidence)) return 5
     return /comparison|比较|对比/i.test(caption) ? 2 : 0
@@ -81,10 +81,14 @@ export function selectQuickObjects(objects: CatalogEntry[], texts: string[]): Ar
     }
   }
 
-  const ranked = inline
+  const candidates = inline
     .map(visual => ({ visual, score: rank(visual, context.get(visual) ?? '') }))
-    .filter(item => item.score > 0)
     .sort((a, b) => b.score - a.score || (b.visual.mentionPages?.length ?? 0) - (a.visual.mentionPages?.length ?? 0))
+  const ranked = candidates.filter(item => item.score > 0)
+  if (!ranked.length) {
+    const fallback = candidates.find(item => item.score === 0 && item.visual.caption?.trim())
+    if (fallback) ranked.push(fallback)
+  }
   const figures = ranked.filter(item => item.visual.kind === 'figure').slice(0, 2)
   const selected = [...figures, ...ranked.filter(item => item.visual.kind === 'table').slice(0, 1)]
     .map(({ visual }) => ({ visual, formulas: [] as CatalogEntry[] }))

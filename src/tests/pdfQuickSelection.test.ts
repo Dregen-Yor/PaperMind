@@ -16,6 +16,17 @@ const choose = (objects: CatalogEntry[], texts: string[]) =>
   selectQuickObjects(objects, texts).map(({ visual, formulas }) => [visual.id, ...formulas.map(f => f.id)])
 
 describe('quick visual and formula selection', () => {
+  it('keeps one captioned visual when no keywords match, preferring more widely cited objects', () => {
+    const first = item('F1', 0, 'Temperature distribution across sites.')
+    const cited = { ...item('F2', 1, '不同季节的降水量'), mentionPages: [0, 1] }
+    const table = item('T1', 0, 'Daily rainfall by month')
+    expect(choose([first], [''])).toEqual([['F1']])
+    expect(choose([first, cited], ['', ''])).toEqual([['F2']])
+    expect(choose([table], [''])).toEqual([['T1']])
+    expect(choose([first, cited, table, item('F3', 1, 'Architecture')], ['', ''])).toEqual([['F3']])
+    expect(choose([item('F1', 0, 'Prior work'), item('F2', 0, '  ')], [''])).toEqual([])
+  })
+
   it('recognizes network diagrams and worked examples while excluding logos and prior work', () => {
     const objects = [
       item('F1', 0, 'An example word lattice for the question.'),
