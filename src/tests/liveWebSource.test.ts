@@ -218,6 +218,38 @@ describe('stable live webpage source', () => {
     expect(decode).not.toHaveBeenCalled()
   })
 
+  it.each(['collapsed toc', 'navigation', 'hidden drawer', 'many code blocks'])(
+    'does not spend the scrolling budget on %s alongside rendered prose', async kind => {
+      const writes = vi.fn()
+      const panes = Array.from({ length: kind === 'many code blocks' ? 28 : 1 }, () => ({
+        clientHeight: kind === 'collapsed toc' ? 0 : 100,
+        scrollHeight: 2400,
+        get scrollTop() { return 0 },
+        set scrollTop(value) { writes(value) },
+        contains: () => false,
+        querySelectorAll: () => [],
+        closest: (selector: string) => (kind === 'navigation' && selector.includes('nav'))
+          || (kind === 'hidden drawer' && selector.includes('aria-hidden')) ? {} : null,
+      }))
+      const article = { textContent: 'Full text', contains: () => kind === 'many code blocks' }
+      const html = '<html><main><p>Full text</p><p>Final exercise</p></main></html>'
+      const document = {
+        documentElement: { outerHTML: html }, title: stable.title, images: [],
+        querySelector: (selector: string) => selector.startsWith('article') ? article : null,
+        querySelectorAll: (selector: string) => selector === '*' ? panes : [],
+      }
+      const webContents = contents([])
+      const context = { document, location: { href: stable.url }, performance, clearTimeout,
+        getComputedStyle: () => ({ overflowY: 'auto' }), setTimeout: (cb: () => void) => setTimeout(cb, 0) }
+      webContents.executeJavaScript.mockImplementation(async script => runInNewContext(script, context))
+      const source = await readStableLiveWebSource(webContents as never, {
+        pageId: 'lesson', entryUrl: stable.url, finalUrl: stable.url, navigationGeneration: 1,
+      }, 1, () => 1)
+      expect(source.html).toBe(html)
+      expect(writes).not.toHaveBeenCalled()
+    },
+  )
+
   it.each(['fonts', 'MathJax', 'long page'])('rejects incomplete %s in the actual readiness probe', async kind => {
     const waiting = new Promise(() => {})
     const scroll = {
