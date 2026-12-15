@@ -81,7 +81,7 @@ PDF 问答仍走 SAG2。
 
 ## IPC Surface
 
-`window.db` 暴露 12 个 namespace，共 58 个调用通道。`window.preview` 另有 10 个调用通道。下表列出全部 68 个调用的命名空间和通道后缀。
+`window.db` 暴露 13 个 namespace，共 60 个调用通道。`window.preview` 另有 10 个调用通道。下表列出全部 70 个调用的命名空间和通道后缀。
 
 | namespace | 通道后缀 |
 |---|---|
@@ -94,10 +94,13 @@ PDF 问答仍走 SAG2。
 | `kb` | `list`、`create`、`remove` |
 | `chat` | `listConversations`、`createConversation`、`updateConversation`、`removeConversation`、`addMessage`、`updateMessage` |
 | `highlight` | `listByDocument`、`create`、`remove`、`update` |
+| `jev` | `request`、`cancel` |
 | `settings` | `get`、`set` |
 | `data` | `export`、`export-file`、`clear`、`import` |
 | `index` | `list`、`get`、`set` |
 | `preview` | `open`、`setBounds`、`back`、`forward`、`reload`、`close`、`openExternal`、`readCurrentSource`、`locateCitation`、`prepareSummary` |
+
+[JEV 请求](../../electron/jev.ts)按发送窗口隔离取消标识。主进程验证配置和请求体，只向指定根地址追加 `/systemone` 发出 POST。响应返回经过校验的分数或固定分类的错误。测试连接时并行查询系统代理策略，只显示直连、代理或混合策略，不显示代理地址或原始服务错误。
 
 `data:export-file` 对应 `window.db.data.exportFile`。`preview:state` 是单向事件，由 `window.preview.onState` 订阅，单独计数。
 

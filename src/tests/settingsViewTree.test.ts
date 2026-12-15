@@ -52,7 +52,7 @@ describe('SAG2 settings', () => {
     expect(store.sag2DecisionConfig.mode).toBe('chat')
     expect(window.db.settings.set).not.toHaveBeenCalledWith(SAG2_DECISION_CONFIG_KEY, expect.anything())
 
-    const probe = vi.spyOn(systemOne, 'probeSystemOne').mockResolvedValue()
+    const probe = vi.spyOn(systemOne, 'probeSystemOne').mockResolvedValue('系统网络策略为代理。')
     await wrapper.get('[data-test="sag2-probe"]').trigger('click')
     await flushPromises()
     expect(probe).toHaveBeenCalledWith({
@@ -60,6 +60,15 @@ describe('SAG2 settings', () => {
     }, { signal: expect.any(AbortSignal) })
     expect(store.sag2DecisionConfig.mode).toBe('chat')
     expect(wrapper.text()).toContain('会将候选论文片段发送给')
+    expect(wrapper.get('.jev-result').text()).toContain('连接成功')
+    expect(wrapper.get('.jev-result').text()).toContain('代理')
+    probe.mockRejectedValueOnce(new Error('JEV 访问被拒绝（HTTP 403）。'))
+    await wrapper.get('[data-test="sag2-probe"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.jev-result').text()).toContain('403')
+    await model.setValue('changed')
+    expect(wrapper.find('.jev-result').exists()).toBe(false)
+    await model.setValue('jev-native')
     await wrapper.get('.sag2-decision-form').trigger('submit')
     await flushPromises()
     expect(store.sag2DecisionConfig).toEqual({

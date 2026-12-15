@@ -8,6 +8,7 @@ import { createHash } from 'crypto'
 import { MULTIMODAL_PDF_PARSER_KEY } from '../utils/pdfSummaryCatalog'
 
 const appPath = vi.hoisted(() => ({
+  jevFetch: vi.fn<typeof fetch>(),
   userData: '',
   selected: [] as string[],
   openPath: vi.fn(async (_path: string) => ''),
@@ -24,6 +25,8 @@ vi.mock('electron', () => ({
   BrowserWindow: { getAllWindows: () => [{ webContents: trustedSender }] },
   session: {
     fromPartition: (partition: string) => ({
+      fetch: appPath.jevFetch,
+      resolveProxy: async () => 'PROXY proxy.example:3128',
       clearCache: async () => { appPath.browserData.get(partition)!.cache = [] },
       clearStorageData: async () => { appPath.browserData.get(partition)!.storage = [] },
       clearCodeCaches: async () => { appPath.browserData.get(partition)!.codeCache = [] },
@@ -37,7 +40,7 @@ import { pdfLibrary } from './fixtures/pdfLibrary'
 import { webSummaryTaskRegistry, webSummaryAssetId } from '../../electron/webSummaryTasks'
 import { registerIpc } from '../../electron/ipc'
 
-const trustedSender = { mainFrame: appPath.frame }
+const trustedSender = { mainFrame: appPath.frame, once: vi.fn(), on: vi.fn() }
 const trustedEvent = { sender: trustedSender, senderFrame: appPath.frame }
 
 const taskRoot = mkdtempSync(join(tmpdir(), 'papermind-ipc-contract-'))
@@ -197,6 +200,34 @@ describe('same backup import task before and after IPC boundary changes', () => 
       'documentSummary:get', 'documentSummary:readAsset', 'documentSummary:save', 'documentSummary:saveAsset',
       'paperAbstract:get', 'paperAbstract:save',
     ])
+  })
+
+  it('limits JEV to validated System One POSTs, returns only scores and supports cancellation', async () => {
+    const request = appPath.handlers.get('jev:request')!
+    const cancel = appPath.handlers.get('jev:cancel')!
+    const config = { mode: 'jev', baseUrl: 'https://example.org/v1', model: 'm', apiKey: 'test' }
+    const body = JSON.stringify({
+      model: 'm', state: { p_0: 'sample' },
+      questions: { probe: { type: 'noul', instructions: 'test', criteria: { true: 'yes', false: 'no' } } },
+    })
+    for (const baseUrl of ['file:///tmp', 'http://example.org', 'https://example.org/?token=test']) {
+      await expect(request(trustedEvent, 'id', { ...config, baseUrl }, body)).resolves.toHaveProperty('error')
+    }
+    for (const malformed of ['not json', '{}', body.repeat(500)]) {
+      await expect(request(trustedEvent, 'id', config, malformed)).resolves.toHaveProperty('error')
+    }
+    expect(appPath.jevFetch).not.toHaveBeenCalled()
+    appPath.jevFetch.mockResolvedValueOnce(Response.json({ answers: { probe: { type: 'noul', noul: 1 } }, extra: 'private' }))
+    await expect(request(trustedEvent, 'ok', config, body)).resolves.toEqual({ scores: [['probe', 1]], proxyPolicy: 'proxy' })
+    expect(appPath.jevFetch).toHaveBeenCalledWith('https://example.org/v1/systemone', expect.objectContaining({
+      method: 'POST', redirect: 'error', credentials: 'omit', headers: expect.objectContaining({ Authorization: 'Bearer test' }),
+    }))
+    appPath.jevFetch.mockImplementationOnce(() => new Promise(() => {}))
+    const running = request(trustedEvent, 'active', config, body)
+    await expect(request(trustedEvent, 'active', config, body)).resolves.toHaveProperty('error')
+    await cancel(trustedEvent, 'active')
+    await expect(running).resolves.toMatchObject({ error: 'JEV 请求已取消。' })
+    expect(appPath.jevFetch.mock.calls[1][1]?.signal?.aborted).toBe(true)
   })
 
   it('rejects every registered privileged channel before dispatch for unknown windows or child frames', () => {

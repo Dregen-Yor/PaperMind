@@ -1,3 +1,4 @@
+import { createJevClient } from '../../electron/jev'
 // Vitest setup: mock window.db (IPC bridge) so stores can be unit-tested without Electron
 import { vi } from 'vitest'
 import type { DbApi } from '../types/ipcContract'
@@ -77,6 +78,7 @@ const mockDb = {
     remove: vi.fn().mockResolvedValue(undefined),
     update: vi.fn().mockResolvedValue(undefined),
   },
+  jev: createJevClient((url, options) => fetch(url, options)),
   settings: {
     get: vi.fn().mockResolvedValue(null),
     set: vi.fn().mockResolvedValue(undefined),

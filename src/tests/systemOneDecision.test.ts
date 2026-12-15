@@ -73,18 +73,44 @@ describe('System One', () => {
   })
 
   it.each([
-    [401, '认证'], [402, '额度'], [403, '认证'], [404, '模型或端点'], [429, '限流'], [503, '服务异常'],
+    [401, '认证'], [402, '额度'], [403, '拒绝'], [404, '模型或端点'], [429, '限流'], [503, '服务异常'],
   ])('maps HTTP %s without exposing upstream text', async (status, summary) => {
     const fetchImpl = vi.fn().mockResolvedValue(new Response('secret paper text', { status }))
     await expect(probeSystemOne(config, { fetchImpl })).rejects.toThrow(new RegExp(`^JEV .*${summary}.*（HTTP ${status}）。$`))
     expect(fetchImpl).toHaveBeenCalledTimes(1)
   })
 
+  it.each([
+    ['application/json', '{"error":{"message":"not available in your region"}}', '地区'],
+    ['application/json', '{"error":{"message":"guardrail blocked"}}', '策略'],
+    ['text/html', '<html>private paper</html>', '网关'],
+    ['application/json', '{"error":{"message":"secret paper"}}', '权限'],
+  ])('classifies a 403 without leaking provider content (%s)', async (type, body, category) => {
+    const fetchImpl = vi.fn().mockResolvedValue(new Response(body, { status: 403, headers: { 'content-type': type } }))
+    const error = await probeSystemOne(config, { fetchImpl }).catch(error => error)
+    expect(error.message).toContain(category)
+    expect(error.message).toContain('HTTP 403')
+    expect(error.message).not.toMatch(/secret|paper|private/)
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['ERR_NAME_NOT_RESOLVED', 'DNS'],
+    ['ERR_PROXY_CONNECTION_FAILED', '代理'],
+    ['ERR_CERT_AUTHORITY_INVALID', '证书'],
+    ['ERR_INTERNET_DISCONNECTED', '断开'],
+  ])('reports %s without native details', async (code, hint) => {
+    const fetchImpl = vi.fn().mockRejectedValue(new Error('net::' + code + ' private'))
+    const error = await probeSystemOne(config, { fetchImpl }).catch(error => error)
+    expect(error.message).toContain(hint)
+    expect(error.message).not.toContain('private')
+  })
+
   it('rejects redirect responses and sanitizes network errors', async () => {
     const fetchImpl = vi.fn().mockResolvedValueOnce(Response.redirect('https://other.example'))
       .mockRejectedValueOnce(new Error('secret upstream body'))
     await expect(probeSystemOne(config, { fetchImpl })).rejects.toThrow('重定向')
-    await expect(probeSystemOne(config, { fetchImpl })).rejects.toThrow(/^JEV 网络或跨域请求失败。$/)
+    await expect(probeSystemOne(config, { fetchImpl })).rejects.toThrow(/^JEV 网络请求失败，请检查服务地址、网络和系统代理。$/)
     expect(fetchImpl).toHaveBeenCalledTimes(2)
   })
 
