@@ -10,6 +10,29 @@ beforeEach(() => {
   vi.mocked(window.db.documentSummary.readAsset).mockClear().mockResolvedValue(null)
 })
 describe('offline illustrated Markdown', () => {
+  it('opens each distinct quote from a single page chip', async () => {
+    const content = '[p3](paper-source:paper:2:-:First%20claim:Second%20claim)'
+    const wrapper = mount(MarkdownContent, { props: { content },
+      global: { stubs: { ElDialog: { template: '<div v-if="modelValue"><slot /></div>', props: ['modelValue'] } } } })
+    await wrapper.get('.paper-source').trigger('click')
+    const choices = wrapper.findAll('.quote-choice')
+    expect(choices.map(el => el.text())).toEqual(['First claim', 'Second claim'])
+    await choices[1].trigger('click')
+    expect(wrapper.emitted('open-source')?.[0][0]).toMatchObject({ documentId: 'paper', startPage: 2, quote: 'Second claim' })
+    wrapper.unmount()
+  })
+
+  it('shows web source labels on focus or click without navigating', async () => {
+    const wrapper = mount(MarkdownContent, { props: { content: '正文[1](#pm-web "Section A")' },
+      global: { stubs: { ElDialog: { template: '<div v-if="modelValue"><slot /></div>', props: ['modelValue'] } } } })
+    const chip = wrapper.get('.web-reference')
+    expect(chip.attributes('href')).toBeUndefined()
+    expect(chip.attributes('title')).toBe('Section A')
+    await chip.trigger('keydown', { key: 'Enter' })
+    expect(wrapper.text()).toContain('Section A')
+    wrapper.unmount()
+  })
+
   it('loads native original crops without needing Docling', async () => {
     vi.mocked(window.db.documentSummary.readAsset).mockResolvedValue(data)
     const wrapper = mount(MarkdownContent, { props: { content: `![Original](asset:${id})` }, global: { stubs: { ElDialog: true } } })

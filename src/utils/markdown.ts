@@ -30,11 +30,17 @@ const defaultLinkOpen = markdown.renderer.rules.link_open
 markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
   const token = tokens[index]
   const href = token.attrGet('href') || ''
+  const web = /^#pm-web(?:-([1-9]\d{0,6}-[a-f0-9]{24}))?$/.exec(href)
+  if (web && token.attrGet('title')) {
+    const label = markdown.utils.escapeHtml(token.attrGet('title')!)
+    return `<a class="web-reference" data-locator="${web[1] ?? ''}" role="button" tabindex="0" title="${label}" aria-label="网页来源：${label}">`
+  }
   if (href.startsWith('paper-source:')) {
     const source = parseEvidenceHref(href)
     if (source?.documentId && source.startPage !== undefined) {
       const box = source.region ? [source.region.x, source.region.y, source.region.width, source.region.height].join(',') : ''
-      return `<a class="paper-source" data-document-id="${markdown.utils.escapeHtml(source.documentId)}" data-page="${source.startPage}"${source.endPage !== source.startPage ? ` data-end-page="${source.endPage}"` : ''}${box ? ` data-region="${box}"` : ''}${source.quote ? ` data-quote="${markdown.utils.escapeHtml(source.quote)}"` : ''} role="button" tabindex="0">`
+      const quotes = source.additionalQuotes ? markdown.utils.escapeHtml(JSON.stringify([source.quote, ...source.additionalQuotes])) : ''
+      return `<a class="paper-source"${quotes ? ` data-quotes="${quotes}" title="查看同页的多条原文"` : ''} data-document-id="${markdown.utils.escapeHtml(source.documentId)}" data-page="${source.startPage}"${source.endPage !== source.startPage ? ` data-end-page="${source.endPage}"` : ''}${box ? ` data-region="${box}"` : ''}${source.quote ? ` data-quote="${markdown.utils.escapeHtml(source.quote)}"` : ''} role="button" tabindex="0">`
     }
     token.attrSet('href', '')
   }

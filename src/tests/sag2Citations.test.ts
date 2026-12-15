@@ -16,6 +16,12 @@ const { context, citations } = buildSentenceCitationPool(
 )
 
 describe('SAG2 sentence citations', () => {
+  it('keeps partial markers out of the streaming preview', () => {
+    expect(renderAnswer('正文[S1', citations, 'streaming')).toBe('正文')
+    expect(renderAnswer('正文【S1、S', citations, 'streaming')).toBe('正文')
+    expect(renderAnswer('正文[S1]', citations, 'streaming')).toBe('正文' + first)
+  })
+
   it('splits paragraphs and Chinese and English sentences while preserving wrapped lines, decimals and abbreviations', () => {
     const abbreviations = 'Dr. Li compared Tab. 2 vs. Eq. 3, e.g. for BM25, i.e. the baseline.'
     expect(splitEvidenceSentences(`  ${english} ${abbreviations}\r\n\r\n${chinese}这是另一条结论！Does it generalize?\n\nThe accuracy increased\nby 10%. 误差降低。\n\nA.\n\n...\n\n1, 2!`))
@@ -40,7 +46,35 @@ describe('SAG2 sentence citations', () => {
 
   it('materializes single and adjacent grouped IDs, dropping duplicates and invented IDs', () => {
     const answer = 'First [S1]. Second [S2, S999, S1][S2] [S1]. Third[S999]. Fourth 【s1、S2】.'
-    expect(materializeSentenceCitations(answer, citations)).toBe(`First ${first}. Second ${second}${first}. Third. Fourth ${first}${second}.`)
+    expect(materializeSentenceCitations(answer, citations)).toBe(`First ${first}. Second ${second}. Third. Fourth ${first}.`)
+  })
+
+  it('selects the strongest quote per sentence, including separated IDs and repeated pages', () => {
+    const pool = new Map(citations)
+    pool.set('S3', { id: 'S3', documentId: 'paper-a', page: 2, quote: 'A different experiment.' })
+    expect(materializeSentenceCitations('Fig. 1 [S3] reports 12.5% [S2][S1][S3]. 准确率提高[S1][S2]。准确率[S2]。', pool))
+      .toBe(`Fig. 1 reports 12.5% ${first}. 准确率提高。准确率${second}。`)
+    expect(renderAnswer('准确率【S1、S2】', pool, 'streaming')).toBe('准确率' + second)
+  })
+
+  it('scores trailing citations against the preceding claim across punctuation styles', () => {
+    for (const mark of ['。', '！', '？', '.', '!', '。”']) {
+      expect(renderAnswer('准确率提高' + mark + ' [S1][S2] Chen 12.5%[S1].', citations, 'final'))
+        .toBe('准确率提高' + mark + ' ' + second + ' Chen 12.5%' + first + '.')
+    }
+  })
+
+  it('retains different quotes inside one page chip without merging documents, headings or table cells', () => {
+    const pool = new Map(citations)
+    pool.set('S3', { id: 'S3', documentId: 'paper-a', page: 2, quote: 'Second result.' })
+    pool.set('S4', { id: 'S4', documentId: 'paper-b', page: 2, quote: 'Other paper.' })
+    const result = renderAnswer('First.[S1] Second.[S3] Other.[S4]', pool, 'final')
+    expect(result.match(/\[p3\]/g)).toHaveLength(2)
+    const href = result.match(/\((paper-source:[^)]+)\)/)![1]
+    expect(parseEvidenceHref(href)).toMatchObject({ quote: english, additionalQuotes: ['Second result.'] })
+    for (const gap of ['\n\n## Section\n', '\n\nNo evidence.\n', ' | ', '\n\n```\nx\n```\n']) {
+      expect(renderAnswer('A[S1].' + gap + 'B[S1].', pool, 'final')).toBe('A' + first + '.' + gap + 'B' + first + '.')
+    }
   })
 
   it('allows empty previews but requires new text after final citation cleanup', () => {

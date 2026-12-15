@@ -118,13 +118,13 @@
           :streamed-text="qa.streamedText.value" :can-ask="canAsk" :model-name="chatStore.chatProfile.name"
           :profiles="chatStore.profiles" :profile-id="chatStore.chatProfile.id"
           @send="sendQuestion" @retry="retryQuestion"
-          @stop="qa.stop" @open-source="openUrl" />
-        <WebAbstractPanel v-if="rightTab === 'summary'" header-actions :page="history.selectedPage.value"
+          @locate-web="locateWeb" @stop="qa.stop" @open-source="openUrl" />
+        <WebAbstractPanel @locate-web="locateWeb" v-if="rightTab === 'summary'" header-actions :page="history.selectedPage.value"
           :summaries="webSummary.summaries.value" :selected="webSummary.selectedSummary.value"
           :source-match="webSummary.sourceMatch.value"
           :comparison-error="history.comparisonError.value || previewState.error || routeRestoreError"
           :busy="webSummary.busy.value" :loading="webSummary.cacheLoading.value"
-          :progress="webSummary.progress.value" :error="webSummary.error.value"
+          :draft="webSummary.draft.value" :progress="webSummary.progress.value" :error="webSummary.error.value"
           @select-summary="webSummary.selectSummary" @generate="generateWebSummary" @stop="webSummary.cancel()" />
       </aside>
     </div>
@@ -135,10 +135,10 @@
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { routeLocationKey } from 'vue-router'
 import { Delete } from '@element-plus/icons-vue'
-import { ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { latestWebSession } from '../utils/readingMap'
 import { isAllowedExternalUrl, normalizePreviewUrl } from '../utils/webPreviewUrl'
-import type { PreviewBounds, PreviewState } from '../types/webPreview'
+import type { PreviewBounds, PreviewState, WebCitationTarget } from '../types/webPreview'
 import UiIcon from '../components/UiIcon.vue'
 import WebQaPanel from '../components/WebQaPanel.vue'
 import WebAbstractPanel from '../components/WebAbstractPanel.vue'
@@ -254,6 +254,24 @@ function showPane(pane: 'web' | 'chat' | 'summary') {
   mobilePane.value = pane === 'web' ? 'web' : 'qa'
   if (pane !== 'web') rightTab.value = pane
 }
+async function locateWeb(target: WebCitationTarget, source: { sourceUrl?: string | null, sourceHash?: string | null }) {
+  try {
+    const page = history.selectedPage.value
+    const navigation = currentNavigation()
+    if (!page || !source.sourceHash || source.sourceUrl !== navigation.finalUrl) {
+      throw new Error('请先打开引用对应的原网页')
+    }
+    showPane('web')
+    await nextTick()
+    await window.preview.setBounds(measuredBounds())
+    await window.preview.locateCitation({
+      ...target, ...navigation, pageId: page.id, entryUrl: page.entryUrl, sourceHash: source.sourceHash,
+    })
+  } catch (error) {
+    ElMessage.warning(error instanceof Error ? error.message.replace(/^.*?Error: /, '') : '无法定位原文，请重试')
+  }
+}
+
 function revealHistory() {
   // A WebContentsView paints above the DOM. Don't put menus over it on narrow windows.
   if (activeTab.value === 'web') mobilePane.value = 'qa'

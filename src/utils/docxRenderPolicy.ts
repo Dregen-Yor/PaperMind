@@ -92,6 +92,7 @@ export function collectObjectUrls(root: ParentNode) {
   const add = (value: string | null) => { for (const match of value?.match(/blob:[^\s"'()\\]+/g) ?? []) urls.add(match) }
   for (const element of Array.from(root.querySelectorAll('*'))) {
     if (element.localName === 'style') add(element.textContent)
+    if (!element.hasAttributes()) continue
     for (const attribute of Array.from(element.attributes)) add(attribute.value)
   }
   return urls
@@ -150,11 +151,12 @@ export function sanitizeDocxTree(detached: HTMLElement): SanitizedDocxTree {
   while (walker.nextNode()) discarded.push(walker.currentNode)
   for (const node of discarded) node.parentNode?.removeChild(node)
   for (const element of Array.from(detached.querySelectorAll<HTMLElement | SVGElement>('*'))) {
+    const name = element.localName
+    if (!element.hasAttributes() && name !== 'img' && name !== 'a') continue
     for (const attribute of Array.from(element.attributes)) {
       // Renderer-owned markers are added later and must not be forgeable.
       if (/^(?:data-|on)/i.test(attribute.name)) element.removeAttribute(attribute.name)
     }
-    const name = element.localName
     if (name === 'a') {
       const raw = targets.get(element) ?? ''
       for (const attribute of ['href', 'xlink:href']) element.removeAttribute(attribute)
@@ -178,6 +180,7 @@ export function sanitizeDocxTree(detached: HTMLElement): SanitizedDocxTree {
         continue
       }
       element.setAttribute('decoding', 'async')
+      element.setAttribute('loading', 'lazy')
     } else {
       for (const attribute of ['href', 'xlink:href', 'src']) {
         const value = element.getAttribute(attribute)

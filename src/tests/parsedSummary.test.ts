@@ -119,12 +119,24 @@ describe('parsed document summary transport', () => {
     expect(content).not.toContain('"latex"')
   })
 
+  it('uses temporary references for web figures and validates both images and prose', async () => {
+    const source = { ...input([item({ id: 'picture-1', kind: 'picture', caption: 'Figure 3: Results',
+      images: [{ assetId, data: imageData }] })]), kind: 'web' as const }
+    fetcher.mockImplementation(() => Promise.resolve(completion('结果[W1][W9]。\n![原图](asset:I1)\n![假图](asset:I2)')))
+    const result = await requestParsedSummary(source, profile)
+    const body = fetcher.mock.calls[0][1].body
+    expect(body).not.toContain(assetId)
+    expect(body).not.toMatch(/picture-1|materialId|sectionId/)
+    expect(result.content).toBe(`结果[1](#pm-web "Figure 3")。\n![原图](asset:${assetId})\n[图片不可用：假图]`)
+  })
+
   it('uses ordinary text input for HTML without images or invented PDF page numbers', async () => {
     const source = { ...input([item({ text: '网页正文', anchor: 'intro', pages: [8] })]), kind: 'web' as const }
     await requestParsedSummary(source, { ...profile, maxTokens: 0 })
     const body = JSON.parse(fetcher.mock.calls[0][1].body)
     expect(typeof body.messages[1].content).toBe('string')
-    expect(body.messages[1].content).toContain('"anchor":"intro"')
+    expect(body.messages[1].content).toContain('"ref":"W1"')
+    expect(body.messages[1].content).not.toMatch(/anchor|materialId|text-1|sectionId/)
     expect(body.messages[1].content).not.toMatch(/"pages":\[[0-9]/)
     expect(body).not.toHaveProperty('max_tokens')
   })
@@ -218,6 +230,42 @@ describe('parsed document summary transport', () => {
     const result = requestParsedSummary(input(), profile, '', controller.signal)
     controller.abort(new Error('用户取消'))
     await expect(result).rejects.toThrow('用户取消')
+  })
+
+  it('streams web prose, retains truncation and accepts a single JSON response without retrying', async () => {
+    const token = vi.fn()
+    const source = { ...input(), kind: 'web' as const }
+    const flash = { ...profile, model: 'deepseek-flash', baseUrl: 'https://api.deepseek.com' }
+    fetcher.mockResolvedValueOnce(new Response('data: {"choices":[{"delta":{"content":"正文"}}]}\n\n'
+      + 'data: {"choices":[{"finish_reason":"length"}]}\n\n', { headers: { 'content-type': 'text/event-stream; charset=utf-8' } }))
+    await expect(requestParsedSummary(source, flash, '', undefined, undefined, token))
+      .resolves.toMatchObject({ content: '正文', truncated: true })
+    expect(token).toHaveBeenCalledWith('正文')
+    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toMatchObject({ stream: true, thinking: { type: 'disabled' } })
+    await expect(requestParsedSummary(source, profile, '', undefined, undefined, token))
+      .resolves.toMatchObject({ content: '# 中文摘要' })
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(fetcher.mock.calls[1][1].body)).not.toHaveProperty('thinking')
+  })
+
+  it('resets the web idle deadline on prose and cancels stalled streams', async () => {
+    vi.useFakeTimers()
+    let stream!: ReadableStreamDefaultController<Uint8Array>
+    const cancel = vi.fn()
+    fetcher.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) { stream = controller }, cancel,
+    }), { headers: { 'content-type': 'text/event-stream' } }))
+    const token = vi.fn()
+    const pending = requestParsedSummary({ ...input(), kind: 'web' }, profile, '', undefined, undefined, token)
+      .catch(error => error)
+    await vi.advanceTimersByTimeAsync(80_000)
+    stream.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"第一段"}}]}\n\n'))
+    await vi.advanceTimersByTimeAsync(80_000)
+    expect(token).toHaveBeenCalledWith('第一段')
+    expect(cancel).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect((await pending).message).toContain('90 秒')
+    expect(cancel).toHaveBeenCalledOnce()
   })
 
   it('aborts requests that exceed the existing fifteen minute deadline', async () => {

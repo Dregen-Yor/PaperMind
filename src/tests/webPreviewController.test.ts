@@ -59,7 +59,7 @@ vi.mock('electron', () => ({
         this.listeners.set(name, (this.listeners.get(name) ?? []).filter(item => item !== handler))
       }
       emit(name: string, ...args: any[]) {
-        if (name === 'did-navigate') this.mainFrame = new EventEmitter()
+        if (name === 'did-navigate') this.mainFrame = Object.assign(new EventEmitter(), { executeJavaScript: this.executeJavaScript })
         for (const handler of this.listeners.get(name) ?? []) handler(...args)
       }
       domReady(frame = this.mainFrame) {
@@ -125,6 +125,14 @@ beforeEach(() => {
 })
 
 describe('isolated HTML preview controller', () => {
+  it('rejects invalid citation locators before reading a page', async () => {
+    const controller = registerPreviewWindow(appWindow())
+    await expect(controller.locateCitation({
+      entryUrl: 'https://example.org', finalUrl: 'https://example.org', navigationGeneration: 1,
+      pageId: 'p', sourceHash: 'a'.repeat(64), locator: '1-invalid', label: 'Intro',
+    })).rejects.toThrow('引用无效')
+  })
+
   it('opens a live HTTPS page and reads a stable source for the requested page owner', async () => {
     const controller = registerPreviewWindow(appWindow())
     const opened = await controller.open('https://example.org/article#intro', {
@@ -155,7 +163,7 @@ describe('isolated HTML preview controller', () => {
       pageId: 'page-1', ...opened,
     })).resolves.toMatchObject({
       pageId: 'page-1', entryUrl: opened.entryUrl, finalUrl: rendered.url,
-      html: `${rendered.doctype}\n${rendered.html}`,
+      document: { items: [expect.objectContaining({ kind: 'formula', formulaFormat: 'mathml' })] },
     })
   })
 
@@ -563,6 +571,7 @@ describe('isolated HTML preview controller', () => {
     contents.currentUrl = opened.finalUrl + '#topic'
     contents.emit('did-navigate-in-page', {}, contents.currentUrl, true)
     await expect(controller.prepareSummary({ ...request, summaryId: 'summary' })).rejects.toThrow('网页已变化')
-    expect(contents.executeJavaScript).not.toHaveBeenCalled()
+    expect(contents.executeJavaScript.mock.calls.every(([script]: [string]) =>
+      script.includes('IntersectionObserver'))).toBe(true)
   })
 })

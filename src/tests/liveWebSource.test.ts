@@ -14,6 +14,7 @@ function contents(responses: Response[], url = 'https://cdn.example.org/article#
     return response
   })
   return {
+    mainFrame: { executeJavaScript },
     executeJavaScript,
     getURL: vi.fn(() => url),
     isDestroyed: vi.fn(() => false),
@@ -60,7 +61,7 @@ describe('stable live webpage source', () => {
     expect(source.html).toContain('<math>')
     expect(webContents.executeJavaScript.mock.calls[0][0]).toContain('document.fonts.ready')
     expect(webContents.executeJavaScript.mock.calls[0][0]).toContain('MathJax.startup.promise')
-    expect(webContents.executeJavaScript.mock.calls[0][0]).toContain('image.decode')
+    expect(webContents.executeJavaScript.mock.calls[0][0]).not.toContain('image.decode')
     expect(webContents.executeJavaScript.mock.calls.at(-1)?.[0]).toContain('__papermindLiveRestore')
   })
 
@@ -90,6 +91,34 @@ describe('stable live webpage source', () => {
       pageId: 'page-1', entryUrl: 'https://example.org/article',
     }, 1, () => 1)).rejects.toThrow('网页已变化，请重试')
     expect(webContents.executeJavaScript.mock.calls.at(-1)?.[0]).toContain('__papermindLiveRestore')
+  })
+
+  it.each([false, true])('compares noscript consistently when scripts pause (body changed: %s)', async changed => {
+    const html = '<html><noscript><style>p{color:red}</style></noscript><p>Original</p></html>'
+    const inert = html.replace('<style>', '&lt;style&gt;').replace('</style>', '&lt;/style&gt;')
+    const webContents = contents([])
+    let paused = false
+    const document = {
+      title: stable.title,
+      documentElement: { get outerHTML() { return paused ? inert.replace('Original', changed ? 'Modified' : 'Original') : html } },
+      querySelector: (selector: string) => selector === 'noscript' ? {} : null,
+      querySelectorAll: () => [],
+      implementation: { createHTMLDocument: () => ({
+        importNode: () => ({ outerHTML: paused ? document.documentElement.outerHTML : inert }),
+      }) },
+      images: [],
+    }
+    const context = { document, location: { href: stable.url }, performance, clearTimeout,
+      setTimeout: (cb: () => void) => setTimeout(cb, 0) }
+    webContents.executeJavaScript.mockImplementation(async script => {
+      paused = script.includes('__papermindLiveInspect =')
+      return runInNewContext(script, context)
+    })
+    const result = readStableLiveWebSource(webContents as never, {
+      pageId: 'article', entryUrl: stable.url, finalUrl: stable.url, navigationGeneration: 1,
+    }, 1, () => 1)
+    if (changed) await expect(result).rejects.toThrow('网页已变化')
+    else await expect(result).resolves.toMatchObject({ html })
   })
 
   it('rejects an exact DOM one byte over the 8 MiB UTF-8 budget', async () => {
@@ -161,6 +190,34 @@ describe('stable live webpage source', () => {
     expect(webContents.debugger.detach).toHaveBeenCalledOnce()
     expect(webContents.executeJavaScript.mock.calls.at(-1)?.[0]).toContain('__papermindLiveRestore')
   })
+  it.each([600, 30222])('reads a static article of height %i without moving the reader', async height => {
+    const writes = vi.fn()
+    const article = { textContent: 'Article body', querySelector: () => null }
+    const root = {
+      clientHeight: 500, scrollHeight: height, get scrollTop() { return 70 }, set scrollTop(y) { writes(y) },
+      querySelectorAll: () => [], contains: (node: unknown) => node === article,
+    }
+    const html = '<html><article><p>Article body</p><p>Last paragraph</p></article></html>'
+    const decode = vi.fn(() => Promise.resolve())
+    const document = {
+      documentElement: { outerHTML: html }, title: stable.title, scrollingElement: root,
+      fonts: { ready: new Promise(() => {}) },
+      images: [{ loading: 'lazy', complete: false, decode }, { loading: 'eager', complete: false, decode }],
+      querySelector: (selector: string) => selector.startsWith('article') ? article : null,
+      querySelectorAll: (selector: string) => selector === '*' ? [root] : [],
+    }
+    const webContents = contents([])
+    const context = { document, location: { href: stable.url }, performance, clearTimeout,
+      setTimeout: (cb: () => void) => setTimeout(cb, 0) }
+    webContents.executeJavaScript.mockImplementation(async script => runInNewContext(script, context))
+    const source = await readStableLiveWebSource(webContents as never, {
+      pageId: 'article', entryUrl: stable.url, finalUrl: stable.url, navigationGeneration: 1,
+    }, 1, () => 1)
+    expect(source.html).toBe(html)
+    expect(writes).not.toHaveBeenCalled()
+    expect(decode).not.toHaveBeenCalled()
+  })
+
   it.each(['fonts', 'MathJax', 'long page'])('rejects incomplete %s in the actual readiness probe', async kind => {
     const waiting = new Promise(() => {})
     const scroll = {
@@ -193,7 +250,8 @@ describe('stable live webpage source', () => {
     const webContents = contents([])
     webContents.executeJavaScript.mockImplementation(async script => runInNewContext(script, {
       document: { documentElement: { get outerHTML() { return '<html>' + list.textContent + '</html>' } },
-        title: stable.title, images: [], scrollingElement: list, querySelectorAll: () => nodes },
+        title: stable.title, images: [], scrollingElement: list, querySelectorAll: () => nodes,
+        querySelector: (selector: string) => selector.startsWith('article') ? { textContent: 'Feed' } : { role: 'feed' } },
       location: { href: stable.url }, performance, clearTimeout,
       setTimeout: (cb: () => void) => setTimeout(cb, 0),
     }))
