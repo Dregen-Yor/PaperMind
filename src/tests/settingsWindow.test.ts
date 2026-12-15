@@ -68,3 +68,19 @@ it('clears credentials on endpoint edits and ignores results for the previous ho
   await flushPromises()
   expect(store.chatProfile).toMatchObject({ custom: true, baseUrl: 'https://example.net/path', model: 'gateway/model' })
 })
+
+it('tests the LLM endpoint without adding or enabling the discovered model', async () => {
+  const store = setup()
+  const probe = vi.spyOn(store, 'probeLlmProvider').mockResolvedValue({
+    ok: true, reachable: true, models: ['unexpected'], message: '连接成功',
+  })
+  await wrapper.get('#service-key').setValue('sample')
+  const button = wrapper.get('[data-test="probe-connection"]')
+  expect(button.find('.connection-pulse').exists()).toBe(true)
+  await button.trigger('click')
+  await flushPromises()
+  expect(probe).toHaveBeenCalledOnce()
+  expect(wrapper.get('.status').text()).toBe('连接成功')
+  expect(wrapper.text()).toContain('已启用 0')
+  expect(wrapper.text()).not.toContain('unexpected')
+})

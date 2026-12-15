@@ -1,3 +1,4 @@
+import { resolveDecision } from '../utils/sag2/decisionProviders'
 import { requirePdfDocument, useDocumentStore } from './document'
 import { validateServiceUrl, readBoundedJson } from '../utils/serviceSecurity'
 import { llmProfileError, snapshotLlmProfile } from '../utils/llmProfile'
@@ -250,7 +251,11 @@ export const useChatStore = defineStore('chat', () => {
   const decisionSetting = ref<Sag2DecisionSetting>({ config: { ...DEFAULT_SAG2_DECISION_CONFIG }, status: 'missing' })
   let decisionSettingLoad: Promise<void> | undefined
   const sag2DecisionConfig = computed(() => decisionSetting.value.config)
-  const sag2DecisionStatus = computed(() => decisionSetting.value.status)
+  const resolvedDecision = computed(() => resolveDecision(sag2DecisionConfig.value, profiles.value))
+  const sag2DecisionStatus = computed(() => {
+    if (!sag2DecisionConfig.value.keyProfileId) return decisionSetting.value.status
+    return isSystemOneKeyMissing(resolvedDecision.value) ? 'missing-key' as const : 'ready' as const
+  })
   const chatProfileId = ref<string>('default')
   const loaded = ref(false)
   const indexingPapers = ref<Set<string>>(new Set())
@@ -772,7 +777,7 @@ export const useChatStore = defineStore('chat', () => {
     if (!context && documentIds.length) await loadSag2DecisionSetting()
     if (activeChatRuns.has(conversationId)) throw new Error('这段对话正在生成回答，请先停止当前任务')
     const id = crypto.randomUUID()
-    const sag2Decision = { config: { ...sag2DecisionConfig.value }, status: sag2DecisionStatus.value }
+    const sag2Decision = { config: { ...resolvedDecision.value }, status: sag2DecisionStatus.value }
     const scope = paperQaContext(documentIds)
     const assistant = existing ?? await addMessage(conversationId, 'assistant', '', undefined, {
       runId: id, runStatus: 'preparing', context: scope,

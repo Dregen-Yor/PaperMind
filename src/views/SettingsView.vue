@@ -55,58 +55,7 @@
 
       </section>
 
-      <section v-if="!section || section === 'retrieval'" class="settings-card" data-test="ek5-settings">
-        <h3>论文检索</h3>
-        <div class="setting-row">
-          <label for="sag2-decision-mode">证据决策模型</label>
-          <el-select id="sag2-decision-mode" v-model="sag2Draft.mode" data-test="sag2-mode"
-            aria-label="证据决策模型" :disabled="savingSag2 || testingSag2" class="sag2-mode" @change="onSag2ModeChange">
-            <el-option label="使用当前对话模型（默认）" value="chat" />
-            <el-option label="JEV / System One 决策模型" value="jev" />
-          </el-select>
-        </div>
-        <div v-if="chatStore.sag2DecisionStatus === 'invalid'" class="setting-row">
-          <span role="status">已保存的决策配置损坏，请重新保存。</span>
-          <el-button v-if="sag2Draft.mode === 'chat'" :loading="savingSag2" @click="saveSag2Decision">
-            保存对话模型模式
-          </el-button>
-        </div>
-        <el-form v-if="sag2Draft.mode === 'jev'" label-position="top" class="sag2-decision-form"
-          :disabled="savingSag2 || testingSag2" @submit.prevent="saveSag2Decision">
-          <p class="card-desc">检索会将候选论文片段发送给此决策服务。测试连接仅发送一条示例判断。</p>
-          <p v-if="chatStore.sag2DecisionStatus === 'missing-key'" class="card-desc" role="status">
-            已保存的 JEV 配置缺少 API Key。请填写并保存后再检索。
-          </p>
-          <el-form-item label="API 根地址" data-test="sag2-base-url">
-            <el-input :model-value="sag2Draft.baseUrl"
-              :placeholder="DEFAULT_SAG2_DECISION_CONFIG.baseUrl" @update:model-value="onSag2BaseUrlChange" />
-          </el-form-item>
-          <el-form-item label="模型" data-test="sag2-model">
-            <el-input v-model="sag2Draft.model" :placeholder="DEFAULT_SAG2_DECISION_CONFIG.model" />
-          </el-form-item>
-          <el-form-item label="API Key" data-test="sag2-api-key">
-            <el-input v-model="sag2Draft.apiKey" type="password" show-password autocomplete="off" />
-          </el-form-item>
-          <div class="sag2-actions">
-            <el-button v-if="canCopyChatKey" data-test="sag2-copy-key" @click="copyChatKey">
-              复制当前对话 API Key
-            </el-button>
-            <el-button data-test="sag2-probe" :loading="testingSag2" @click="testSag2Connection">测试连接</el-button>
-            <el-button type="primary" native-type="submit" data-test="sag2-save" :loading="savingSag2">保存</el-button>
-          </div>
-          <p v-if="jevResult" role="status" class="jev-result" :class="{ 'restore-error': !jevResult.ok }">{{ jevResult.message }}</p>
-        </el-form>
-        <div class="setting-row">
-          <label>参考内容上限</label>
-          <el-input-number :model-value="chatStore.retrievalContextChars" :min="4000" :max="1000000" :step="10000"
-            @change="onContextLimitChange" />
-          <span class="card-desc">字符，多篇论文共用此上限。</span>
-        </div>
-        <div class="setting-row">
-          <el-button data-test="rebuild-ek5" :loading="rebuildingIndexes" @click="onRebuildIndexes">重建论文索引</el-button>
-          <span class="card-desc">在本机提取并切分 PDF 文本。</span>
-        </div>
-      </section>
+      <DecisionSettings v-if="!section || section === 'retrieval'" />
 
       <!-- ── 数据管理 ── -->
       <section v-if="!section || section === 'data'" class="settings-card">
@@ -281,7 +230,7 @@
       <template #footer>
         <div class="dialog-footer">
           <div class="probe-area">
-            <el-button data-test="probe-connection" :loading="probingConnection" @click="testConnection">测试连接</el-button>
+            <el-button data-test="probe-connection" :loading="probingConnection" @click="testConnection"><ConnectionPulse /> 测试连接</el-button>
             <span
               v-if="probeMessage"
               data-test="probe-result"
@@ -302,6 +251,8 @@
 
 <script setup lang="ts">
 import { ref, shallowRef, reactive, computed, watch, inject, onBeforeUnmount } from 'vue'
+import DecisionSettings from '../components/DecisionSettings.vue'
+import ConnectionPulse from '../components/ConnectionPulse.vue'
 import { routerKey } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
@@ -314,93 +265,17 @@ import { storeToRefs } from 'pinia'
 import { useDocumentStore } from '../stores/document'
 import { previewBackup, type BackupPreview } from '../utils/backupPreview'
 import { modelIconUrl } from '../utils/modelIcons'
-import { DEFAULT_SAG2_DECISION_CONFIG, normalizeSystemOneBaseUrl, type Sag2DecisionConfig } from '../utils/sag2/decisionConfig'
-import { probeSystemOne } from '../utils/sag2/systemOneDecision'
 
 const paperMindMark = new URL('../../assets/brand/papermind-mark.svg', import.meta.url).href
 
 const chatStore = useChatStore()
 const documentStore = useDocumentStore()
-const { profiles, chatProfileId, sag2DecisionConfig } =
-  storeToRefs(chatStore)
+const { profiles, chatProfileId } = storeToRefs(chatStore)
 
 // 本地绑定，避免直接修改 store ref（select @change 时再写入）
 const chatProfileIdLocal = ref(chatProfileId.value)
 const savingChatProfile = ref(false)
 watch(chatProfileId, id => { if (!savingChatProfile.value) chatProfileIdLocal.value = id })
-const rebuildingIndexes = ref(false)
-
-const sag2Draft = reactive<Sag2DecisionConfig>({ ...sag2DecisionConfig.value })
-const savingSag2 = ref(false)
-const testingSag2 = ref(false)
-const jevResult = ref<{ ok: boolean, message: string }>()
-watch(sag2Draft, () => { jevResult.value = undefined })
-let sag2ProbeController: AbortController | undefined
-watch(sag2DecisionConfig, (config, previous) => {
-  if (sag2Draft.mode === previous.mode && sag2Draft.baseUrl === previous.baseUrl
-    && sag2Draft.model === previous.model && sag2Draft.apiKey === previous.apiKey) {
-    Object.assign(sag2Draft, config)
-  }
-})
-
-const canCopyChatKey = computed(() => {
-  const profile = chatStore.chatProfile
-  if (!profile.apiKey.trim()) return false
-  try {
-    return normalizeSystemOneBaseUrl(sag2Draft.baseUrl) === normalizeSystemOneBaseUrl(profile.baseUrl)
-  } catch {
-    return false
-  }
-})
-
-function copyChatKey() {
-  if (canCopyChatKey.value) sag2Draft.apiKey = chatStore.chatProfile.apiKey
-}
-
-function onSag2BaseUrlChange(baseUrl: string) {
-  if (baseUrl === sag2Draft.baseUrl) return
-  sag2Draft.baseUrl = baseUrl
-  sag2Draft.apiKey = ''
-}
-
-async function saveSag2Decision() {
-  if (savingSag2.value || testingSag2.value) return
-  savingSag2.value = true
-  try {
-    const value = sag2Draft.mode === 'chat'
-      ? { ...sag2DecisionConfig.value, mode: 'chat' as const }
-      : { ...sag2Draft }
-    await chatStore.setSag2DecisionConfig(value)
-    Object.assign(sag2Draft, sag2DecisionConfig.value)
-    ElMessage.success('已保存证据决策模型')
-  } catch (error) {
-    if (sag2Draft.mode === 'chat') sag2Draft.mode = sag2DecisionConfig.value.mode
-    ElMessage.error(error instanceof Error ? error.message : '保存决策模型失败')
-  } finally {
-    savingSag2.value = false
-  }
-}
-
-function onSag2ModeChange(mode: Sag2DecisionConfig['mode']) {
-  if (mode === 'chat') void saveSag2Decision()
-}
-
-async function testSag2Connection() {
-  if (testingSag2.value || savingSag2.value) return
-  const controller = new AbortController()
-  sag2ProbeController = controller
-  jevResult.value = undefined
-  testingSag2.value = true
-  try {
-    const detail = await probeSystemOne({ ...sag2Draft }, { signal: controller.signal })
-    if (!controller.signal.aborted) jevResult.value = { ok: true, message: 'JEV 连接成功，已收到有效的 System One 响应。' + (detail ?? '') }
-  } catch (error) {
-    if (!controller.signal.aborted) jevResult.value = { ok: false, message: error instanceof Error ? error.message : 'JEV 连接失败' }
-  } finally {
-    testingSag2.value = false
-    sag2ProbeController = undefined
-  }
-}
 
 // ── Dialog state ──
 const dialogVisible = ref(false)
@@ -446,7 +321,6 @@ function warnBeforeUnload(event: BeforeUnloadEvent) {
 }
 window.addEventListener('beforeunload', warnBeforeUnload)
 onBeforeUnmount(() => {
-  sag2ProbeController?.abort()
   selectionVersion++
   if (restoreReloadTimer) clearTimeout(restoreReloadTimer)
   removeLeaveGuard?.()
@@ -580,22 +454,6 @@ async function saveChatProfileSelection(id: string) {
   }
   finally { savingChatProfile.value = false }
 }
-async function onContextLimitChange(value: number | undefined) {
-  if (value === undefined) return
-  try { await chatStore.setRetrievalContextChars(value) }
-  catch (e) { ElMessage.error(e instanceof Error ? e.message : '保存失败') }
-}
-
-async function onRebuildIndexes() {
-  rebuildingIndexes.value = true
-  try {
-    const { rebuilt, errors } = await chatStore.rebuildAllIndexes()
-    if (errors.length) ElMessage.warning(`已重建 ${rebuilt} 篇，${errors.length} 篇失败：${errors[0]}`)
-    else ElMessage.success(`已重建 ${rebuilt} 篇论文索引`)
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : '重建失败，请重试') }
-  finally { rebuildingIndexes.value = false }
-}
-
 function onProviderChange() {
   const known = new Set(Object.values(PROVIDER_BASE_URLS))
   if (!form.baseUrl || known.has(form.baseUrl)) {
@@ -703,7 +561,6 @@ defineExpose({ restoreBusy })
 <style scoped>
 .restore-preview { line-height: 1.7; }
 .restore-preview p + p { margin-top: 12px; }
-.jev-result { color: var(--pine); margin-top: 10px; line-height: 1.6; font-size: 13px; user-select: text; }
 .restore-error { color: var(--danger); }
 .settings-view {
   display: flex;
@@ -742,11 +599,6 @@ defineExpose({ restoreBusy })
 }
 .card-title-row h3 { margin: 0; }
 
-.sag2-mode { width: min(100%, 290px); }
-.sag2-decision-form { max-width: 540px; margin-bottom: 20px; }
-.sag2-decision-form .card-desc { margin-bottom: 10px; }
-.sag2-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.sag2-actions .el-button + .el-button { margin-left: 0; }
 
 /* Profile list */
 .profile-list { display: flex; flex-direction: column; gap: 8px; }
