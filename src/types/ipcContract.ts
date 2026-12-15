@@ -1,3 +1,5 @@
+import type { Sag2DecisionConfig } from '../utils/sag2/decisionConfig'
+import type { JevResult } from '../utils/sag2/jevTransport'
 import type { DocumentImportResult, DocumentResourceDescriptor, LocalDocument, DocumentMetadataPatch, KnowledgeBase, Highlight } from './document'
 import type { PaperAbstractReport } from '../utils/paperAbstract'
 import type { ChatMessageWrite, ChatMessagePatch } from './chatRun'
@@ -73,6 +75,10 @@ export interface DbApi {
     create: (h: Highlight) => Promise<Highlight>
     remove: (id: string) => Promise<void>
     update: (id: string, patch: Partial<Pick<Highlight, 'note'>>) => Promise<void>
+  }
+  jev: {
+    request(id: string, config: Sag2DecisionConfig, body: string): Promise<JevResult>
+    cancel(id: string): Promise<void>
   }
   settings: {
     get: (key: string) => Promise<any | null>
