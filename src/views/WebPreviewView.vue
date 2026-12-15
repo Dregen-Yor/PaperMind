@@ -117,7 +117,7 @@
           :entry-url="qaEntryUrl" :target-url="targetUrl" :busy="qa.busy.value" :error="qa.error.value"
           :streamed-text="qa.streamedText.value" :can-ask="canAsk" :model-name="chatStore.chatProfile.name"
           :profiles="chatStore.profiles" :profile-id="chatStore.chatProfile.id"
-          @select-profile="chatStore.setChatProfileId($event)" @send="sendQuestion" @retry="retryQuestion"
+          @send="sendQuestion" @retry="retryQuestion"
           @locate-web="locateWeb" @stop="qa.stop" @open-source="openUrl" />
         <WebAbstractPanel @locate-web="locateWeb" v-if="rightTab === 'summary'" header-actions :page="history.selectedPage.value"
           :summaries="webSummary.summaries.value" :selected="webSummary.selectedSummary.value"
@@ -142,6 +142,7 @@ import type { PreviewBounds, PreviewState, WebCitationTarget } from '../types/we
 import UiIcon from '../components/UiIcon.vue'
 import WebQaPanel from '../components/WebQaPanel.vue'
 import WebAbstractPanel from '../components/WebAbstractPanel.vue'
+import { settingsOpen } from '../composables/useSettingsWindow'
 import { useWebQa } from '../composables/useWebQa'
 import { useWebSummary } from '../composables/useWebSummary'
 import { useWebPageHistory } from '../composables/useWebPageHistory'
@@ -229,7 +230,7 @@ function changeContext() {
 }
 
 function measuredBounds(): PreviewBounds {
-  const hidden = confirming.value || (mobilePane.value === 'qa' && narrow.value)
+  const hidden = settingsOpen.value || confirming.value || (mobilePane.value === 'qa' && narrow.value)
   if (hidden || !previewSlot.value) return { x: 0, y: 0, width: 0, height: 0 }
   const { x, y, width, height } = previewSlot.value.getBoundingClientRect()
   return { x, y, width, height, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight }
@@ -588,7 +589,7 @@ watch([previewSlot, readerSplit], ([slot, split]) => {
   if (split) observer?.observe(split)
 }, { flush: 'post' })
 // A toolbar notice can move the slot without changing its size.
-watch([previewState, inputError, restoringHistory, splitRatio, mobilePane], syncBounds, { flush: 'post' })
+watch([settingsOpen, previewState, inputError, restoringHistory, splitRatio, mobilePane], syncBounds, { flush: 'post' })
 </script>
 
 <style scoped>

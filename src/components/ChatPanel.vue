@@ -17,7 +17,7 @@
             <div v-if="!legacyAbstracts[index]" class="msg-error-actions">
               <el-button size="small" :loading="retrying === msg.id" @click="retry(msg)">重试</el-button>
               <el-button v-if="msg.content" size="small" text :loading="continuing === msg.id" aria-label="继续部分回答" @click="continueMsg(msg)">继续</el-button>
-              <el-button size="small" text @click="router.push('/settings')">打开设置</el-button>
+              <el-button size="small" text @click="openSettings()">打开设置</el-button>
             </div>
           </div>
           <div v-if="legacyAbstracts[index]" class="msg-run-status" role="status">
@@ -64,7 +64,7 @@
           @keydown.enter="handleEnter"
         />
         <ChatComposerFooter :starters="starterQuestions" :disabled="!conversation?.documentIds.length || loading || isRunActive" @choose="choosePrompt">
-          <ChatProfileSelect :profiles="chatStore.profiles" :model-value="chatStore.chatProfile?.id || ''" :disabled="loading || isRunActive" @update:model-value="chatStore.setChatProfileId($event)" />
+          <ChatProfileSelect :profiles="chatStore.profiles" :model-value="chatStore.chatProfile?.id || ''" :disabled="loading || isRunActive" />
           <template #privacy>
             <p>问题、相关对话和选中的论文片段会发送给模型服务。</p>
             <p>启用 JEV 时，检索问题和候选片段也会发送给该服务。</p>
@@ -90,7 +90,7 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
 import { useChatScroll } from '../utils/chatScroll'
-import { useRouter } from 'vue-router'
+import { openSettings } from '../composables/useSettingsWindow'
 import { ElMessage } from 'element-plus'
 import { Document, Close, Loading } from '@element-plus/icons-vue'
 import { useChatStore, type Conversation, type Message } from '../stores/chat'
@@ -109,7 +109,7 @@ import type { SourceRef } from '../utils/sourceRef'
 const props = defineProps<{ conversation: Conversation | null }>()
 const emit = defineEmits<{ (e: 'create'): void; (e: 'open-source', ref: SourceRef): void }>()
 const chatStore = useChatStore()
-const router = useRouter()
+
 const retrying = ref('')
 const continuing = ref('')
 

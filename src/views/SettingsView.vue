@@ -1,13 +1,13 @@
 <template>
   <div class="settings-view">
-    <header class="view-header">
+    <header v-if="!section" class="view-header">
       <h1>设置</h1>
     </header>
 
     <div class="settings-body">
 
       <!-- ── LLM 配置列表 ── -->
-      <section class="settings-card">
+      <section v-if="!section" class="settings-card">
         <div class="card-title-row">
           <h3>模型配置</h3>
           <el-button data-test="add-profile" type="primary" size="small" @click="openNew">
@@ -55,7 +55,7 @@
 
       </section>
 
-      <section class="settings-card" data-test="ek5-settings">
+      <section v-if="!section || section === 'retrieval'" class="settings-card" data-test="ek5-settings">
         <h3>论文检索</h3>
         <div class="setting-row">
           <label for="sag2-decision-mode">证据决策模型</label>
@@ -108,7 +108,7 @@
       </section>
 
       <!-- ── 数据管理 ── -->
-      <section class="settings-card">
+      <section v-if="!section || section === 'data'" class="settings-card">
         <h3>数据管理</h3>
         <p class="card-desc">文档、笔记、网页记录、问答和摘要保存在本机。</p>
         <div class="action-row">
@@ -126,7 +126,7 @@
       </section>
 
       <!-- ── 导出备份 Dialog ── -->
-      <el-dialog v-model="exportDialogVisible" title="导出备份" width="460px">
+      <el-dialog :append-to-body="!!section" v-model="exportDialogVisible" title="导出备份" width="460px">
         <p class="card-desc">备份包含知识库、文档原件、笔记、索引、网页记录、问答、摘要、历史解析数据及设置。默认隐藏密钥和令牌。</p>
         <el-checkbox v-model="exportIncludeApiKey">包含 API Key / Token（明文，分享前请谨慎）</el-checkbox>
         <template #footer>
@@ -135,7 +135,7 @@
         </template>
       </el-dialog>
 
-      <el-dialog :model-value="!!restorePreview" title="从备份恢复：替换现有数据" width="540px" :close-on-click-modal="false" :close-on-press-escape="!restoreBusy" :show-close="!restoreBusy" @close="cancelRestore">
+      <el-dialog :append-to-body="!!section" :model-value="!!restorePreview" title="从备份恢复：替换现有数据" width="540px" :close-on-click-modal="false" :close-on-press-escape="!restoreBusy" :show-close="!restoreBusy" @close="cancelRestore">
         <div v-if="restorePreview" data-test="restore-preview" class="restore-preview">
           <p><strong>这会替换全部现有资料和配置，不会合并。</strong>未包含在备份中的现有论文、笔记、对话与网页也会被移除。</p>
           <p>当前：{{ documentStore.documents.length }} 份文档、{{ chatStore.conversations.length }} 段对话、{{ documentStore.knowledgeBases.length }} 个知识库。</p>
@@ -152,7 +152,7 @@
       </el-dialog>
 
       <!-- ── 关于 ── -->
-      <section class="settings-card about">
+      <section v-if="!section || section === 'data'" class="settings-card about">
         <img class="about-mark" :src="paperMindMark" alt="" />
         <div>
           <h3>关于</h3>
@@ -692,6 +692,8 @@ async function clearData() {
   ElMessage.success('已清空，刷新后生效')
   setTimeout(() => location.reload(), 800)
 }
+defineProps<{ section?: 'retrieval' | 'data' }>()
+defineExpose({ restoreBusy })
 </script>
 
 <style scoped>

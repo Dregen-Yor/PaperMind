@@ -11,21 +11,7 @@
       <!-- 模型选择 -->
       <div class="param-section">
         <label>对话模型</label>
-        <el-select
-          :model-value="chatProfileId"
-          @update:model-value="chatStore.setChatProfileId($event)"
-          style="width:100%"
-        >
-          <el-option
-            v-for="p in profiles"
-            :key="p.id"
-            :label="p.name"
-            :value="p.id"
-          >
-            <span class="opt-name">{{ p.name }}</span>
-            <span class="opt-sub">{{ p.provider }} · {{ p.model }}</span>
-          </el-option>
-        </el-select>
+        <ChatProfileSelect :profiles="profiles" :model-value="chatProfileId" />
       </div>
 
       <!-- 当前配置信息 -->
@@ -81,15 +67,17 @@
       <el-divider />
 
       <!-- 前往设置 -->
-      <router-link to="/settings" class="settings-link">
+      <button type="button" @click="openSettings" class="settings-link">
         <el-icon><Setting /></el-icon>
         管理模型配置
-      </router-link>
+      </button>
     </el-scrollbar>
   </div>
 </template>
 
 <script setup lang="ts">
+import ChatProfileSelect from './ChatProfileSelect.vue'
+import { openSettings } from '../composables/useSettingsWindow'
 import { computed } from 'vue'
 import { DArrowRight, Setting } from '@element-plus/icons-vue'
 import { useChatStore, UNLIMITED_MAX_TOKENS, CAPPED_MAX_TOKENS_DEFAULT, MAX_TOKENS_LIMIT } from '../stores/chat'
@@ -206,13 +194,11 @@ function updateCurrent(key: 'temperature' | 'topK' | 'maxTokens', value: number)
   border: 1px solid var(--border);
 }
 
-/* select option layout */
-:global(.el-select-dropdown__item:has(.opt-name)) { height: auto; min-height: 52px; padding-top: 7px; padding-bottom: 7px; line-height: 1.6; }
-.opt-name { font-size: 13px; font-weight: 500; color: var(--text-primary); display: block; }
-.opt-sub  { font-size: 11px; color: var(--text-muted); display: block; }
-
 /* link to settings */
 .settings-link {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
   display: flex;
   align-items: center;
   gap: 6px;
