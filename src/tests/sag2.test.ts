@@ -270,3 +270,51 @@ describe('SAG2 System One retrieval', () => {
     expect(result.sag2).toMatchObject({ hops: 1, systemOneCalls: 2, expansionReason: 'all-rejected', selectedCount: 1 })
   })
 })
+
+describe('paper question scope', () => {
+  const decide: Sag2DecisionFn = async ({ candidates }) => ({
+    selectedIds: candidates.slice(0, 2).map(p => p.id), sufficient: true, bridgeTerms: [],
+  })
+  const expand = async () => ['external', 'parametric', 'memory']
+
+  it('ranks the exact caption and its discussion ahead of a conflicting section and Figure 40', async () => {
+    const doc = pdf(...Array(15).fill('External parametric memory. Figure 40 Results.'),
+      'Input\nOutput\nFigure 4 Overview of latent states.', '3.3 Latent states\nAs shown in Fig. 4, we reuse states.')
+    doc.outline = [{ id: '0', page: 14, title: 'External parametric memory', children: [] }]
+    const index = buildSag2Index('paper', doc)
+    const result = await retrieveSag2(index, '3.2.2里面的figure4是什么意思？', vi.fn(), { decision: decide, expand })
+    expect(result.sources[0]).toBe('Figure 4 · 第 16 页')
+    expect(result.selected.map(p => p.startPage)).toEqual([15, 16])
+    expect(index.passages[15].heading).toBe('External parametric memory')
+    const rejected = await retrieveSag2(index, '图4是什么意思', vi.fn(), {
+      decision: async () => ({ selectedIds: [], sufficient: false, bridgeTerms: [] }), expand,
+    })
+    expect(rejected.selected).toEqual([])
+  })
+
+  it('keeps a long caption continuation when many passages mention the same figure', async () => {
+    const doc = pdf('Figure 4 Overview of ' + 'latent states '.repeat(70) + 'and their origins.',
+      ...Array(12).fill('As explained in Figure 4, memory is reused.'))
+    const index = buildSag2Index('paper', doc)
+    const decision = vi.fn(decide)
+    await retrieveSag2(index, '解释图4', vi.fn(), { decision, expand })
+    const { candidates } = decision.mock.calls[0][0]
+    expect(candidates.some(p => p.text.includes('their origins'))).toBe(true)
+    expect(candidates.some(p => p.page > 0)).toBe(true)
+  })
+
+  it('uses the section in the excerpt instead of a heading inherited from the contents page', async () => {
+    const index = buildSag2Index('paper', pdf('Survey title', '1 Introduction\nThe survey covers memory.', '8 Conclusion\nOpen problems.'))
+    index.passages[1].heading = '8 Conclusion'
+    const result = await retrieveSag2(index, '概括这篇文章', vi.fn(), { decision: decide, expand })
+    expect(result.sources).toEqual(['第 1 页', '1 Introduction · 第 2 页'])
+  })
+
+  it('offers opening evidence for a paper overview even with misleading expansion terms', async () => {
+    const index = buildSag2Index('paper', pdf('Title and abstract of the survey.', ...Array(15).fill('External parametric memory.')))
+    const result = await retrieveSag2(index, '这篇论文主要讲了什么？', vi.fn(), { decision: decide, expand })
+    expect(result.selected[0].startPage).toBe(0)
+    const local = await retrieveSag2(index, '这篇论文的 memory 是什么？', vi.fn(), { decision: decide, expand })
+    expect(local.selected[0].startPage).toBeGreaterThan(0)
+  })
+})

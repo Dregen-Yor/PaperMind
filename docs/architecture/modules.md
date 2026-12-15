@@ -53,7 +53,16 @@
 - 精读由模型阅读完整目录、逐页文本和页图，生成带对象引用的 Markdown。仅精读可续写。
 - [pdfSummaryReferences.ts](../../src/utils/pdfSummaryReferences.ts) 核对引用并按原 PDF 区域处理插图。[markdown.ts](../../src/utils/markdown.ts) 将独立图片和紧跟的来源段落排为带图注的插图。
 
-网页摘要继续使用实时 DOM 解析的材料，PDF 问答仍走 SAG2。
+PDF 问答仍走 SAG2。
+
+### 实时网页的两阶段解析
+
+1. [htmlSummary.ts](../../electron/htmlSummary.ts) 用 parse5 提取实时 DOM 元素，保留标题级别、代码缩进、表格单元格、图注、锚点和公式的 TeX 或 MathML。资源定位数据只在主进程使用。
+2. [webStructure.ts](../../electron/webStructure.ts) 通过 `sectionId` 表示标题父子关系和正文所属章节，通过 `relatedIds` 关联内嵌材料及编号提及。问答通过 [webQaPrompt.ts](../../src/utils/webQaPrompt.ts) 组织文本，摘要使用同一份结构并单独获取图片。详见[实时网页记录](./data-flow.md#实时网页记录)。
+3. [webCitations.ts](../../src/utils/webCitations.ts) 将材料映射为本次请求的短编号。问答预览、保存和摘要共用同一转换逻辑，优先显示原图表编号，其次使用章节标题。网页摘要的图片别名仅能解析到本次附带的图片。旧记录仅在展示和组装历史时清理，不能用当前页面反查旧编号。
+
+[引用处理](../../src/utils/citationDisplay.ts) 供网页和 PDF 共用，按各自的证据目录校验编号，保护 Markdown 代码并按句保留最相关的一处引用。句末标点后的引用归入前句，连续同来源的陈述只在末处显示。标题、独立无引用段落、表格单元格和图片会中断合并。网页按章节或有编号的图表分配短标签，悬浮查看标题，点击时通过 [webCitation.ts](../../electron/webCitation.ts) 在当前网页定位并临时高亮。PDF 按文档与页码合并，单条原句直接跳转，多条原句在同一链接中分别编码，点击后选择原句定位。PDF 摘要沿用对象目录与原图校验。
+
 
 ## 主进程与存储
 
@@ -72,7 +81,7 @@
 
 ## IPC Surface
 
-`window.db` 暴露 13 个 namespace，共 60 个调用通道。`window.preview` 另有 9 个调用通道。下表列出全部 69 个调用的命名空间和通道后缀。
+`window.db` 暴露 13 个 namespace，共 60 个调用通道。`window.preview` 另有 10 个调用通道。下表列出全部 70 个调用的命名空间和通道后缀。
 
 | namespace | 通道后缀 |
 |---|---|
@@ -89,7 +98,7 @@
 | `settings` | `get`、`set` |
 | `data` | `export`、`export-file`、`clear`、`import` |
 | `index` | `list`、`get`、`set` |
-| `preview` | `open`、`setBounds`、`back`、`forward`、`reload`、`close`、`openExternal`、`readCurrentSource`、`prepareSummary` |
+| `preview` | `open`、`setBounds`、`back`、`forward`、`reload`、`close`、`openExternal`、`readCurrentSource`、`locateCitation`、`prepareSummary` |
 
 [JEV 请求](../../electron/jev.ts)按发送窗口隔离取消标识。主进程验证配置和请求体，只向指定根地址追加 `/systemone` 发出 POST。仅方舟官方北京决策地址追加 `ark-beta-systemone-api: true` 请求头。响应返回经过校验的分数或固定分类的错误。测试连接时并行查询系统代理策略，只显示直连、代理或混合策略，不显示代理地址或原始服务错误。
 

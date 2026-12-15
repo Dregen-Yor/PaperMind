@@ -32,24 +32,8 @@
             <span>回答已达长度上限</span>
             <el-button size="small" text :loading="continuing === msg.id" @click="continueMsg(msg)">继续</el-button>
           </div>
-          <div v-if="msg.sources?.length || canCopy(msg, index)" class="response-tools">
-            <div v-if="msg.sources?.length" class="msg-sources">
-              <span class="sources-label"><UiIcon name="book" :size="16" /><span>参考来源</span></span>
-              <span
-                v-for="({ source, label, title }, i) in sourceChips[index]"
-                :key="i"
-                class="source-chip"
-                :title="title"
-                :aria-label="title"
-                :class="{ 'is-jumpable': isJumpable(source) }"
-                :role="isJumpable(source) ? 'button' : undefined"
-                :tabindex="isJumpable(source) ? 0 : undefined"
-                @click="isJumpable(source) && emit('open-source', source)"
-                @keydown.enter="isJumpable(source) && emit('open-source', source)"
-                @keydown.space.prevent="isJumpable(source) && emit('open-source', source)"
-              >{{ label }}</span>
-            </div>
-            <ChatCopyButton v-if="canCopy(msg, index)" :content="msg.content" />
+          <div v-if="canCopy(msg, index)" class="response-tools">
+            <ChatCopyButton :content="msg.content" />
           </div>
         </div>
       </div>
@@ -86,6 +70,7 @@
             <p>启用 JEV 时，检索问题和候选片段也会发送给该服务。</p>
           </template>
           <template #actions>
+            <ChatReasoningSelect :disabled="loading || isRunActive" />
             <button v-if="isRunActive" type="button" class="stop-button" aria-label="停止生成" @click="stopRun">停止</button>
             <button
               v-else type="button" class="send-btn send-button" :class="{ 'is-loading': loading }"
@@ -109,21 +94,22 @@ import { openSettings } from '../composables/useSettingsWindow'
 import { ElMessage } from 'element-plus'
 import { Document, Close, Loading } from '@element-plus/icons-vue'
 import { useChatStore, type Conversation, type Message } from '../stores/chat'
-import { useDocumentStore } from '../stores/document'
 import MarkdownContent from './MarkdownContent.vue'
 import ChatAvatar from './ChatAvatar.vue'
+import ChatReasoningSelect from './ChatReasoningSelect.vue'
 import ChatComposerFooter from './ChatComposerFooter.vue'
 import ChatCopyButton from './ChatCopyButton.vue'
 import ChatProfileSelect from './ChatProfileSelect.vue'
 import UiIcon from './UiIcon.vue'
 import { useChatDraftStore } from '../stores/chatDrafts'
 import { isLegacyAbstractContext, LEGACY_ABSTRACT_NOTICE } from '../utils/chatContext'
-import { dedupeSourceRefs, isJumpable, type SourceRef } from '../utils/sourceRef'
+import { dedupeSentenceCitations } from '../utils/sag2/citations'
+import type { SourceRef } from '../utils/sourceRef'
 
 const props = defineProps<{ conversation: Conversation | null }>()
 const emit = defineEmits<{ (e: 'create'): void; (e: 'open-source', ref: SourceRef): void }>()
 const chatStore = useChatStore()
-const documentStore = useDocumentStore()
+
 const retrying = ref('')
 const continuing = ref('')
 
@@ -142,35 +128,6 @@ function canCopy(message: Message, index: number) {
   return message.role === 'assistant' && !!message.content && !legacyAbstracts.value[index]
     && !message.streaming && message.runStatus !== 'preparing' && message.runStatus !== 'streaming'
 }
-
-const sourceChips = computed(() => {
-  const messages = props.conversation?.messages ?? []
-  // 选中的论文会变化，历史回答引用过的论文也参与区分。
-  const ids = new Set(props.conversation?.documentIds)
-  for (const message of messages) {
-    for (const source of message.sources ?? []) {
-      if (source.documentId) ids.add(source.documentId)
-    }
-  }
-  const papers = new Map<string, { full: string, short: string }>()
-  if (ids.size > 1) {
-    for (const id of ids) {
-      const paper = documentStore.getDocument(id)
-      // 即使标题相同或截断后重名，也可按会话内的论文序号区分。
-      const full = `${papers.size + 1}. ${paper?.title.trim() || paper?.sourceName || id}`
-      const chars = Array.from(full)
-      papers.set(id, { full, short: chars.length > 24 ? chars.slice(0, 24).join('') + '…' : full })
-    }
-  }
-  return messages.map(message => dedupeSourceRefs(message.sources ?? []).map(source => {
-    const paper = source.documentId && papers.get(source.documentId)
-    return {
-      source,
-      label: paper ? `${paper.short} · ${source.label}` : source.label,
-      title: paper ? `${paper.full} · ${source.label}` : undefined,
-    }
-  }))
-})
 
 const draftStore = useChatDraftStore()
 const input = computed({
@@ -200,7 +157,12 @@ const preparationLabel = computed(() => {
 })
 const isRunActive = computed(() => props.conversation?.messages.some(m => m.runStatus === 'preparing' || m.runStatus === 'streaming') ?? false)
 const displayMessages = computed<Message[]>(() => {
-  const messages = props.conversation?.messages ?? []
+  // 历史回答仅调整显示和复制内容，不改写数据库。
+  const messages = (props.conversation?.messages ?? []).map(message =>
+    message.role === 'assistant' && !message.streaming && message.content.includes('paper-source:')
+      ? { ...message, content: dedupeSentenceCitations(message.content) }
+      : message,
+  )
   const last = messages.at(-1)
   // 保存问题时先显示临时行，助手消息一旦创建就由它在原位显示进度。
   if (!loading.value || isRunActive.value || last?.role !== 'user') return messages
@@ -294,13 +256,7 @@ async function send() {
 .msg-error-text { font-size: 12px; line-height: 1.7; color: var(--danger); overflow-wrap: anywhere; }
 .msg-error-actions { display: flex; gap: 8px; margin-top: 8px; }
 .msg-run-status { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; color: var(--text-muted); }
-.msg-sources { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text-muted); min-width: 0; }
 .msg-truncated { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; color: var(--gold); }
-.sources-label { display: flex; align-items: center; gap: 4px; color: var(--pine); }
-.sources-label span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.source-chip { padding: 3px 4px; border-radius: 5px; overflow-wrap: anywhere; }
-.source-chip.is-jumpable { color: var(--pine); cursor: pointer; }
-.source-chip.is-jumpable:hover { background: var(--bg-question); }
 .context-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 0 8px; max-height: 20vh; overflow: auto; }
 .context-chip { display: flex; align-items: center; gap: 6px; padding: 3px 7px; background: var(--gold-dim); border-radius: 5px; font-size: 12px; color: var(--gold); max-width: 100%; }
 .chip-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }

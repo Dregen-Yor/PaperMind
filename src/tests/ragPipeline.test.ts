@@ -193,6 +193,13 @@ describe('SAG2 pipeline', () => {
 })
 
 describe('buildAnswerMessages', () => {
+  it('explains diagrams from their caption and discussion without imposing a minimal answer', () => {
+    const [system] = buildAnswerMessages('[S1] Figure 4 Overview', '图4如何理解？', [], '', { sentenceCitations: true })
+    expect(system.content).not.toContain('smallest complete answer')
+    expect(system.content).toContain('图注')
+    expect(system.content).toContain('正文')
+  })
+
   it('pins the exact math-format instruction bytes', () => {
     expect(MATH_FORMAT_INSTRUCTION).toBe(EXPECTED_MATH_FORMAT_INSTRUCTION)
   })

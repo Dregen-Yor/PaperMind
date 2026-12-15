@@ -76,6 +76,11 @@ it('counts only planned excerpts and image regions in quick mode and publishes t
 }, 15_000)
 
 it('separates a text-only quick plan from the whole-page fallback for scans', async () => {
+  const ordinary = await runPdfSummarySpeed([...args, 'quick'])
+  expect(ordinary).toMatchObject({ quick: { crops: [{ id: 'F1', page: 1 }], scanPages: [] } })
+  // Use an explicitly excluded caption for the text-only case, preserving PDF offsets.
+  writeFileSync(args[1], Buffer.from(examplePaper()).toString()
+    .replace('Comparison of two groups.', value => 'Prior work.'.padEnd(value.length)))
   const text = await runPdfSummarySpeed([...args, 'quick'])
   expect(text).toMatchObject({ plannedImageBytes: 0, pageGroups: [[]], quick: { crops: [], scanPages: [] } })
   writeFileSync(args[1], Buffer.from(examplePaper()).toString().replace(/\([^)]*\) Tj/g, value => ' '.repeat(value.length)))

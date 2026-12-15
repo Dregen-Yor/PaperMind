@@ -6,6 +6,7 @@
 </template>
 
 <script setup lang="ts">
+import { indexFlowAnchors } from '../../utils/flowAnchors'
 import { computed, nextTick, onBeforeUnmount, reactive, ref } from 'vue'
 import type { DocumentCapabilities, DocumentDescriptor, DocumentLocation, DocumentPosition, DocumentSelection } from '../../types/document'
 import type { DocumentRendererContext, DocumentRendererExpose } from '../../composables/useDocumentReader'
@@ -28,6 +29,7 @@ let context: DocumentRendererContext | undefined
 let identity: DocumentDescriptor | undefined
 let disposed = false
 let ready = false
+let anchors: ReturnType<typeof indexFlowAnchors> | undefined
 let model: MarkdownDocumentModel | undefined
 const requests = new AbortController()
 const current = () => !disposed && !!context && !context.signal.aborted && context.isCurrent()
@@ -62,12 +64,17 @@ async function load(source: DocumentDescriptor, _generation: number, nextContext
   html.value = rendered.html
   warning.value = resources === null || rendered.missingImages ? '部分图片不可用，仍可阅读正文。' : ''
   await nextTick()
-  if (current()) ready = true
+  if (current() && article.value) {
+    anchors = indexFlowAnchors(article.value)
+    ready = true
+  }
 }
 async function dispose() {
   if (disposed) return
   disposed = true
   ready = false
+  anchors?.dispose()
+  anchors = undefined
   requests.abort()
   context?.signal.removeEventListener('abort', abort)
   model = undefined
@@ -75,17 +82,16 @@ async function dispose() {
   warning.value = ''
   for (const key of Object.keys(capabilities) as Array<keyof DocumentCapabilities>) capabilities[key] = false
 }
-function anchors() { return Array.from(article.value?.querySelectorAll<HTMLElement>('[data-document-anchor]') ?? []) }
 function getPosition(): DocumentPosition {
   const viewport = scroll.value
   if (!viewport || !current() || !ready) return { mode: 'flow', scrollRatio: 0 }
   const top = viewport.getBoundingClientRect().top
-  const anchor = anchors().filter(element => element.getBoundingClientRect().top <= top + 8).at(-1)?.dataset.documentAnchor
+  const anchor = anchors?.at(top + 8)
   return { mode: 'flow', ...(anchor ? { anchor } : {}), scrollRatio: clamp(viewport.scrollTop / Math.max(1, viewport.scrollHeight - viewport.clientHeight)) }
 }
 async function restorePosition(position: DocumentPosition) {
   if (!current() || !ready || !scroll.value || position.mode !== 'flow') return
-  const target = position.anchor && anchors().find(element => element.dataset.documentAnchor === position.anchor)
+  const target = anchors?.get(position.anchor)
   if (target) scroll.value.scrollTop += target.getBoundingClientRect().top - scroll.value.getBoundingClientRect().top
   else scroll.value.scrollTop = clamp(position.scrollRatio) * Math.max(0, scroll.value.scrollHeight - scroll.value.clientHeight)
 }
@@ -133,6 +139,7 @@ const adapter: DocumentRendererExpose = {
   async outline() { return current() && ready && model ? model.outline : [] },
   async search(query) { return current() && ready && model ? searchMarkdownDocument(model, query) : [] },
   setTypography(settings) {
+    anchors?.invalidate()
     if (!current() || !ready) return
     typography.fontSize = clamp(settings.fontSize, 12, 28)
     typography.lineHeight = clamp(settings.lineHeight, 1.2, 2.4)

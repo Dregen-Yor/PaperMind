@@ -1,3 +1,4 @@
+import { parseRenderedHtml } from '../../electron/htmlSummary'
 import Database from 'better-sqlite3'
 import { createWebQaRepository } from '../../electron/db/webQa'
 import { createWebSummaryRepository } from '../../electron/db/webSummary'
@@ -53,7 +54,7 @@ function liveSource(url = page.lastFinalUrl, hash = 'a'.repeat(64)) {
   return {
     pageId: page.id, entryUrl: page.entryUrl, finalUrl: url, title: '当前标题',
     readAt: 1700000000000, contentHash: hash, navigationGeneration: 1,
-    html: '<html><body>不会进入状态的正文</body></html>',
+    document: parseRenderedHtml({ html: '<html><body>不会进入状态的正文</body></html>', finalUrl: 'https://example.org/article' }).document,
   }
 }
 
@@ -148,6 +149,7 @@ beforeEach(() => {
     close: vi.fn(async () => {}),
     openExternal: vi.fn(async () => {}),
     readCurrentSource: vi.fn(async () => liveSource()),
+    locateCitation: vi.fn(async () => {}),
     prepareSummary: vi.fn(async () => { throw new Error('not configured') }),
     onState: vi.fn(callback => {
       pushState = callback
@@ -173,6 +175,22 @@ afterEach(() => {
 })
 
 describe('live web preview page', () => {
+  it('passes the selected reasoning mode and resolves a clicked citation against the saved question', async () => {
+    const { view, input, model } = await openConversation()
+    model.mockResolvedValueOnce({ content: '结论[W1]。', truncated: false })
+    await view.get('select[aria-label="推理强度"]').setValue('deep')
+    await input.setValue('为什么？')
+    await view.get('[data-action="send-question"]').trigger('click')
+    await flushPromises()
+    expect(model.mock.calls[0][2]?.reasoning).toEqual({ mode: 'deep', question: '为什么？' })
+    await view.get('.web-reference').trigger('click')
+    await flushPromises()
+    expect(preview.locateCitation).toHaveBeenCalledWith(expect.objectContaining({
+      pageId: page.id, sourceHash: 'a'.repeat(64), locator: expect.stringMatching(/^1-[a-f0-9]{24}$/),
+      finalUrl: page.lastFinalUrl, navigationGeneration: 1,
+    }))
+  })
+
   it('starts on the address field without instructions or a disabled question panel', async () => {
     const view = await mountView()
     expect(view.find('.landing .entry').exists()).toBe(true)

@@ -4,6 +4,7 @@ import type { DbApi } from '../types/ipcContract'
 import type { LiveWebNavigation, PreviewApi, WebSourceMetadata } from '../types/webPreview'
 import type { LiveWebPageSummary } from '../types/webQa'
 import type { WebSummaryRecord } from '../types/webSummary'
+import { webCitationRenderer } from '../utils/webCitations'
 import { requestParsedSummary, type ParsedSummaryInput } from '../utils/parsedSummary'
 
 type SummaryResult = Awaited<ReturnType<typeof requestParsedSummary>>
@@ -20,12 +21,16 @@ interface WebSummaryDependencies {
     profile: LLMProfile,
     previous?: string,
     signal?: AbortSignal,
+    onToken?: (token: string) => void,
   ) => Promise<SummaryResult>
   randomUUID?: () => string
   now?: () => number
 }
 
 interface WebSummaryJob {
+  stage: Ref<string>
+  elapsed: Ref<number>
+  draft: Ref<string>
   summaryId: string
   pageId: string
   controller: AbortController
@@ -70,20 +75,18 @@ export function createWebSummaryController(
 
   const selectedSummary = computed(() => summaries.value.find(summary =>
     summary.id === selectedSummaryId.value) ?? summaries.value[0] ?? null)
-  const busy = computed(() => {
+  const active = computed(() => {
     void jobChange.value
-    const pageId = selectedPage.value?.id
-    if (!pageId) return false
-    let navigation: LiveWebNavigation
-    try { navigation = deps.getNavigation() } catch { return false }
-    return [...jobs.values()].some(job => job.pageId === pageId
-      && job.navigation.finalUrl === navigation.finalUrl
-      && job.navigation.navigationGeneration === navigation.navigationGeneration)
+    return [...jobs.values()].findLast(ownsSelection)
   })
+  const busy = computed(() => !!active.value)
+  const draft = computed(() => active.value?.summaryId === selectedSummary.value?.id
+    ? active.value?.draft.value ?? '' : '')
   const error = computed(() => localError.value
     || (selectedSummary.value && ['failed', 'cancelled', 'interrupted'].includes(selectedSummary.value.status)
       ? selectedSummary.value.error : ''))
-  const progress = computed(() => busy.value ? '正在读取当前网页并生成摘要…'
+  const progress = computed(() => active.value
+    ? `${active.value.stage.value} · ${active.value.elapsed.value} 秒`
     : selectedSummary.value?.status === 'completed' ? '摘要已完成' : '')
   const sourceMatch = computed<WebSummarySourceMatch>(() => {
     if (!selectedSummary.value || !currentSource.value) return 'unknown'
@@ -155,6 +158,8 @@ export function createWebSummaryController(
 
   async function execute(job: WebSummaryJob, page: LiveWebPageSummary,
     profile: LLMProfile, navigation: LiveWebNavigation): Promise<WebSummaryRecord> {
+    const startedAt = Date.now()
+    const clock = setInterval(() => { job.elapsed.value = Math.floor((Date.now() - startedAt) / 1000) }, 1000)
     let taskId: string | undefined
     let started = false
     let cancellation: Promise<unknown> | undefined
@@ -197,8 +202,22 @@ export function createWebSummaryController(
       job.controller.signal.addEventListener('abort', cancelStarted, { once: true })
       job.controller.signal.throwIfAborted()
       if (ownsSelection(job)) selectedSummaryId.value = job.summaryId
-      const result = await deps.requestSummary(preparation.input, profile, '', job.controller.signal)
+      const images = preparation.input.document.items.flatMap(item => item.images).filter(image => image.data).length
+      job.stage.value = `已准备正文和 ${images} 张图片，等待模型回复`
+      const render = webCitationRenderer(preparation.input.document)
+      let raw = ''
+      let lastUpdate = 0
+      const result = await deps.requestSummary(preparation.input, profile, '', job.controller.signal, token => {
+        if (job.controller.signal.aborted) return
+        raw += token
+        if (lastUpdate && Date.now() - lastUpdate < 250) return
+        lastUpdate = Date.now()
+        job.stage.value = `正在生成摘要，已收到 ${raw.length} 个字符`
+        // Image aliases belong to the in-flight task. Resolve them only on completion.
+        job.draft.value = render(raw, true).replace(/!\[([^\]\n]*)\]\(asset:I\d+\)/g, '（图示：$1）')
+      })
       job.controller.signal.throwIfAborted()
+      job.stage.value = '正在保存摘要'
       return await deps.repository.complete({
         id: job.summaryId,
         taskId: preparation.taskId,
@@ -219,6 +238,7 @@ export function createWebSummaryController(
     } finally {
       job.controller.signal.removeEventListener('abort', cancelPreparing)
       job.controller.signal.removeEventListener('abort', cancelStarted)
+      clearInterval(clock)
       jobs.delete(job.summaryId)
       notifyJob(job)
       if (ownsSelection(job)) await refresh(job)
@@ -236,6 +256,9 @@ export function createWebSummaryController(
     const summaryId = randomUUID()
     const controller = new AbortController()
     const job: WebSummaryJob = {
+      stage: ref('正在读取网页正文和图片'),
+      elapsed: ref(0),
+      draft: ref(''),
       summaryId,
       pageId: page.id,
       controller,
@@ -276,6 +299,7 @@ export function createWebSummaryController(
     busy,
     error,
     progress,
+    draft,
     cacheLoading,
     sourceMatch,
     refresh,
@@ -296,6 +320,7 @@ export function useWebSummary(selected: Ref<LiveWebPageSummary | null>,
     preview: window.preview,
     getProfile: () => chat.chatProfile,
     getNavigation,
-    requestSummary: requestParsedSummary,
+    requestSummary: (input, profile, previous, signal, onToken) =>
+      requestParsedSummary(input, profile, previous, signal, undefined, onToken),
   })
 }

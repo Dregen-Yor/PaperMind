@@ -49,7 +49,7 @@ with runtime boundaries, product flows, IPC and data model changes.
 ## Database and IPC changes
 
 The current schema has 22 tables. `window.db` exposes 13 namespaces with 60
-invoke channels. `window.preview` adds 9 invoke channels for 69 total.
+invoke channels. `window.preview` adds 10 invoke channels for 70 total.
 `preview:state` is a separate one-way event. See the
 [IPC inventory](docs/architecture/modules.md#ipc-surface).
 

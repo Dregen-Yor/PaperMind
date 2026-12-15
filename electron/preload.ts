@@ -105,6 +105,7 @@ const preview: PreviewInvokeApi & { onState: (callback: (state: PreviewState) =>
   close: () => invoke('preview:close'),
   openExternal: (url: string) => invoke('preview:openExternal', url),
   readCurrentSource: request => invoke('preview:readCurrentSource', request),
+  locateCitation: request => invoke('preview:locateCitation', request),
   prepareSummary: request => invoke('preview:prepareSummary', request),
   onState: (callback: (state: PreviewState) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, state: PreviewState) => callback(state)

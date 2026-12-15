@@ -1,10 +1,12 @@
 import { BrowserWindow, session, shell, WebContentsView } from 'electron'
 import type { Session, WebContents, WebFrameMain } from 'electron'
+import { revealWebCitation } from './webCitation'
+import { createWebAnalysis } from './htmlSummary'
 import { prepareLiveWebSummary } from './webSummaryCapture'
 import { readStableLiveWebSource, setLiveWebNavigationGeneration, waitForLiveOperation } from './liveWebSource'
 import { isAllowedExternalUrl, isAllowedPreviewUrl } from '../src/utils/webPreviewUrl'
 import { normalizeWebEntryUrl } from '../src/utils/webPageUrl'
-import type { LiveWebReadRequest, LiveWebSource, LiveWebSummaryRequest, PreviewBounds, PreviewState, WebOpenResult } from '../src/types/webPreview'
+import type { LiveWebReadRequest, LiveWebSource, LiveWebSummaryRequest, WebCitationRequest, PreviewBounds, PreviewState, WebOpenResult } from '../src/types/webPreview'
 import type { WebSummaryPreparation } from '../src/types/webSummary'
 import { webSummaryTaskRegistry } from './webSummaryTasks'
 
@@ -13,6 +15,24 @@ const PREVIEW_PARTITION = 'persist:papermind-preview'
 const controllers = new WeakMap<BrowserWindow, PreviewController>()
 const configuredSessions = new WeakSet<Session>()
 const blockedNotices = new WeakMap<WebContents, (message: string) => void>()
+
+// Start decoding just ahead of the reader. Never rewrite src/loading, force
+// lazy requests or put decoding on the critical path for navigation or QA.
+const WARM_NEARBY_IMAGES = `
+  (() => {
+    if (!document.images.length) return
+    const observer = new IntersectionObserver(entries => {
+      for (const { target, isIntersecting } of entries) {
+        if (!isIntersecting) continue
+        observer.unobserve(target)
+        if (target.loading === 'lazy' && !target.complete) continue
+        if (target.naturalWidth * target.naturalHeight > 16000000) continue
+        void target.decode().catch(() => {})
+      }
+    }, { rootMargin: '600px 0px' })
+    for (const image of document.images) observer.observe(image)
+  })()
+`
 
 function configureSession(previewSession: Session) {
   if (configuredSessions.has(previewSession)) return
@@ -60,6 +80,7 @@ export class PreviewController {
   private stopTrackingBounds?: () => void
   private pendingRead: Promise<unknown> = Promise.resolve()
   private targetUrl = ''
+  private analyze = createWebAnalysis()
   private generation = 0
   private explicitOpenRequest = 0
   private pendingOpen?: { request: number, expectedUrl: string, committed: boolean, ready: PromiseWithResolvers<number> }
@@ -78,6 +99,7 @@ export class PreviewController {
   }
 
   private advanceGeneration(contents = this.view?.webContents) {
+    this.analyze = createWebAnalysis()
     this.generation++
     if (contents) setLiveWebNavigationGeneration(contents, this.generation)
   }
@@ -204,6 +226,7 @@ export class PreviewController {
         if (pending?.request === this.explicitOpenRequest && !pending.committed) return
         frame.removeListener('dom-ready', ready)
         committed = undefined
+        if (!documentIsReady) void frame.executeJavaScript(WARM_NEARBY_IMAGES).catch(() => {})
         documentIsReady = true
         this.publish({ loading: false })
         pending?.ready.resolve(generation)
@@ -343,6 +366,12 @@ export class PreviewController {
   }
 
   async readCurrentSource(request: LiveWebReadRequest, signal?: AbortSignal): Promise<LiveWebSource> {
+    const snapshot = await this.readSnapshot(request, signal)
+    const { html: _html, ...metadata } = snapshot
+    return { ...metadata, document: this.analyze(snapshot).document }
+  }
+
+  private async readSnapshot(request: LiveWebReadRequest, signal?: AbortSignal) {
     const contents = this.view?.webContents
     if (!contents || contents.isDestroyed() || !this.state.visible || this.state.loading) {
       throw new Error('网页尚未加载完成，请稍后重试')
@@ -361,16 +390,29 @@ export class PreviewController {
     return signal ? waitForLiveOperation(work, signal) : work
   }
 
+  async locateCitation(request: WebCitationRequest) {
+    if (!request || typeof request.label !== 'string' || !request.label.trim() || request.label.length > 256
+      || typeof request.locator !== 'string' || !/^(?:[1-9]\d{0,6}-[0-9a-f]{24})?$/.test(request.locator)
+      || typeof request.sourceHash !== 'string' || !/^[0-9a-f]{64}$/.test(request.sourceHash)) {
+      throw new Error('网页引用无效')
+    }
+    const snapshot = await this.readSnapshot(request)
+    const contents = this.view?.webContents
+    if (!contents || contents.isDestroyed() || request.navigationGeneration !== this.generation
+      || contents.getURL() !== request.finalUrl) throw new Error('网页已变化，请重试')
+    await revealWebCitation(contents, request, snapshot, this.analyze(snapshot))
+  }
+
   async prepareSummary(request: LiveWebSummaryRequest): Promise<WebSummaryPreparation> {
     if (!request || typeof request.summaryId !== 'string' || !request.summaryId.trim()) {
       throw new Error('网页摘要 ID 无效')
     }
     return webSummaryTaskRegistry.prepare(request.summaryId, request.pageId, async signal => {
-      const source = await this.readCurrentSource(request, signal)
+      const source = await this.readSnapshot(request, signal)
       signal.throwIfAborted()
       const contents = this.view?.webContents
       if (!contents || contents.isDestroyed()) throw new Error('网页预览已关闭')
-      const prepared = await prepareLiveWebSummary(contents, request.summaryId, source, signal)
+      const prepared = await prepareLiveWebSummary(contents, request.summaryId, source, signal, this.analyze(source))
       if (signal.aborted) {
         for (const candidate of prepared.candidates) candidate.bytes.fill(0)
         signal.throwIfAborted()

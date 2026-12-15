@@ -4,6 +4,8 @@ import type { LiveWebReadRequest, LiveWebSource } from '../src/types/webPreview'
 import { normalizeWebEntryUrl } from '../src/utils/webPageUrl'
 import { isAllowedPreviewUrl } from '../src/utils/webPreviewUrl'
 
+export type LiveWebSnapshot = Omit<LiveWebSource, 'document'> & { html: string }
+
 const MAX_HTML_BYTES = 8 * 1024 * 1024
 const STABILITY_TIMEOUT_MS = 8_000
 const liveWebGenerations = new WeakMap<WebContents, number>()
@@ -29,6 +31,7 @@ type LiveProbe = {
 type SerializedLiveDocument = {
   doctype: string
   html: string
+  comparisonHtml?: string
   title: string
   url: string
   signature: string
@@ -53,27 +56,43 @@ const WAIT_FOR_RENDERED_CONTENT = `
     }
     return value.length + ':' + (hash >>> 0).toString(16)
   }
-  await bounded(document.fonts ? document.fonts.ready : Promise.resolve(), '网页字体')
+  // A rendered article already includes off-screen paragraphs. Walking the viewport
+  // can trigger sticky headers, smooth scrolling and lazy loading on the live page.
+  const article = document.querySelector?.('article:has(p), main:has(p), [role=main]:has(p)')
+  const staticArticle = article?.textContent.trim() && !document.querySelector(
+    '[role=feed],[aria-busy=true],[aria-rowcount],[aria-rowindex],[aria-setsize],[aria-posinset],'
+    + '[data-index],[data-virtualized],[class*="virtual" i],[class*="infinite-scroll" i]'
+  )
+  // FontFaceSet.ready can itself wait for window.load. Only scrolling probes
+  // depend on final font metrics, static prose and formula markup do not.
+  if (!staticArticle && document.fonts?.status !== 'loaded') {
+    await bounded(document.fonts ? document.fonts.ready : Promise.resolve(), '网页字体')
+  }
+  // Async MathJax scripts can start after DOMContentLoaded. Give the loader
+  // time to install its startup promise, retaining raw TeX if the CDN is down.
+  if (document.readyState === 'interactive' && !globalThis.MathJax?.startup
+    && document.querySelector?.('script#MathJax-script[src],script[async][src*="mathjax" i]')) {
+    const until = performance.now() + 2000
+    while (!globalThis.MathJax?.startup && document.readyState === 'interactive'
+      && performance.now() < until) await sleep(40)
+  }
   await bounded(globalThis.MathJax && globalThis.MathJax.startup
     ? globalThis.MathJax.startup.promise : Promise.resolve(), '网页公式')
-  await Promise.all(Array.from(document.images).map(image => bounded(
-    image.complete ? Promise.resolve() : (typeof image.decode === 'function'
-      ? image.decode().catch(() => undefined)
-      : new Promise(resolve => {
-          image.addEventListener('load', resolve, { once: true })
-          image.addEventListener('error', resolve, { once: true })
-        })), '网页图片'
-  )))
-
   const scrollable = Array.from(new Set([document.scrollingElement, ...document.querySelectorAll('*')]))
     .filter(Boolean)
     .filter(element => element.scrollHeight > element.clientHeight + 8)
     .filter(element => element === document.scrollingElement
       || /auto|scroll/.test(getComputedStyle(element).overflowY))
-  const candidates = scrollable.slice(0, 24)
+    // Collapsed sidebars can have thousands of pixels of content but no viewport.
+    // Skip non-content panes before counting probes, without changing the snapshot.
+    .filter(element => element === document.scrollingElement || (element.clientHeight > 0
+      && !element.closest?.('nav,aside,footer,[hidden],[aria-hidden=true],[role=navigation],[role=banner],[role=contentinfo]')))
+  const probes = staticArticle ? scrollable.filter(element => element !== document.scrollingElement
+    && !element.contains(article) && !article.contains(element)) : scrollable
+  const candidates = probes.slice(0, 24)
   let virtualized = false
   let infinite = false
-  let unbounded = scrollable.length > candidates.length || candidates.some(element => element.scrollHeight > 5_000_000)
+  let unbounded = probes.length > candidates.length || scrollable.some(element => element.scrollHeight > 5_000_000)
   for (const element of candidates) {
     const original = element.scrollTop
     let previousHeight = element.scrollHeight
@@ -176,6 +195,11 @@ const SERIALIZE_LIVE_DOCUMENT = `
     return value.length + ':' + (hash >>> 0).toString(16)
   }
   const html = document.documentElement?.outerHTML || ''
+  // Chromium escapes text inside noscript only when scripting is disabled.
+  // Compare in inert documents on both sides, keeping the live HTML for the model and hash.
+  const comparisonHtml = document.querySelector?.('noscript')
+    ? document.implementation.createHTMLDocument('').importNode(document.documentElement, true).outerHTML
+    : undefined
   const doctype = document.doctype
     ? '<!DOCTYPE ' + document.doctype.name
       + (document.doctype.publicId ? ' PUBLIC "' + document.doctype.publicId + '"' : '')
@@ -184,7 +208,7 @@ const SERIALIZE_LIVE_DOCUMENT = `
   globalThis.__papermindLiveRestore = Array.from(document.querySelectorAll('*'))
     .filter(element => element.scrollTop || element.scrollLeft)
     .map(element => [element, element.scrollLeft, element.scrollTop])
-  return { doctype, html, title: document.title, url: location.href, signature: signature(html) }
+  return { doctype, html, comparisonHtml, title: document.title, url: location.href, signature: signature(html) }
 })()
 `
 
@@ -198,8 +222,8 @@ const RESTORE_LIVE_DOCUMENT = `
   const values = globalThis.__papermindLiveRestore || []
   for (const [element, left, top] of values) {
     if (element?.isConnected) {
-      element.scrollLeft = left
-      element.scrollTop = top
+      if (element.scrollLeft !== left) element.scrollLeft = left
+      if (element.scrollTop !== top) element.scrollTop = top
     }
   }
   delete globalThis.__papermindLiveRestore
@@ -233,6 +257,7 @@ function withTimeout<T>(promise: Promise<T>, milliseconds: number, message: stri
 function validateSerialized(value: unknown): SerializedLiveDocument {
   const document = value as Partial<SerializedLiveDocument> | null
   if (!document || typeof document.doctype !== 'string' || typeof document.html !== 'string'
+    || (document.comparisonHtml !== undefined && typeof document.comparisonHtml !== 'string')
     || typeof document.title !== 'string' || typeof document.url !== 'string'
     || typeof document.signature !== 'string') {
     throw new Error('网页 DOM 读取失败，请重试')
@@ -243,7 +268,7 @@ function validateSerialized(value: unknown): SerializedLiveDocument {
 async function inspectWithPausedScripts(contents: WebContents): Promise<{ document: SerializedLiveDocument; resume: () => Promise<void> }> {
   const remoteDebugger = contents.debugger
   if (!remoteDebugger) {
-    const document = validateSerialized(await contents.executeJavaScript(INSPECT_LIVE_DOCUMENT))
+    const document = validateSerialized(await contents.mainFrame.executeJavaScript(INSPECT_LIVE_DOCUMENT))
     return { document, resume: async () => {} }
   }
   let attachedHere = false
@@ -273,7 +298,7 @@ async function inspectWithPausedScripts(contents: WebContents): Promise<{ docume
     }
     if (attachedHere && remoteDebugger.isAttached()) remoteDebugger.detach()
     if (!disabled) {
-      const document = validateSerialized(await contents.executeJavaScript(INSPECT_LIVE_DOCUMENT))
+      const document = validateSerialized(await contents.mainFrame.executeJavaScript(INSPECT_LIVE_DOCUMENT))
       return { document, resume: async () => {} }
     }
     throw error
@@ -285,7 +310,7 @@ export async function readStableLiveWebSource(
   request: LiveWebReadRequest,
   expectedGeneration: number,
   currentGeneration: () => number,
-): Promise<LiveWebSource> {
+): Promise<LiveWebSnapshot> {
   if (!request || typeof request.pageId !== 'string' || !request.pageId.trim()) {
     throw new Error('网页记录无效')
   }
@@ -296,8 +321,10 @@ export async function readStableLiveWebSource(
   if (request.finalUrl !== initialUrl || request.navigationGeneration !== expectedGeneration
     || currentGeneration() !== expectedGeneration) throw new Error('网页已变化，请重试')
 
+  // WebContents.executeJavaScript queues until load, even after dom-ready.
+  // Run on the committed frame so subresources cannot block the probe.
   const probe = await withTimeout(
-    contents.executeJavaScript(WAIT_FOR_RENDERED_CONTENT) as Promise<LiveProbe>,
+    contents.mainFrame.executeJavaScript(WAIT_FOR_RENDERED_CONTENT) as Promise<LiveProbe>,
     STABILITY_TIMEOUT_MS,
     '网页内容未能稳定，请重试',
   )
@@ -313,7 +340,7 @@ export async function readStableLiveWebSource(
   let resumePausedScripts: () => Promise<void> = async () => {}
   let shouldRestore = false
   try {
-    const frozen = validateSerialized(await contents.executeJavaScript(SERIALIZE_LIVE_DOCUMENT))
+    const frozen = validateSerialized(await contents.mainFrame.executeJavaScript(SERIALIZE_LIVE_DOCUMENT))
     shouldRestore = true
     if (currentGeneration() !== expectedGeneration || contents.getURL() !== initialUrl
       || frozen.signature !== probe.signature || frozen.url !== initialUrl) throw new Error('网页已变化，请重试')
@@ -327,7 +354,7 @@ export async function readStableLiveWebSource(
     const after = paused.document
     if (currentGeneration() !== expectedGeneration || contents.getURL() !== initialUrl
       || after.url !== frozen.url || after.title !== frozen.title
-      || after.doctype !== frozen.doctype || after.html !== frozen.html) {
+      || after.doctype !== frozen.doctype || (after.comparisonHtml ?? after.html) !== (frozen.comparisonHtml ?? frozen.html)) {
       throw new Error('网页已变化，请重试')
     }
     return {
@@ -345,7 +372,7 @@ export async function readStableLiveWebSource(
       await resumePausedScripts()
     } finally {
       if (shouldRestore && !contents.isDestroyed()) {
-        try { await contents.executeJavaScript(RESTORE_LIVE_DOCUMENT) } catch {}
+        try { await contents.mainFrame.executeJavaScript(RESTORE_LIVE_DOCUMENT) } catch {}
         if (currentGeneration() !== expectedGeneration || contents.isDestroyed() || contents.getURL() !== initialUrl) {
           throw new Error('网页已变化，请重试')
         }

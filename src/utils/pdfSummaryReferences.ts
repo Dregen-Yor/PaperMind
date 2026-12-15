@@ -1,3 +1,4 @@
+import { literal } from './citationDisplay'
 import { ASSET_ID_PATTERN, IMAGE_DATA_PATTERN, MAX_IMAGE_BYTES } from './doclingDocument'
 import { findSummaryImages, replaceSummaryAssets } from './markdownAssets'
 import { MAX_CROPPED_SUMMARY_BYTES, MAX_CROPPED_SUMMARY_IMAGES, type PdfSummaryContext } from './multimodalPdfSummary'
@@ -6,11 +7,6 @@ import { evidenceHref } from './sourceRef'
 import { countSummaryImageBytes, renderPdfRegions } from './visualSummaryPdf'
 
 type Entry = PdfSummaryContext['objects'][number]
-
-/** Keep captions literal even when the source contains Markdown, math delimiters or links. */
-function literal(value: string) {
-  return value.replace(/\s+/g, ' ').trim().replace(/[&\\`*_\[\]<>!|$~]/g, c => '&#' + c.charCodeAt(0) + ';')
-}
 
 function conflicts(description: string, entry: Entry) {
   const pages = description.matchAll(/(?:\bp(?:age)?\.?\s*(\d+)\b|第\s*(\d+)\s*页)/gi)

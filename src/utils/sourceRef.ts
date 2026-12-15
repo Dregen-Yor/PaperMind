@@ -20,13 +20,13 @@ export function validEvidenceRegion(value: unknown): value is EvidenceRegion {
     && x + width <= 1.00001 && y + height <= 1.00001
 }
 
-export function evidenceHref(documentId: string, page: number, region?: EvidenceRegion, quote = '', endPage = page): string {
+export function evidenceHref(documentId: string, page: number, region?: EvidenceRegion, quote = '', endPage = page, additionalQuotes: string[] = []): string {
   const base = `paper-source:${encodeURIComponent(documentId)}:${page}${Number.isSafeInteger(endPage) && endPage > page ? `-${endPage}` : ''}`
   if (!validEvidenceRegion(region) && !quote) return base
   const box = validEvidenceRegion(region) ? [region.x, region.y, region.width, region.height].map(n => Number(n.toFixed(4))).join(',') : '-'
   // Markdown destinations treat parentheses as syntax, but encodeURIComponent leaves them bare.
-  const encodedQuote = encodeURIComponent(quote.slice(0, MAX_EVIDENCE_QUOTE))
-    .replace(/[()]/g, character => character === '(' ? '%28' : '%29')
+  const encodedQuote = [quote, ...additionalQuotes].map(item => encodeURIComponent(item.slice(0, MAX_EVIDENCE_QUOTE))
+    .replace(/[()]/g, character => character === '(' ? '%28' : '%29')).join(':')
   return `${base}:${box}:${encodedQuote}`
 }
 
@@ -45,8 +45,8 @@ export function compactSourceLinks(content: string): string {
   })
 }
 
-export function parseEvidenceHref(href: string): Pick<SourceRef, 'documentId' | 'startPage' | 'endPage' | 'region' | 'quote'> | null {
-  const match = /^paper-source:([^:]+):(\d+(?:-\d+)?)(?::([\d.,-]+):([^:]*))?$/.exec(href)
+export function parseEvidenceHref(href: string): Pick<SourceRef, 'documentId' | 'startPage' | 'endPage' | 'region' | 'quote'> & { additionalQuotes?: string[] } | null {
+  const match = /^paper-source:([^:]+):(\d+(?:-\d+)?)(?::([\d.,-]+):(.*))?$/.exec(href)
   if (!match) return null
   try {
     const documentId = decodeURIComponent(match[1])
@@ -55,9 +55,10 @@ export function parseEvidenceHref(href: string): Pick<SourceRef, 'documentId' | 
     const values = match[3]?.split(',').map(Number)
     const region = values?.length === 4 ? { x: values[0], y: values[1], width: values[2], height: values[3] } : undefined
     if (match[3] && match[3] !== '-' && !validEvidenceRegion(region)) return null
-    const quote = match[4] ? decodeURIComponent(match[4]) : ''
-    if (quote.length > MAX_EVIDENCE_QUOTE || /[\u0000-\u001f]/.test(quote)) return null
-    return { documentId, startPage: page, endPage, ...(region ? { region } : {}), ...(quote ? { quote } : {}) }
+    const [quote, ...additionalQuotes] = match[4] ? match[4].split(':').map(item => decodeURIComponent(item)) : ['']
+    if ([quote, ...additionalQuotes].some(item => item.length > MAX_EVIDENCE_QUOTE || /[\u0000-\u001f]/.test(item))) return null
+    if (additionalQuotes.length && (!quote || additionalQuotes.includes('') || region || page !== endPage)) return null
+    return { documentId, startPage: page, endPage, ...(region ? { region } : {}), ...(quote ? { quote } : {}), ...(additionalQuotes.length ? { additionalQuotes } : {}) }
   } catch { return null }
 }
 

@@ -24,7 +24,7 @@ const labelPattern = new RegExp('^(fig(?:ure)?\\.?|图|圖|tab(?:le)?\\.?|表)\\
 const math = /[=≈≤≥≠∑∫∏→∝≜≡]/
 export const equationNumber = /[（(]\s*(?:[A-Z]\.?\s*)?\d+(?:\.\d+)*[a-z]?\s*[)）]$/i
 
-function caption(text: string): Line['caption'] {
+export function parseCaptionLabel(text: string): Line['caption'] {
   const match = labelPattern.exec(text)
   if (!match) return
   // A sentence that mentions a figure is not, by itself, a caption.
@@ -70,7 +70,7 @@ export function classifyLines(lines: Line[], repeated: Set<string>, typical: num
   for (const line of lines) {
     const key = marginKey(line)
     const { box, text } = line
-    line.caption = caption(text)
+    line.caption = parseCaptionLabel(text)
     if (line.caption) line.kind = 'caption'
     else if (key && (repeated.has(key) || key === '#')) line.kind = box.y < 0.08 ? 'header' : 'footer'
     else if (text.length < 160 && math.test(text) && (equationNumber.test(text)

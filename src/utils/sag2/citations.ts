@@ -1,7 +1,7 @@
-import MarkdownIt from 'markdown-it'
+import { citationGroup, ABBREVIATION, markdownRanges, renderCitations, type CitationRange, hidePartialCitation } from '../citationDisplay'
 import { CONTEXT_GROUP_SEPARATOR } from '../contextTrace'
 import type { RetrievalResult } from '../pageIndex'
-import { evidenceHref } from '../sourceRef'
+import { evidenceHref, parseEvidenceHref } from '../sourceRef'
 
 export interface SentenceCitation {
   id: string
@@ -11,7 +11,6 @@ export interface SentenceCitation {
 }
 
 const MAX_QUOTE_LENGTH = 400
-const ABBREVIATION = /(?:^|[^\p{L}\p{N}])(?:fig|tab|eq|et +al|e\.g|i\.e|vs|dr)\.$/iu
 
 export function splitEvidenceSentences(text: string): string[] {
   const sentences: string[] = []
@@ -65,63 +64,7 @@ export function buildSentenceCitationPool(
   return { context: groups.join(CONTEXT_GROUP_SEPARATOR), citations }
 }
 
-interface MarkdownRange {
-  start: number
-  end: number
-  remove?: boolean
-}
-
-const markdown = new MarkdownIt()
-const inlineRules = markdown.inline.ruler.getRules('').slice()
-const sourceLink = /^paper-source:/i
-
-function markdownRanges(text: string): MarkdownRange[] {
-  const env = { source: '', offset: 0, ranges: [] as MarkdownRange[] }
-  const lines = [0, ...Array.from(text.matchAll(/\r\n?|\n/g), match => match.index + match[0].length)]
-  const blocks = markdown.parse(text, env)
-  const codeBlocks: MarkdownRange[] = []
-  const boundaries = new Set([0, text.length])
-  for (const { type, map } of blocks) {
-    if (!map || !['inline', 'fence', 'code_block'].includes(type)) continue
-    const start = lines[map[0]]
-    const end = lines[map[1]] ?? text.length
-    boundaries.add(start)
-    boundaries.add(end)
-    if (type !== 'inline') codeBlocks.push({ start, end })
-  }
-  const offsets = [...boundaries].sort((a, b) => a - b)
-  let codeIndex = 0
-  for (let i = 0; i < offsets.length - 1; i++) {
-    const start = offsets[i]
-    if (codeBlocks[codeIndex]?.end <= start) codeIndex++
-    if (codeBlocks[codeIndex]?.start <= start) continue
-    env.source = text.slice(start, offsets[i + 1])
-    env.offset = start
-    markdown.inline.parse(env.source, markdown, env, [])
-  }
-  return [...codeBlocks, ...env.ranges].sort((a, b) => a.start - b.start || b.end - a.end)
-}
-
-// Use Markdown's decoded destinations so escaped and reference links are checked too.
-markdown.inline.ruler.before('text', 'citation_ranges', (state, silent) => {
-  const { source, offset, ranges } = state.env
-  if (silent || state.src !== source) return false
-  const start = state.pos
-  const tokenStart = state.tokens.length
-  if (!inlineRules.some(rule => rule(state, silent))) return false
-  const tokens = state.tokens.slice(tokenStart)
-  if (tokens.some(token => sourceLink.test(token.attrGet('href') || token.attrGet('src') || ''))) {
-    ranges.push({ start: offset + start, end: offset + state.pos, remove: true })
-  } else if (tokens.some(token => token.type === 'code_inline')) {
-    ranges.push({ start: offset + start, end: offset + state.pos })
-  }
-  return true
-})
-
-// Keep adjacent citation markers in one group, tolerating fullwidth brackets and Chinese/ASCII separators.
-const CITATION_UNIT = '(?:\\[|【)[ \\t]*[Ss]\\d+(?:[ \\t]*[,，、;；][ \\t]*[Ss]\\d+)*[ \\t]*(?:\\]|】)'
-const CITATION_GROUP = new RegExp(`${CITATION_UNIT}(?:[ \\t]*${CITATION_UNIT})*`, 'g')
-const CITATIONS_ONLY = new RegExp(`^(?:\\s*${CITATION_UNIT})+\\s*$`)
+const { group: CITATION_GROUP, only: CITATIONS_ONLY, lookup } = citationGroup('S')
 const BARE_SOURCE = /<paper-source(?::|&#0*58;|&#x0*3a;)[^\s<>]*>|paper-source(?::|&#0*58;|&#x0*3a;)[^\s<>()\[\]`]*/gi
 const SOURCE_REF_DEF = /^[ \t]{0,3}\[[^\]]+\]:[ \t]*<?paper-source(?::|&#0*58;|&#x0*3a;)[^\r\n]*/gim
 
@@ -146,6 +89,40 @@ function rewriteMarkdown(
   return result + proseBetween(cursor, text.length)
 }
 
+export function dedupeSentenceCitations(text: string, previousLength = 0): string {
+  if (text.indexOf('](paper-source:') === text.lastIndexOf('](paper-source:')) return text
+
+  // Mask links and code without moving UTF-16 offsets or treating punctuation in quotes as sentence breaks.
+  const candidates: CitationRange[] = []
+  const sources = new Map<number, NonNullable<ReturnType<typeof parseEvidenceHref>>>()
+  let prose = ''
+  let cursor = 0
+  for (const range of markdownRanges(text)) {
+    if (range.start < cursor) continue
+    const original = text.slice(range.start, range.end)
+    const href = range.remove && /^\[p\d+\]\((paper-source:.*)\)$/.exec(original)?.[1]
+    const source = href && parseEvidenceHref(href)
+    if (source && range.start >= previousLength) {
+      sources.set(range.start, source)
+      candidates.push({
+        ...range, quote: source.quote ?? '', display: original,
+        sourceKey: JSON.stringify([source.documentId, source.startPage, source.endPage, source.region]),
+      })
+    }
+    prose += text.slice(cursor, range.start) + original.replace(/[^\r\n]/g, ' ')
+    cursor = range.end
+  }
+  return renderCitations(text, prose + text.slice(cursor), candidates, group => {
+    if (group.length === 1) return group[0].display
+    const source = sources.get(group[0].start)!
+    const quotes = group.flatMap(item => [item.quote, ...sources.get(item.start)!.additionalQuotes ?? []])
+    const [first, ...others] = new Set(quotes.filter(Boolean))
+    if (!first || source.region || source.startPage !== source.endPage) return group[0].display
+    const page = source.startPage!
+    return `[p${page + 1}](${evidenceHref(source.documentId!, page, undefined, first, page, others)})`
+  })
+}
+
 export function materializeSentenceCitations(
   answer: string,
   citations: ReadonlyMap<string, SentenceCitation>,
@@ -155,18 +132,16 @@ export function materializeSentenceCitations(
   // Parse the preceding answer as well, so a continuation can finish an open code block.
   const text = previous + answer
   const trustedLinks = new Set<string>()
-  const linkFor = (group: string) => [...new Set((group.match(/[Ss]\d+/g) ?? []).map(id => id.toUpperCase()))].flatMap(id => {
-    const citation = citations.get(id)
-    if (!citation) return []
-    const { documentId, page, quote } = citation
+  const linkFor = (group: string) => lookup(group, citations).map(({ documentId, page, quote }) => {
     const link = `[p${page + 1}](${evidenceHref(documentId, page, undefined, quote)})`
     trustedLinks.add(link)
-    return [link]
+    return link
   }).join('')
 
   const result = rewriteMarkdown(text, previous.length, prose => prose.replace(SOURCE_REF_DEF, '').replace(BARE_SOURCE, '').replace(CITATION_GROUP, linkFor))
   // Removing an ID can join text that Markdown then recognizes as a link.
-  return rewriteMarkdown(result, previous.length, prose => prose.replace(SOURCE_REF_DEF, '').replace(BARE_SOURCE, ''), trustedLinks)
+  const clean = rewriteMarkdown(result, previous.length, prose => prose.replace(SOURCE_REF_DEF, '').replace(BARE_SOURCE, ''), trustedLinks)
+  return dedupeSentenceCitations(clean, previous.length)
 }
 
 /** 预览可以暂时为空。流结束时只校验本次生成的内容，续写前的正文不计入。 */
@@ -177,7 +152,7 @@ export function renderAnswer(
   previous = '',
 ): string {
   if (citations) {
-    const content = materializeSentenceCitations(answer, citations, previous)
+    const content = materializeSentenceCitations(phase === 'streaming' ? hidePartialCitation(answer, 'S') : answer, citations, previous)
     if (content.slice(previous.length).trim()) return content
   } else if (answer.trim() && !CITATIONS_ONLY.test(answer)) {
     // 没有编号证据时保留普通文本中的字面编号，但孤立的引用编号无法指向任何来源。

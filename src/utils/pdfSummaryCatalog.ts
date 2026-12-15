@@ -5,7 +5,7 @@ import { validEvidenceRegion } from './sourceRef'
 // Shared by the renderer and SQLite publication. Keep this module independent of PDF.js and the DOM.
 export const MAX_INLINE_PAGE_FRACTION = 0.68
 export const MAX_SUMMARY_PDF_PAGES = 120
-export const MULTIMODAL_PDF_PARSER_KEY = 'structured-pdf-v3'
+export const MULTIMODAL_PDF_PARSER_KEY = 'structured-pdf-v4'
 export const MAX_FORMULA_TEXT = 240
 export const MAX_CROPPED_SUMMARY_IMAGES = 60
 export const MAX_CROPPED_SUMMARY_BYTES = 24 * 1024 * 1024

@@ -1,3 +1,5 @@
+import type { AnswerReasoning, ReasoningMode } from '../utils/chatReasoning'
+import { webCitationRenderer } from '../utils/webCitations'
 import { ref, watch } from 'vue'
 import { useChatStore, type LLMProfile } from '../stores/chat'
 import type { DbApi } from '../types/ipcContract'
@@ -9,7 +11,7 @@ import { buildWebQaMessages } from '../utils/webQaPrompt'
 type Completion = (
   messages: Array<{ role: string; content: string }>,
   profile?: LLMProfile,
-  opts?: { signal?: AbortSignal; onToken?: (token: string) => void },
+  opts?: { reasoning?: AnswerReasoning; signal?: AbortSignal; onToken?: (token: string) => void },
 ) => Promise<{ content: string; truncated: boolean }>
 
 type WebQaRepository = Pick<DbApi['webQa'],
@@ -20,6 +22,7 @@ interface WebQaDependencies {
   preview: Pick<PreviewApi, 'readCurrentSource'>
   getNavigation: () => LiveWebNavigation
   getProfile: () => LLMProfile
+  getReasoningMode?: () => ReasoningMode
   requestCompletion: Completion
 }
 
@@ -176,6 +179,7 @@ export function createWebQaController(deps: WebQaDependencies) {
     onSessionCreated?: (id: string) => void,
   ): Promise<boolean> {
     const content = question.trim()
+    const mode = deps.getReasoningMode?.() ?? 'auto'
     if (busy.value || !content) return false
     const pageId = selectedPageId.value
     const entryUrl = selectedEntryUrl.value
@@ -221,20 +225,25 @@ export function createWebQaController(deps: WebQaDependencies) {
       if (run.controller.signal.aborted) throw new Error('已停止生成')
 
       const messages = buildWebQaMessages(source, saved.messages, content, profile.systemPrompt)
+      const render = webCitationRenderer(source.document)
+      let raw = ''
       const result = await deps.requestCompletion(messages, profile, {
+        reasoning: { mode, question: content },
         signal: run.controller.signal,
         onToken: token => {
-          partial += token
+          raw += token
+          partial = render(raw, true)
           if (isVisible(run) && !run.controller.signal.aborted) streamedText.value = partial
         },
       })
       if (run.controller.signal.aborted) throw new Error('已停止生成')
-      partial = result.content
+      partial = render(result.content)
+      if (!partial.trim()) throw new Error('模型未返回有效回答，请重试。')
       if (result.truncated) {
         throw new Error('回答因模型输出长度限制被截断；请重试上一问，或在设置中提高输出上限。')
       }
       await deps.repository.updateMessage(inputBase.assistantId, {
-        content: result.content,
+        content: partial,
         status: 'completed',
         error: '',
         modelId: profile.id,
@@ -304,6 +313,7 @@ export function useWebQa(getNavigation: () => LiveWebNavigation) {
     repository: window.db.webQa as unknown as WebQaRepository,
     preview: window.preview as unknown as PreviewApi,
     getProfile: () => chatStore.chatProfile,
+    getReasoningMode: () => chatStore.reasoningMode,
     getNavigation,
     requestCompletion: (messages, profileId, opts) =>
       chatStore.requestCompletion(messages, profileId, opts),

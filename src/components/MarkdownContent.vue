@@ -1,6 +1,12 @@
 <template>
   <div :class="{ 'paper-report': hasPaperEvidence }">
     <div :key="props.documentId" ref="root" class="markdown-body" v-html="html" @click="activate" @keydown="onKeydown" />
+    <el-dialog v-model="sourcesVisible" :title="sourceTitle" width="min(520px, 92vw)" append-to-body>
+      <button v-for="(item, index) in choices" :key="index" class="quote-choice" @click="chooseSource(item)">
+        {{ item.quote }}
+      </button>
+      <p v-if="!choices.length">{{ webLabel }}</p>
+    </el-dialog>
     <el-dialog v-model="previewVisible" title="原文图片" width="min(1000px, 94vw)" append-to-body>
       <img class="asset-preview" :src="previewSource" :alt="previewAlt" />
     </el-dialog>
@@ -13,12 +19,13 @@ import { ElDialog } from 'element-plus'
 import { renderMarkdown } from '../utils/markdown'
 import '../styles/markdown.css'
 import { IMAGE_DATA_PATTERN, MAX_IMAGE_BYTES } from '../utils/doclingDocument'
+import type { WebCitationTarget } from '../types/webPreview'
 import type { SourceRef } from '../utils/sourceRef'
 import { validEvidenceRegion } from '../utils/sourceRef'
 import { hashVisualSource } from '../utils/visualSummary'
 
-const props = defineProps<{ content: string; documentId?: string; summaryId?: string; assetSource?: 'document' | 'web-summary' }>()
-const emit = defineEmits<{ (event: 'open-source', source: SourceRef): void }>()
+const props = defineProps<{ content: string; documentId?: string; summaryId?: string; assetSource?: 'document' | 'web-summary'; webNavigation?: boolean }>()
+const emit = defineEmits<{ 'open-source': [source: SourceRef], 'locate-web': [target: WebCitationTarget] }>()
 const html = computed(() => renderMarkdown(props.content))
 const hasPaperEvidence = computed(() => props.content.includes('paper-source:'))
 const root = ref<HTMLElement>()
@@ -26,11 +33,17 @@ const previewVisible = ref(false)
 const previewSource = ref('')
 const previewAlt = ref('')
 const localAssets = new Map<string, Promise<string | null>>()
+const choices = ref<SourceRef[]>([])
+const sourcesVisible = ref(false)
+const sourceTitle = ref('')
+const webLabel = ref('')
 let generation = 0
 
 watch(() => [props.content, props.assetSource, props.summaryId, props.documentId], async (values, previous) => {
   const current = ++generation
   if (!previous || values.slice(1).some((value, i) => value !== previous[i + 1])) {
+    sourcesVisible.value = false
+    choices.value = []
     previewVisible.value = false
     previewSource.value = ''
     localAssets.clear()
@@ -76,8 +89,25 @@ function showMissing(image: HTMLImageElement) {
   feedback.textContent = `${image.alt || '原文图片'}（原图不可用）`
   image.replaceWith(feedback)
 }
+function chooseSource(item: SourceRef) {
+  sourcesVisible.value = false
+  emit('open-source', item)
+}
 function activate(event: Event) {
   const target = event.target instanceof Element ? event.target : null
+  const web = target?.closest<HTMLElement>('.web-reference')
+  if (web && root.value?.contains(web)) {
+    event.preventDefault()
+    if (props.webNavigation) {
+      emit('locate-web', { label: web.title, locator: web.dataset.locator ?? '' })
+      return
+    }
+    choices.value = []
+    sourceTitle.value = '网页来源 ' + web.textContent
+    webLabel.value = web.title
+    sourcesVisible.value = true
+    return
+  }
   const source = target?.closest<HTMLElement>('[data-document-id][data-page]')
   if (source && root.value?.contains(source)) {
     event.preventDefault()
@@ -87,8 +117,14 @@ function activate(event: Event) {
     if (source.dataset.documentId && Number.isSafeInteger(page) && page >= 0) {
       const values = source.dataset.region?.split(',').map(Number)
       const region = values?.length === 4 ? { x: values[0], y: values[1], width: values[2], height: values[3] } : undefined
-      emit('open-source', { label: source.textContent || `p${page + 1}`, documentId: source.dataset.documentId, startPage: page, endPage: Number.isSafeInteger(end) && end >= page ? end : page,
-        ...(validEvidenceRegion(region) ? { region } : {}), ...(source.dataset.quote ? { quote: source.dataset.quote } : {}) })
+      const item: SourceRef = { label: source.textContent || `p${page + 1}`, documentId: source.dataset.documentId, startPage: page, endPage: Number.isSafeInteger(end) && end >= page ? end : page,
+        ...(validEvidenceRegion(region) ? { region } : {}), ...(source.dataset.quote ? { quote: source.dataset.quote } : {}) }
+      if (source.dataset.quotes) {
+        const quotes: string[] = JSON.parse(source.dataset.quotes)
+        choices.value = quotes.map(quote => ({ ...item, quote }))
+        sourceTitle.value = `第 ${page + 1} 页 · 选择要定位的原文`
+        sourcesVisible.value = true
+      } else emit('open-source', item)
     }
     return
   }
@@ -108,6 +144,10 @@ function onKeydown(event: KeyboardEvent) {
 <style scoped>
 :deep(img[data-asset-id]) { display: block; max-width: 100%; height: auto; margin: 1rem auto; border-radius: 5px; cursor: zoom-in; }
 :deep(img[data-asset-id]:focus-visible), :deep(.paper-source:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
+:deep(.web-reference) { display: inline-block; margin-inline: 2px; padding-inline: 4px; border-radius: 4px; background: var(--bg-question); color: var(--pine); font-size: .73em; font-weight: 600; line-height: 1.35; vertical-align: .25em; cursor: pointer; text-decoration: none; }
+:deep(.web-reference:hover), :deep(.web-reference:focus-visible) { outline: 1px solid var(--pine); }
+.quote-choice { display: block; width: 100%; padding: 12px; text-align: left; color: inherit; line-height: 1.6; overflow-wrap: anywhere; background: transparent; border: 0; border-bottom: 1px solid var(--border); cursor: pointer; }
+.quote-choice:hover { background: var(--bg-hover); }
 :deep(.paper-source) { display: inline-flex; align-items: center; padding: 0 5px; margin-inline: 2px; border: 1px solid var(--border-light); border-radius: 999px; background: var(--bg-elevated); color: var(--accent); cursor: pointer; font-size: .78em; font-weight: 600; line-height: 1.5; white-space: nowrap; text-decoration: none; font-variant-numeric: tabular-nums; transition: background 0.15s, border-color 0.15s; }
 :deep(.paper-source:hover) { border-color: var(--accent); background: var(--bg-base); }
 .paper-report :deep(p), .paper-report :deep(h1), .paper-report :deep(h2), .paper-report :deep(h3) { max-inline-size: 76ch; text-wrap: pretty; line-break: strict; }
