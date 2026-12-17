@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # PaperMind 一键安装脚本 — Linux / macOS
-# 用法：curl -fsSL https://raw.githubusercontent.com/OWNER/PaperMind/main/scripts/install.sh | bash
+# 用法：curl -fsSL https://raw.githubusercontent.com/Dregen-Yor/PaperMind/main/scripts/install.sh | bash
 set -euo pipefail
 
-REPO="OWNER/PaperMind"   # ← 替换为你的 GitHub 用户名/仓库名
+REPO="Dregen-Yor/PaperMind"
 APP="papermind"
 GH_API="https://api.github.com/repos/${REPO}/releases/latest"
 
@@ -107,40 +107,47 @@ main() {
 
   # 按扩展名匹配对应平台的文件
   case "$PLATFORM" in
-    linux)  EXT="AppImage" ;;
-    darwin) EXT="dmg"      ;;
+    linux)
+      if command -v apt-get >/dev/null; then
+        EXT="deb"
+      elif command -v dnf >/dev/null && [ "$ARCH_TAG" = x64 ]; then
+        EXT="rpm"
+      else
+        red "当前 Linux 安装包支持 apt（x64、ARM64）和 dnf（x64）"
+        exit 1
+      fi
+      ;;
+    darwin) EXT="dmg" ;;
   esac
 
-  DOWNLOAD_URL=$(printf '%s' "$RELEASE_JSON" \
-    | grep '"browser_download_url"' \
-    | grep "${TARGET}\.${EXT}" \
-    | sed 's/.*"browser_download_url": *"\([^"]*\)".*/\1/')
-
-  if [ -z "$DOWNLOAD_URL" ]; then
-    red "未找到适用于 ${TARGET} 的下载包（版本 ${VERSION}）"
-    red "请前往 https://github.com/${REPO}/releases 手动下载"
-    exit 1
-  fi
-
   FILENAME="${APP}-${VERSION}-${TARGET}.${EXT}"
+  DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${VERSION}/${FILENAME}"
+  [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { red "无效的版本号"; exit 1; }
+  TEMP_DIR=$(mktemp -d)
+  trap 'rm -f "$TEMP_DIR/$FILENAME" "$TEMP_DIR/checksums-sha256.txt"; rmdir "$TEMP_DIR"' EXIT
   bold "→ 下载 ${FILENAME}..."
-  curl -fSL --progress-bar "$DOWNLOAD_URL" -o "/tmp/${FILENAME}"
+  curl -fSL --progress-bar "$DOWNLOAD_URL" -o "$TEMP_DIR/$FILENAME"
+  curl -fsSL "${DOWNLOAD_URL%/*}/checksums-sha256.txt" -o "$TEMP_DIR/checksums-sha256.txt"
+  (
+    cd "$TEMP_DIR"
+    if [ "$PLATFORM" = linux ]; then
+      verify=(sha256sum -c -)
+    else
+      verify=(shasum -a 256 -c -)
+    fi
+    awk -v file="$FILENAME" '$2 == file { print $1 "  " file }' checksums-sha256.txt | "${verify[@]}"
+  )
 
-  # ── 平台安装 ───────────────────────────────────────────────────────────────────
   if [ "$PLATFORM" = "linux" ]; then
-    INSTALL_DIR="${HOME}/.local/bin"
-    chmod +x "/tmp/${FILENAME}"
-    install_linux_appimage "/tmp/${FILENAME}" "$INSTALL_DIR" "${XDG_DATA_HOME:-${HOME}/.local/share}"
-    rm "/tmp/${FILENAME}"
-
-    green "✓ 已安装至 ${INSTALL_DIR}/${APP}.AppImage"
-    echo "  运行：${INSTALL_DIR}/${APP}.AppImage"
-    echo "  或通过应用菜单搜索 PaperMind 启动"
-
+    if [ "$EXT" = deb ]; then
+      sudo apt-get install "$TEMP_DIR/$FILENAME"
+    else
+      sudo dnf install "$TEMP_DIR/$FILENAME"
+    fi
   elif [ "$PLATFORM" = "darwin" ]; then
     MOUNT_POINT="/Volumes/PaperMind"
     bold "→ 挂载 dmg..."
-    hdiutil attach "/tmp/${FILENAME}" -mountpoint "$MOUNT_POINT" -quiet -nobrowse
+    hdiutil attach "$TEMP_DIR/$FILENAME" -mountpoint "$MOUNT_POINT" -quiet -nobrowse
 
     bold "→ 安装到 /Applications..."
     # 删除旧版本（如存在）
@@ -148,7 +155,6 @@ main() {
     cp -R "${MOUNT_POINT}/PaperMind.app" "/Applications/"
 
     hdiutil detach "$MOUNT_POINT" -quiet
-    rm "/tmp/${FILENAME}"
 
     green "✓ PaperMind.app 已安装到 /Applications"
     echo ""

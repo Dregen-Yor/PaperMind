@@ -238,3 +238,37 @@ test('Windows Open With entries register and uninstall without replacing default
   assert.equal(script.split('Classes\\.${EXT}\\OpenWithProgids').length, 3)
   assert.doesNotMatch(script, /UserChoice|APP_ASSOCIATE/)
 })
+
+for (const [arch, manager, filename] of [
+  ['x86_64', 'apt-get', 'papermind-v0.1.0-linux-x64.deb'],
+  ['aarch64', 'apt-get', 'papermind-v0.1.0-linux-arm64.deb'],
+  ['x86_64', 'dnf', 'papermind-v0.1.0-linux-x64.rpm'],
+]) {
+  test(`Linux downloads and verifies ${filename} before invoking ${manager}`, linuxOnly, () => {
+    const root = mkdtempSync(join(tmpdir(), 'pm-package-'))
+    try {
+      const script = `
+        source "$1"
+        uname() { if [ "$1" = -s ]; then echo Linux; else echo "$ARCH_FIXTURE"; fi; }
+        command() { [ "$2" = "$MANAGER" ]; }
+        curl() {
+          case "$*" in
+            *releases/latest*) echo '{"tag_name":"v0.1.0"}' ;;
+            *checksums-sha256.txt*) shasum -a 256 "$TEMP_DIR/$EXPECTED" | sed "s|$TEMP_DIR/||" > "$TEMP_DIR/checksums-sha256.txt" ;;
+            *"$EXPECTED"*) echo fixture > "$TEMP_DIR/$EXPECTED" ;;
+            *) exit 1 ;;
+          esac
+        }
+        sha256sum() { shasum -a 256 "$@"; }
+        sudo() { test "$*" = "$MANAGER install $TEMP_DIR/$EXPECTED"; echo installed; }
+        main
+      `
+      const result = spawnSync('bash', ['-c', script, 'test', installer], {
+        encoding: 'utf8',
+        env: { ...process.env, TMPDIR: root, ARCH_FIXTURE: arch, MANAGER: manager, EXPECTED: filename },
+      })
+      assert.equal(result.status, 0, result.stderr)
+      assert.match(result.stdout, /installed/)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+}
