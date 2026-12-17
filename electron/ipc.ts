@@ -1,3 +1,4 @@
+import { inspectPdf } from './pdfInspect'
 import { createJevClient } from './jev'
 import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron'
 import { pathToFileURL } from 'node:url'
@@ -7,8 +8,8 @@ import { join } from 'path'
 import {
   kbApi, chatApi, highlightApi, settingsApi, indexApi, readPdfSource, requirePdfDocument,
   getDoclingRepository, getPaperAbstractRepository, getWebQaRepository, getWebSummaryRepository,
-  getDocumentSummaryRepository, getDocumentRepository, getDocumentFiles, getDocumentsRoot,
-  exportAll, clearAll, importAll,
+  getDocumentStructureRepository, getDocumentSummaryRepository, getDocumentRepository, getDocumentFiles, getDocumentsRoot,
+  exportAll, clearAll, dataCounts, importAll,
 } from './db'
 import { createDocumentImporter, safeDocumentError } from './documentImport'
 import { backupFileName } from '../src/utils/exportSanitize'
@@ -32,6 +33,16 @@ export function registerIpc() {
     }
     return client
   }
+  let pendingFiles = 0
+  let replacing = false
+  async function withFileTask<T>(work: () => Promise<T>) {
+    if (replacing) throw new Error('正在替换资料，请稍后重试')
+    pendingFiles++
+    try { return await work() } finally { pendingFiles-- }
+  }
+  function requireIdle() {
+    if (pendingFiles || replacing || webSummaryTaskRegistry.size) throw new Error('有任务正在进行，请稍后重试')
+  }
   const documentRepository = getDocumentRepository()
   const documents = createDocumentImporter({
     repository: documentRepository, files: getDocumentFiles(), root: getDocumentsRoot(),
@@ -49,6 +60,7 @@ export function registerIpc() {
   const paperAbstract = getPaperAbstractRepository()
   const webQa = getWebQaRepository()
   const webSummary = getWebSummaryRepository()
+  const documentStructure = getDocumentStructureRepository()
   const documentSummary = getDocumentSummaryRepository()
   // The document summary namespace is PDF-only; live webpages use prepareSummary.
   const summarySource = <T extends string>(kind: T, sourceId: string, mode: 'write' | 'read' = 'write') => {
@@ -56,18 +68,57 @@ export function registerIpc() {
     requirePdfDocument(sourceId, '摘要', mode)
     return sourceId
   }
+  async function inspectManagedPdf(id: string) {
+    const source = readPdfSource(id, '解析')
+    if (!source) throw new Error('无法读取 PDF')
+    const info = await inspectPdf(source.bytes, source.document.sourceName)
+    const current = documentRepository.get(id)
+    if (info.error || !current || current.type !== 'pdf' || current.sourceHash !== source.document.sourceHash) {
+      throw new Error('无法补全文档信息')
+    }
+    return { current, info }
+  }
   const handlers = {
     'document:list': () => documentRepository.list(),
     'document:get': (_e, id) => documentRepository.get(id),
-    'document:update': (_e, id, patch) => documentRepository.update(id, patch),
-    'document:selectAndImport': (_e, knowledgeBaseId) => documents.selectAndImport(knowledgeBaseId),
+    'document:update': (_e, id, patch, expected) => {
+      // Keep the check and write synchronous so a finishing inspection cannot interleave.
+      if (expected) {
+        const current = documentRepository.get(id)
+        for (const key of ['title', 'creators', 'tags', 'year'] as const) {
+          if (key in patch && (!current || JSON.stringify(current[key]) !== JSON.stringify(expected[key]))) {
+            throw new Error('文档信息已变化')
+          }
+        }
+      }
+      return documentRepository.update(id, patch)
+    },
+    'document:selectAndImport': (_e, knowledgeBaseId) => withFileTask(() => documents.selectAndImport(knowledgeBaseId)),
     'document:remove': (_e, id) => documents.remove(id),
     'document:sourceUrl': (_e, id) => documents.sourceUrl(id),
     'document:readPdfSource': (_e, id) => readPdfSource(id, '解析')?.bytes.toString('base64') ?? null,
+    'document:inspectMetadata': (_e, id) => withFileTask(async () => {
+      const { info } = await inspectManagedPdf(id)
+      return { title: info.title ?? '', creators: info.creators ?? [], year: info.year ?? 0, pageCount: info.pageCount ?? 0 }
+    }),
+    'document:fillPdfMetadata': (_e, id) => withFileTask(async () => {
+      const { current, info } = await inspectManagedPdf(id)
+      const patch: { title?: string; creators?: string[]; year?: number } = {}
+      if (info.title && (!current.title.trim() || current.title === current.sourceName
+        || current.title === current.sourceName.replace(/\.pdf$/i, ''))) patch.title = info.title
+      if (info.creators?.length && !current.creators.length) patch.creators = info.creators
+      if (info.year && !current.year) patch.year = info.year
+      return Object.keys(patch).length ? documentRepository.update(id, patch) : null
+    }),
     'document:resources': (_e, id) => documents.resources(id),
-    'document:repair': (_e, id) => documents.repair(id),
+    'document:repair': (_e, id) => withFileTask(() => documents.repair(id)),
     'document:openSource': (_e, id) => documents.openSource(id),
     'document:openExternalUrl': (_e, url) => documents.openExternalUrl(url),
+    'documentStructure:get': (_e, documentId) => documentStructure.get(requirePdfDocument(documentId, '解析', 'read')),
+    'documentStructure:put': (_e, analysis) => {
+      requirePdfDocument(analysis?.documentId, '解析')
+      documentStructure.put(analysis)
+    },
     'documentSummary:get': (_e, kind, sourceId, slot) => documentSummary.get(kind, summarySource(kind, sourceId, 'read'), slot),
     'documentSummary:save': (_e, record) => {
       summarySource(record?.kind, record?.sourceId)
@@ -141,6 +192,7 @@ export function registerIpc() {
       return native === undefined ? paperAbstract.save(report) : documentSummary.publish(report, native)
     },
     // knowledge bases
+    'kb:rename': (_e, id, name) => kbApi.rename(id, name),
     'kb:list': () => kbApi.list(),
     'kb:create': (_e, kb) => kbApi.create(kb),
     'kb:remove': (_e, id) => kbApi.remove(id),
@@ -184,12 +236,19 @@ export function registerIpc() {
       writeFileSync(filePath, JSON.stringify(exportAll({ includeApiKey: !!opts?.includeApiKey }), null, 2))
       return { canceled: false, filePath }
     },
+    'data:counts': () => dataCounts(),
     'data:clear': async () => {
-      clearAll()
-      webSummaryTaskRegistry.clear()
-      await clearPreviewData()
+      requireIdle()
+      replacing = true
+      try {
+        const compacted = clearAll()
+        webSummaryTaskRegistry.clear()
+        const previewCleared = await clearPreviewData().then(() => true, () => false)
+        return { compacted, previewCleared }
+      } finally { replacing = false }
     },
     'data:import': (_e, data) => {
+      requireIdle()
       importAll(data)
       webSummaryTaskRegistry.clear()
     },
@@ -217,4 +276,5 @@ export function registerIpc() {
       return (fn as (event: Electron.IpcMainInvokeEvent, ...args: unknown[]) => unknown)(event, ...args)
     })
   }
+  return (paths: string[], kb: string) => withFileTask(() => documents.importSelected(paths, kb))
 }

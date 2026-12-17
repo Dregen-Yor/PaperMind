@@ -113,6 +113,9 @@ describe('ChatPanel 失败卡（#2）', () => {
     expect(answers[0].get('.preparation-status').text()).toBe('正在准备论文索引…')
     expect(answers[1].find('.typing').exists()).toBe(false)
 
+    chatStore.runProgress.set(conversation.id, { label: '正在分析证据', started: Date.now() - 4000 })
+    await flushPromises()
+    expect(answers[0].get('.preparation-status').text()).toContain('正在分析证据 · 4 秒')
     conversation.messages[1].runStatus = 'cancelled'
     await flushPromises()
     expect(wrapper!.find('.typing').exists()).toBe(false)

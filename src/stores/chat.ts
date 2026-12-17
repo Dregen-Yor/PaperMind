@@ -8,9 +8,10 @@ import {
   type Sag2DecisionConfig,
 } from '../utils/sag2/decisionConfig'
 import { reasoningParams, type AnswerReasoning, type ReasoningMode } from '../utils/chatReasoning'
-import { createSystemOneDecision } from '../utils/sag2/systemOneDecision'
+import { createSystemOneDecision, createSystemOneHierarchicalDecision } from '../utils/sag2/systemOneDecision'
 import type { ChatTurn } from '../utils/queryRewrite'
 import { createSag2Store } from '../utils/sag2/store'
+import { isCurrentSag2Index } from '../utils/sag2/index'
 import { defineStore } from 'pinia'
 import { useChatDraftStore } from './chatDrafts'
 import { ref, computed } from 'vue'
@@ -149,6 +150,12 @@ export const DEFAULT_PROFILE: LLMProfile = {
   systemPrompt: '你是一个专业的学术论文阅读助手，帮助用户理解和分析论文内容。',
 }
 
+// The untouched editor template is never a saved service.
+export function isFactoryProfile(profile: LLMProfile) {
+  return Object.keys(profile).length === Object.keys(DEFAULT_PROFILE).length
+    && Object.entries(DEFAULT_PROFILE).every(([key, value]) => profile[key as keyof LLMProfile] === value)
+}
+
 /**
  * 合法化输出上限：缺失、非数字、`≤0` 一律视为「不限制」，小数向下取整。
  * 备份导入（`data:import`）进来的 settings 不受设置页滑块约束，发送前仍需过一遍，
@@ -264,6 +271,12 @@ export const useChatStore = defineStore('chat', () => {
   const paperAbstractStates = ref<Record<string, PaperAbstractState>>({})
   const paperAbstractJobs = new Map<string, Promise<PaperAbstractReport>>()
   const paperAbstractControllers = new Map<string, AbortController>()
+  const runProgress = ref(new Map<string, { label: string; started: number }>())
+  function reportStage(run: ActiveChatRun, label: string) {
+    if (activeChatRuns.get(run.conversationId) !== run) return
+    const stage = runProgress.value.get(run.conversationId)
+    if (stage) stage.label = label
+  }
   const activeChatRuns = new Map<string, ActiveChatRun>()
   const startingChatRuns = new Set<string>()
   const titlingConversations = new Set<string>()
@@ -275,7 +288,7 @@ export const useChatStore = defineStore('chat', () => {
   // Electron IPC uses structured clone and cannot serialize Vue reactive proxies.
   // Copy the array and every profile into plain objects before crossing the bridge.
   async function persistProfiles() {
-    const plainProfiles = profiles.value.map(snapshotLlmProfile)
+    const plainProfiles = profiles.value.filter(profile => !isFactoryProfile(profile)).map(snapshotLlmProfile)
     await window.db.settings.set('llm_profiles', plainProfiles)
   }
 
@@ -321,10 +334,15 @@ export const useChatStore = defineStore('chat', () => {
     // 避免每次启动都无条件写一遍 settings。
     const tokensMigrated = (await window.db.settings.get(MAX_TOKENS_MIGRATED_KEY)) === true
     const normalizeTokens = tokensMigrated ? normalizeMaxTokens : migrateMaxTokens
+    const savedChatId = await window.db.settings.get('llm_profile_chat')
     const savedProfiles = await window.db.settings.get('llm_profiles')
-    if (savedProfiles && Array.isArray(savedProfiles) && savedProfiles.length > 0) {
-      profiles.value = savedProfiles
-      if (profiles.value.some(p => p.maxTokens !== normalizeTokens(p.maxTokens))) {
+    if (Array.isArray(savedProfiles)) {
+      profiles.value = savedProfiles.length ? savedProfiles : [{ ...DEFAULT_PROFILE }]
+      // Preserve an implicit unconfigured selection before filtering out the factory entry.
+      if (!savedChatId && savedProfiles.length > 1 && isFactoryProfile(savedProfiles[0])) {
+        await window.db.settings.set('llm_profile_chat', DEFAULT_PROFILE.id)
+      }
+      if (savedProfiles.some(isFactoryProfile) || profiles.value.some(p => p.maxTokens !== normalizeTokens(p.maxTokens))) {
         profiles.value = profiles.value.map(p => ({ ...p, maxTokens: normalizeTokens(p.maxTokens) }))
         await persistProfiles()
       }
@@ -340,7 +358,7 @@ export const useChatStore = defineStore('chat', () => {
           maxTokens: normalizeTokens(oldConfig.maxTokens),
         }]
       }
-      // 无论是迁移还是全新安装，都将当前 profiles 写入磁盘，确保下次启动可恢复
+      // 空数组表示尚未配置服务，防止下次启动时重新启用旧 llm_config。
       await persistProfiles()
     }
     // 标记必须在配置落盘之后写：中途失败时下次启动仍会重跑迁移，不会漏掉用户
@@ -348,10 +366,12 @@ export const useChatStore = defineStore('chat', () => {
 
     const savedReasoning = await window.db.settings.get('chat_reasoning_mode')
     if (savedReasoning === 'fast' || savedReasoning === 'deep' || savedReasoning === 'auto') reasoningMode.value = savedReasoning
-    const savedChatId = await window.db.settings.get('llm_profile_chat')
     if (savedChatId && profiles.value.some(p => p.id === savedChatId)) {
       chatProfileId.value = savedChatId
     } else {
+      if (savedChatId === DEFAULT_PROFILE.id && !profiles.value.some(p => p.id === DEFAULT_PROFILE.id)) {
+        profiles.value.unshift({ ...DEFAULT_PROFILE })
+      }
       chatProfileId.value = profiles.value[0].id
     }
 
@@ -362,7 +382,13 @@ export const useChatStore = defineStore('chat', () => {
     for (const id of ids) {
       try {
         const record = await window.db.index.get(id)
-        if (record && JSON.parse(record.indexJson).version === 'sag2-v1') currentIds.push(id)
+        if (record && isCurrentSag2Index(record.indexJson)) {
+          const pages = JSON.parse(record.pagesJson)
+          if (Array.isArray(pages)) {
+            currentIds.push(id)
+            useDocumentStore().pageCounts.set(id, pages.length)
+          }
+        }
       } catch { /* Legacy or damaged indexes are rebuilt on first use. */ }
     }
     indexedPapers.value = new Set(currentIds)
@@ -459,8 +485,11 @@ export const useChatStore = defineStore('chat', () => {
 
   /** 接受配置快照，避免对话过程中切换模型影响已发起的请求。 */
   function resolveLlmProfile(target?: string | LLMProfile): LLMProfile {
-    if (target && typeof target !== 'string') return target
-    return (target ? profiles.value.find(p => p.id === target) : undefined) ?? chatProfile.value
+    const profile = typeof target === 'object' ? target : profiles.value.find(p => p.id === (target ?? chatProfileId.value))
+    if (!profile) throw new Error('请先配置对话模型')
+    const error = llmProfileError(profile)
+    if (error) throw new Error(error)
+    return profile
   }
 
   /**
@@ -690,7 +719,8 @@ export const useChatStore = defineStore('chat', () => {
 
   // ---------- Conversation CRUD ----------
 
-  async function newConversation(title: string, documentIds: string[]): Promise<Conversation> {
+  async function newConversation(title: string, selection: string[]): Promise<Conversation> {
+    const documentIds = [...selection]
     await Promise.all(documentIds.map(requirePdfDocument))
     const conv: Conversation = { id: crypto.randomUUID(), title, documentIds, messages: [], createdAt: Date.now() }
     await window.db.chat.createConversation({ id: conv.id, title, documentIds, createdAt: conv.createdAt })
@@ -801,6 +831,7 @@ export const useChatStore = defineStore('chat', () => {
         throw error
       }
     }
+    runProgress.value.set(conversationId, { label: '正在准备回答', started: Date.now() })
     return run
   }
 
@@ -835,23 +866,34 @@ export const useChatStore = defineStore('chat', () => {
     await removeConversation(id)
   }
 
-  async function syncDocumentIds(convId: string, documentIds: string[]) {
-    await Promise.all(documentIds.map(requirePdfDocument))
-    const conv = conversations.value.find(c => c.id === convId)
-    if (!conv) return
-    conv.documentIds = [...documentIds]
-    await window.db.chat.updateConversation(convId, { documentIds })
+  const scopeWrites = new Map<string, Promise<void>>()
+  async function syncDocumentIds(convId: string, selected: string[]) {
+    const documentIds = [...selected]
+    const prior = scopeWrites.get(convId)
+    const write = (async () => {
+      // A rejected write belongs to its caller and must not poison later selections.
+      if (prior) await prior.catch(() => {})
+      await Promise.all(documentIds.map(requirePdfDocument))
+      const conv = conversations.value.find(c => c.id === convId)
+      if (!conv) return
+      await window.db.chat.updateConversation(convId, { documentIds })
+      conv.documentIds = documentIds
+    })()
+    scopeWrites.set(convId, write)
+    try { await write } finally {
+      if (scopeWrites.get(convId) === write) scopeWrites.delete(convId)
+    }
   }
 
   async function autoTitleConversation(convId: string, profile = snapshotLlmProfile(chatProfile.value)): Promise<void> {
-    // 返回问答页时会尝试补全标题，不能抢在首轮回答或其标题请求前改用新模型。
+    // 仅本次首轮成功后生成标题，不回放历史或失败消息。
     if (startingChatRuns.has(convId) || activeChatRuns.has(convId) || titlingConversations.has(convId)) return
     const conversation = conversations.value.find(c => c.id === convId)
     if (!conversation || !isUntitledConversation(conversation.title)) return
 
     const firstUserMessage = conversation.messages.find(message => message.role === 'user')
     const firstAssistantMessage = conversation.messages.find(message => message.role === 'assistant')
-    if (!firstUserMessage || !firstAssistantMessage) return
+    if (!firstUserMessage || firstAssistantMessage?.runStatus !== 'completed' || conversation.messages.length !== 2) return
 
     titlingConversations.add(convId)
     try {
@@ -864,7 +906,7 @@ export const useChatStore = defineStore('chat', () => {
           role: 'user',
           content: `用户提问：${firstUserMessage.content.slice(0, 800)}\n\n助手回答：${compactSourceLinks(firstAssistantMessage.content).slice(0, 1200)}`,
         },
-      ], profile))
+      ], profile).catch(() => '')) || normalizeConversationTitle(firstUserMessage.content)
       const latestConversation = conversations.value.find(c => c.id === convId)
       if (!generatedTitle || !latestConversation || !isUntitledConversation(latestConversation.title)) return
 
@@ -965,7 +1007,7 @@ export const useChatStore = defineStore('chat', () => {
 
   // ---------- Send Message (RAG 3-call pipeline) ----------
 
-  async function collectIndexedPapers(scope: { documentIds: readonly string[] }, signal?: AbortSignal): Promise<{ papers: IndexedPaper[]; documentIds: string[] }> {
+  async function collectIndexedPapers(scope: { documentIds: readonly string[] }, signal?: AbortSignal, onPaper?: (label: string) => void): Promise<{ papers: IndexedPaper[]; documentIds: string[] }> {
     const documentIds = [...scope.documentIds]
     const validation = Promise.all(documentIds.map(requirePdfDocument))
     if (signal) await awaitOrCancel(validation, signal)
@@ -977,12 +1019,15 @@ export const useChatStore = defineStore('chat', () => {
     const records = documents.pdfDocuments
     for (const documentId of documentIds) {
       signal && throwIfCancelled(signal)
+      const name = records.find(p => p.id === documentId)?.title
+      onPaper?.(`正在准备论文索引 ${papers.length + 1}/${documentIds.length} · ${name || '未命名论文'}`)
       indexingPapers.value.add(documentId)
       try {
         const { index, pages } = signal
-          ? await awaitOrCancel(sag2Store.load(documentId), signal)
+          ? await awaitOrCancel(sag2Store.load(documentId, false, signal), signal)
           : await sag2Store.load(documentId)
         indexedPapers.value.add(documentId)
+        documents.pageCounts.set(documentId, pages.length)
         papers.push({
           documentId,
           sag2: index,
@@ -1022,6 +1067,7 @@ export const useChatStore = defineStore('chat', () => {
   ) {
     const signal = run.controller.signal
     throwIfCancelled(signal)
+    reportStage(run, '正在生成回答')
     run.assistant.streaming = true
     await queueRunPatch(run, { runStatus: 'streaming' })
     let raw = ''
@@ -1048,16 +1094,25 @@ export const useChatStore = defineStore('chat', () => {
     const { config, status } = run.sag2Decision
     if (needsPaperRetrieval && status === 'invalid') throw new Error('JEV 决策配置损坏，请在论文检索设置中重新保存。')
     if (needsPaperRetrieval && status === 'missing-key') throw new Error('请在论文检索设置中填写 JEV API Key。')
-    const systemOne = needsPaperRetrieval && config.mode === 'jev' ? createSystemOneDecision(config, { signal }) : undefined
+    const systemOne = needsPaperRetrieval && config.mode === 'jev' ? createSystemOneDecision(config, {
+      signal, onDecision: () => reportStage(run, '正在分析证据'),
+    }) : undefined
+    const hierarchicalDecision = needsPaperRetrieval && config.mode === 'jev' ? createSystemOneHierarchicalDecision(config, {
+      signal, onDecision: () => reportStage(run, '正在分析证据'),
+    }) : undefined
     if (!needsPaperRetrieval) await awaitOrCancel(Promise.all(run.documentIds.map(requirePdfDocument)), signal)
-    const papers = needsPaperRetrieval ? (await collectIndexedPapers(run, signal)).papers : []
+    const papers = needsPaperRetrieval ? (await collectIndexedPapers(run, signal, label => reportStage(run, label))).papers : []
+    if (needsPaperRetrieval) reportStage(run, '正在检索论文')
     const retrieval = await awaitOrCancel(retrieveRagContext(
       papers,
       query,
       history,
-      prompt => callLLM([{ role: 'user', content: prompt }], run.profile, signal),
+      prompt => {
+        reportStage(run, '正在分析证据')
+        return callLLM([{ role: 'user', content: prompt }], run.profile, signal)
+      },
       { externalContext: context, retrievalMode: 'sag2', maxContextChars: retrievalContextChars.value },
-      { systemOne },
+      { systemOne, hierarchicalDecision },
     ), signal)
     return { retrieval, papers }
   }
@@ -1103,7 +1158,10 @@ export const useChatStore = defineStore('chat', () => {
     } finally {
       if (run.flushTimer) clearTimeout(run.flushTimer)
       run.assistant.streaming = false
-      if (activeChatRuns.get(run.conversationId)?.id === run.id) activeChatRuns.delete(run.conversationId)
+      if (activeChatRuns.get(run.conversationId)?.id === run.id) {
+        activeChatRuns.delete(run.conversationId)
+        runProgress.value.delete(run.conversationId)
+      }
     }
   }
 
@@ -1113,12 +1171,14 @@ export const useChatStore = defineStore('chat', () => {
     if (activeChatRuns.has(convId) || startingChatRuns.has(convId)) throw new Error('这段对话正在生成回答，请先停止当前任务')
     if (isLegacyAbstractContext(context)) throw new Error(LEGACY_ABSTRACT_NOTICE)
 
-    const profile = snapshotLlmProfile(chatProfile.value)
-    const documentIds = [...conv.documentIds]
+    const profile = snapshotLlmProfile(resolveLlmProfile())
+    const pendingScope = scopeWrites.get(convId)
     const history = conv.messages.slice()
     let answer: string
     startingChatRuns.add(convId)
     try {
+      if (pendingScope) await pendingScope
+      const documentIds = [...conv.documentIds]
       await Promise.all(documentIds.map(requirePdfDocument))
       const saved = await addMessage(convId, 'user', userMessage, undefined, context ? { context } : undefined)
       if (!saved) throw new Error('无法保存提问')
@@ -1126,7 +1186,7 @@ export const useChatStore = defineStore('chat', () => {
       const run = await beginChatRun(convId, documentIds, profile, context)
       answer = await settleChatRun(run, () => generateReply(run, saved, history))
     } finally { startingChatRuns.delete(convId) }
-    if (conv.messages.at(-1)?.runStatus === 'completed') void autoTitleConversation(convId, profile)
+    if (!history.length && conv.messages.at(-1)?.runStatus === 'completed') void autoTitleConversation(convId, profile)
     return answer
   }
 
@@ -1142,7 +1202,7 @@ export const useChatStore = defineStore('chat', () => {
     if (activeChatRuns.has(convId) || startingChatRuns.has(convId)) throw new Error('这段对话正在生成回答，请先停止当前任务')
 
     const documentIds = replayDocumentIds(question, target, conv.documentIds.length > 0)
-    const profile = snapshotLlmProfile(chatProfile.value)
+    const profile = snapshotLlmProfile(resolveLlmProfile())
     const history = conv.messages.slice(0, questionIndex)
     startingChatRuns.add(convId)
     try {
@@ -1202,8 +1262,11 @@ export const useChatStore = defineStore('chat', () => {
   return {
     retrievalContextChars, setRetrievalContextChars, rebuildAllIndexes,
     conversations, profiles, chatProfileId, chatProfile,
+    profileError: computed(() => llmProfileError(chatProfile.value)),
     sag2DecisionConfig, sag2DecisionStatus, setSag2DecisionConfig,
-    loaded, indexingPapers, indexedPapers, abstractProgress, paperAbstractStates,
+    hasPendingWork: () => !!(activeChatRuns.size || startingChatRuns.size || titlingConversations.size
+      || scopeWrites.size || paperAbstractJobs.size || indexingPapers.value.size),
+    loaded, runProgress, indexingPapers, indexedPapers, abstractProgress, paperAbstractStates,
     init,
     addProfile, updateProfile, removeProfile, probeLlmProvider,
     selectChatModel, setChatProfileId, reasoningMode, setReasoningMode,

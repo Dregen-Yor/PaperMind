@@ -1,3 +1,4 @@
+import { inspectPdf } from './pdfInspect'
 import fs from 'fs'
 import { randomUUID } from 'crypto'
 import { dirname, extname } from 'path'
@@ -18,6 +19,7 @@ const messages: Record<DocumentErrorCode, string> = {
   UNSUPPORTED_FORMAT: '不支持此文档格式；旧版 .doc 请先转换为 .docx 或 PDF',
   INVALID_SIGNATURE: '文件内容与文档格式不匹配',
   CORRUPT_DOCUMENT: '文档内容无效或与原始文件不匹配',
+  PDF_EMPTY: 'PDF 没有可读取的页面',
   PDF_PASSWORD_PROTECTED: '该 PDF 受密码保护，当前不支持直接打开加密 PDF。',
   RESOURCE_MISSING: '文档资源缺失',
   ACCESS_DENIED: '无法访问文档',
@@ -130,7 +132,9 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
         validateBytes(bytes, type, limit)
         // Refuse an unsafe package before any row or managed file exists.
         if (type === 'docx') await preflightDocx(bytes)
-        // Keep the lookup and publication synchronous after DOCX preflight.
+        const inspection = type === 'pdf' ? await inspectPdf(bytes, safeDocumentName(path)) : undefined
+        if (inspection?.error) throw new BoundaryError(inspection.error)
+        // Keep lookup and publication synchronous after preflight.
         const hash = sourceHash(bytes)
         const matches = repository.listBySource(knowledgeBaseId, type, hash, bytes.length)
         if (matches.length) {
@@ -141,7 +145,7 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
           if (missing) return repairSource(missing, bytes, markdownSource?.verify)
           const document = matches[0]
           readVerifiedSource(documentSourcePath(root, document), document)
-          return { success: true, outcome: 'existing', document }
+          return { success: true, outcome: 'existing', document, sourceName: safeDocumentName(path) }
         }
         const id = deps.generateId?.() ?? randomUUID()
         if (typeof id !== 'string') throw new BoundaryError('ACCESS_DENIED')
@@ -150,8 +154,8 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
         if (fileStat(dirname(target))) throw new BoundaryError('ACCESS_DENIED')
         const sourceName = safeDocumentName(path)
         const now = Date.now()
-        const document = { id, knowledgeBaseId, type, title: sourceName.replace(/\.[^.]+$/, ''), creators: [],
-          description: '', year: 0, tags: [], status: 'unread' as const, sourceName, sourceHash: hash,
+        const document = { id, knowledgeBaseId, type, title: inspection?.title || sourceName.replace(/\.[^.]+$/, ''), creators: inspection?.creators ?? [],
+          description: '', year: inspection?.year ?? 0, tags: [], status: 'unread' as const, sourceName, sourceHash: hash,
           sourceSize: bytes.length, addedAt: now, updatedAt: now }
         const inspected = markdownSource ? inspectMarkdownSource(markdownSource) : undefined
         const resources = (inspected?.resources ?? []).map(resource => ({ ...resource, documentId: id,
@@ -173,7 +177,7 @@ export function createDocumentImporter(deps: DocumentImporterDependencies) {
           }
           markdownSource?.verify()
         })
-        return { success: true, outcome: 'created', document, ...(inspected?.warnings.length ? { warnings: inspected.warnings } : {}) }
+        return { success: true, outcome: 'created', document, ...(inspection?.pageCount ? { pageCount: inspection.pageCount } : {}), ...(inspected?.warnings.length ? { warnings: inspected.warnings } : {}) }
       } catch (error) { return failure(path, error) }
     }
   }

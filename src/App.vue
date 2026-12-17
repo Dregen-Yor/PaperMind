@@ -50,14 +50,17 @@
         </transition>
       </router-view>
     </main>
+    <DeletionNotices v-if="route.path !== '/library'" />
     <SettingsWindow v-if="settingsOpen" />
   </div>
 </template>
 
 <script setup lang="ts">
 import { settingsOpen, openSettings } from './composables/useSettingsWindow'
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import DeletionNotices from './components/DeletionNotices.vue'
+import { useLibraryWorkspaceStore } from './stores/libraryWorkspace'
 import SettingsWindow from './components/SettingsWindow.vue'
 import UiIcon from './components/UiIcon.vue'
 import { useDocumentStore } from './stores/document'
@@ -74,7 +77,20 @@ function openPaper(id: string) {
   void router.push('/library/' + encodeURIComponent(id))
 }
 
+const workspace = useLibraryWorkspaceStore()
+const removeGuard = router.beforeEach(to => {
+  const id = to.params.documentId
+  if (typeof id === 'string') return workspace.prepareOpen(id)
+})
+onUnmounted(removeGuard)
+let stopListening: (() => void) | undefined
+onUnmounted(() => stopListening?.())
 onMounted(async () => {
+  stopListening = window.onDocumentOpened?.(async id => {
+    if (!workspace.prepareOpen(id)) return
+    await documentStore.init()
+    if (await documentStore.reconcileDocument(id)) openPaper(id)
+  })
   await Promise.all([documentStore.init(), chatStore.init()])
 })
 
@@ -131,6 +147,11 @@ const navItems = [
 }
 .main-content { flex: 1; min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
 
+@media (max-height: 450px) and (min-width: 581px) {
+  .sidebar { overflow-y: auto; padding-block: 8px; }
+  .sidebar-logo { margin-bottom: 4px; }
+  .sidebar-logo, .nav-item { flex-shrink: 0; }
+}
 @media (max-width: 580px) {
   .app-shell { flex-direction: column; }
   .sidebar, .sidebar-nav, .sidebar-bottom { flex-direction: row; gap: 6px; }

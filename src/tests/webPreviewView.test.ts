@@ -178,7 +178,8 @@ describe('live web preview page', () => {
   it('passes the selected reasoning mode and resolves a clicked citation against the saved question', async () => {
     const { view, input, model } = await openConversation()
     model.mockResolvedValueOnce({ content: '结论[W1]。', truncated: false })
-    await view.get('select[aria-label="推理强度"]').setValue('deep')
+    await view.get('button[aria-label="推理强度"]').trigger('click')
+    await view.get('[data-mode="deep"]').trigger('click')
     await input.setValue('为什么？')
     await view.get('[data-action="send-question"]').trigger('click')
     await flushPromises()
@@ -759,6 +760,17 @@ describe('live web preview page', () => {
     expect(preview.open).toHaveBeenCalledWith(page.entryUrl, expect.any(Object))
     expect(window.db.webQa.listSessions).toHaveBeenCalledWith(page.id)
   })
+  it('retries a transient navigation once and hides IPC internals', async () => {
+    const history = useWebPageHistory(preview, window.db.webQa, {} as any)
+    history.selectedPage.value = page
+    vi.mocked(preview.readCurrentSource).mockRejectedValue(new Error(
+      "Error invoking remote method 'preview:readCurrentSource': Error: 网页已变化，请重试",
+    ))
+    await history.compareCurrent(page, { finalUrl: page.lastFinalUrl, navigationGeneration: 1 })
+    expect(history.comparisonError.value).toBe('网页已变化，请重试')
+    expect(preview.readCurrentSource).toHaveBeenCalledTimes(2)
+  })
+
   it('discards a comparison resolving after a same-URL navigation', async () => {
     const qa = { sessions: { value: [] }, detachNavigation: vi.fn() } as any
     const history = useWebPageHistory(preview, window.db.webQa, qa)
@@ -914,4 +926,28 @@ describe('live web preview page', () => {
       expect(view.get('.abstract-document').text()).toContain(modelError)
     } finally { db.close() }
   })
+})
+
+it('replaces URL placeholders with a live title for the selected navigation only', async () => {
+  const qa = { sessions: { value: [] }, selectPage: vi.fn(), refresh: vi.fn(async () => {}) } as any
+  const history = useWebPageHistory(preview, window.db.webQa, qa)
+  history.selectedPage.value = { ...page, title: page.entryUrl }
+  const source = { sourceTitle: '实际标题', sourceHash: 'a'.repeat(64), sourceReadAt: 1 }
+  history.currentSource.value = { ...source, sourceUrl: 'https://other.org/' }
+  await flushPromises()
+  expect(window.db.webQa.upsertPage).not.toHaveBeenCalled()
+  history.currentSource.value = { ...source, sourceUrl: page.lastFinalUrl }
+  await flushPromises()
+  expect(history.selectedPage.value.title).toBe('实际标题')
+  expect(window.db.webQa.upsertPage).toHaveBeenCalledWith(expect.objectContaining({ openedAt: page.lastOpenedAt }))
+})
+
+it('hides Electron exception details on address submission', async () => {
+  const view = await mountView()
+  vi.mocked(preview.open).mockRejectedValueOnce(new Error("Error invoking remote method 'preview:open': Error: net::ERR_NAME_NOT_RESOLVED"))
+  await view.get('[aria-label="网页地址"]').setValue('example.org')
+  await view.get('[aria-label="网页地址"]').trigger('keydown.enter')
+  await flushPromises()
+  expect(view.text()).toContain('无法解析域名')
+  expect(view.text()).not.toContain('remote method')
 })

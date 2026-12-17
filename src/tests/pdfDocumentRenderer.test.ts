@@ -80,6 +80,7 @@ describe('PDF document adapter', () => {
     expect(scroll.element.scrollTop).toBe(1046)
     await scroll.trigger('scroll')
     await wrapper.get('[data-action="outline"]').trigger('click')
+    await flushPromises()
     expect(wrapper.get('nav').text()).toContain('目录加载失败')
     await wrapper.get('[data-action="search"]').trigger('click')
     await wrapper.get('input[type="search"]').setValue('score')
@@ -170,4 +171,29 @@ describe('PDF document adapter', () => {
     expect(wrapper.findAll('.pdf-page')).toHaveLength(0)
     expect(await adapter.search('score')).toEqual([])
   })
+})
+
+it('returns distinct offsets for repeated hits on one page', async () => {
+  const hits = await (await open()).search('e')
+  const first = hits.filter(hit => hit.location.position.mode === 'page' && hit.location.position.page === 1)
+  expect(first.map(hit => hit.location.searchOffset)).toEqual([1, 6, 13, 21])
+  expect(new Set(first.map(hit => hit.id)).size).toBe(4)
+})
+
+it('derives numbered headings without treating body text as an outline', async () => {
+  const doc = pdf()
+  getDocument.mockReturnValue({ promise: Promise.resolve({
+    ...doc, numPages: 1, getOutline: async () => null,
+    getPage: async () => ({ ...await doc.getPage(1), getTextContent: async () => ({
+      items: [{ str: '1 Introduction', height: 15 }, { str: '1.1 Prior work', height: 13 },
+        { str: '2.1', height: 11, transform: [1, 0, 0, 1, 20, 500], width: 16 },
+        { str: 'ScreenSpot', height: 11, transform: [1, 0, 0, 1, 42, 500], width: 68 },
+        { str: '3实验结果', height: 11 },
+        ...Array(8).fill({ str: '2 instances were used', height: 10 })],
+    }) }),
+  }), destroy })
+  expect(await (await open()).outline()).toMatchObject([
+    { title: '1 Introduction', level: 1 }, { title: '1.1 Prior work', level: 2 },
+    { title: '2.1 ScreenSpot', level: 2 }, { title: '3实验结果', level: 1 },
+  ])
 })

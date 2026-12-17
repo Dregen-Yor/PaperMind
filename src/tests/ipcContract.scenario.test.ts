@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { pdfFixture } from './pdfFixture'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs'
 import { join } from 'path'
@@ -88,7 +89,7 @@ describe('same backup import task before and after IPC boundary changes', () => 
 
     const unknown = { sender: {}, senderFrame: { url: 'https://evil.test' } }
     const subframe = { sender: trustedSender, senderFrame: { url: 'https://evil.test/frame' } }
-    for (const channel of ['preview:readCurrentSource', 'preview:locateCitation', 'preview:prepareSummary', 'webQa:listPages', 'webSummary:listByPage']) {
+    for (const channel of ['data:counts', 'data:clear', 'preview:readCurrentSource', 'preview:locateCitation', 'preview:prepareSummary', 'webQa:listPages', 'webSummary:listByPage']) {
       const handler = appPath.handlers.get(channel)!
       expect(() => handler(unknown, { pageId: 'page-1', entryUrl: 'https://example.org' }), channel).toThrow('拒绝')
       expect(() => handler(subframe, { pageId: 'page-1', entryUrl: 'https://example.org' }), channel).toThrow('拒绝')
@@ -279,7 +280,12 @@ describe('same backup import task before and after IPC boundary changes', () => 
   it('clears persistent webpage resources and site storage with application data without touching other sessions', async () => {
     appPath.browserData.set('persist:papermind-preview', { cache: ['article.css'], storage: ['site-cookie'], codeCache: ['article.js'] })
     appPath.browserData.set('unrelated', { cache: ['keep.css'], storage: ['keep-cookie'], codeCache: ['keep.js'] })
-    await appPath.handlers.get('data:clear')!(trustedEvent)
+    const counts = appPath.handlers.get('data:counts')!
+    expect(counts(trustedEvent)).toMatchObject({ knowledgeBases: expect.any(Number), documents: expect.any(Number) })
+    expect(await appPath.handlers.get('data:clear')!(trustedEvent)).toEqual({ compacted: true, previewCleared: true })
+    expect(counts(trustedEvent)).toEqual({ knowledgeBases: 1, documents: 0, conversations: 0, highlights: 0, webPages: 0, summaries: 0 })
+    const check = new Database(join(appPath.userData, 'papermind.db'), { readonly: true })
+    try { expect(check.pragma('freelist_count', { simple: true })).toBe(0) } finally { check.close() }
     expect(appPath.browserData.get('persist:papermind-preview')).toEqual({ cache: [], storage: [], codeCache: [] })
     expect(appPath.browserData.get('unrelated')).toEqual({ cache: ['keep.css'], storage: ['keep-cookie'], codeCache: ['keep.js'] })
     expect(getWebQaRepository().listPages()).toEqual([])
@@ -363,7 +369,7 @@ describe('native document IPC boundary', () => {
     initDb()
     registerIpc()
     const selected = join(taskRoot, 'native.pdf')
-    writeFileSync(selected, '%PDF-1.7\nnative source')
+    writeFileSync(selected, pdfFixture('native', 1, '/Title (Original) /Author (Author) /CreationDate (D:20210101)'))
     appPath.selected = [selected]
     const invoke = (channel: string, ...args: unknown[]) => appPath.handlers.get(channel)!(trustedEvent, ...args)
     const results = await invoke('document:selectAndImport', 'default') as import('../types/document').DocumentImportResult[]
@@ -382,6 +388,15 @@ describe('native document IPC boundary', () => {
     }
     expect(await invoke('document:get', document.id)).toMatchObject({ title: 'Updated', status: 'done', sourceHash: document.sourceHash })
     expect(await invoke('document:sourceUrl', document.id)).toBe(`papermind-document://${document.id}/source`)
+    await invoke('document:update', document.id, { creators: [], year: 0 })
+    expect(await invoke('document:inspectMetadata', document.id)).toEqual({ title: 'Original', creators: ['Author'], year: 2021, pageCount: 1 })
+    expect(await invoke('document:get', document.id)).toMatchObject({ title: 'Updated', creators: [], year: 0 })
+    expect(await invoke('document:fillPdfMetadata', document.id)).toMatchObject({ title: 'Updated', creators: ['Author'], year: 2021 })
+    await invoke('document:update', document.id, { title: 'native', creators: ['Manual'], year: 1999 })
+    expect(await invoke('document:fillPdfMetadata', document.id)).toMatchObject({ title: 'Original', creators: ['Manual'], year: 1999 })
+    await expect(Promise.resolve().then(() => invoke('document:update', document.id,
+      { title: 'Stale' }, { title: 'native' }))).rejects.toThrow()
+    expect(await invoke('document:get', document.id)).toMatchObject({ title: 'Original' })
     await invoke('document:openSource', document.id)
     expect(appPath.openPath).toHaveBeenCalledWith(expect.stringMatching(/source\.pdf$/))
     await invoke('document:openExternalUrl', 'https://EXAMPLE.org:443/a')
@@ -404,6 +419,18 @@ describe('native document IPC boundary', () => {
 
 describe('PDF-only intelligence boundary', () => {
   const invoke = (channel: string, ...args: unknown[]) => Promise.resolve().then(() => appPath.handlers.get(channel)!(trustedEvent, ...args))
+  it('renames a knowledge base without changing its ID and rejects invalid or duplicate names', async () => {
+    initDb()
+    registerIpc()
+    clearAll()
+    const kb = { id: 'rename', name: 'A', color: '', description: '', createdAt: 1 }
+    await invoke('kb:create', kb)
+    await expect(invoke('kb:rename', kb.id, '  Docs  ')).resolves.toEqual({ ...kb, name: 'Docs' })
+    await expect(invoke('kb:rename', 'default', 'ＤＯＣＳ')).rejects.toThrow('同名')
+    await expect(invoke('kb:rename', kb.id, '  ')).rejects.toThrow('名称')
+    await expect(invoke('kb:rename', 'missing', 'B')).rejects.toThrow('不存在')
+  })
+
   function seed(type: 'pdf' | 'docx' | 'markdown', id = `gate-${type}`) {
     getDocumentRepository().create({ id, knowledgeBaseId: 'default', type, title: id, creators: [], description: '', year: 0, tags: [],
       status: 'unread', sourceName: `${id}.${type}`, sourceHash: 'a'.repeat(64), sourceSize: 1, addedAt: 1, updatedAt: 1 })
@@ -431,12 +458,13 @@ describe('PDF-only intelligence boundary', () => {
       ['highlight:listByDocument', id], ['highlight:create', highlight(id)],
     ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow('仅 PDF 支持高亮')
     for (const [channel, ...args] of [
-      ['document:readPdfSource', id],
+      ['document:readPdfSource', id], ['document:fillPdfMetadata', id], ['document:inspectMetadata', id],
+      ['documentStructure:get', id], ['documentStructure:put', { documentId: id }],
       ['chat:createConversation', { id: `chat-${type}`, title: 'Chat', documentIds: [id], createdAt: 1 }],
     ] as Array<[string, ...unknown[]]>) await expect(invoke(channel, ...args), channel).rejects.toThrow()
     const direct = new Database(join(appPath.userData, 'papermind.db'), { readonly: true })
     try {
-      for (const table of ['document_indexes', 'document_trees', 'highlights', 'document_abstracts', 'abstract_checkpoints', 'document_summary_records', 'document_parses', 'conversations']) {
+      for (const table of ['document_structures', 'document_indexes', 'document_trees', 'highlights', 'document_abstracts', 'abstract_checkpoints', 'document_summary_records', 'document_parses', 'conversations']) {
         expect(direct.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get(), table).toEqual({ n: 0 })
       }
     } finally { direct.close() }

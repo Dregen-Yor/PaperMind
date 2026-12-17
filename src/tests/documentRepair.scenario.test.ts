@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { pdfFixture } from './pdfFixture'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'fs'
 import { join } from 'path'
@@ -24,7 +25,7 @@ import { registerIpc } from '../../electron/ipc'
 const trustedSender = { mainFrame: environment.frame }
 const trustedEvent = { sender: trustedSender, senderFrame: environment.frame }
 const root = mkdtempSync(join(tmpdir(), 'papermind-repair-'))
-const bytes = Buffer.from('%PDF-1.7\noriginal PDF')
+const bytes = pdfFixture()
 const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex')
 let direct: Database.Database
 const filePath = (id = 'saved-paper') => join(environment.userData, 'documents', id, 'source.pdf')
@@ -100,7 +101,7 @@ describe('repairing a document whose source file is missing', () => {
       writeFileSync(selected, bytes)
       environment.selected = [selected]
       expect(await invoke('document:selectAndImport', 'default')).toEqual([{ success: true, outcome: 'repaired', document: before }])
-      expect(await invoke('document:selectAndImport', 'default')).toEqual([{ success: true, outcome: 'existing', document: before }])
+      expect(await invoke('document:selectAndImport', 'default')).toEqual([{ success: true, outcome: 'existing', document: before, sourceName: 'renamed.pdf' }])
     }
     expect(await invoke('document:list')).toEqual([before])
     expect(readFileSync(filePath())).toEqual(bytes)

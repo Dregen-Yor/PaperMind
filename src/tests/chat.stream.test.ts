@@ -27,6 +27,7 @@ const sse = (chunks: string[], finishReason = 'stop') => {
 describe('流式输出（#6）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    useChatStore().chatProfile.apiKey = 'test'
     mockDb().chat.listConversations.mockResolvedValue([])
     mockDb().chat.addMessage.mockClear()
     mockDb().chat.updateMessage.mockClear()
@@ -196,6 +197,7 @@ describe('ChatPanel 流式呈现（#6）', () => {
   it('从保存问题、准备回答到首字到达始终只有一条助手消息，正文出现后光标接替打字点', async () => {
     const pinia = createPinia()
     const chatStore = useChatStore(pinia)
+    chatStore.chatProfile.apiKey = 'test'
     await chatStore.init()
     await chatStore.newConversation('t', [])
     // 与 ChatView 一致：把 store 里的响应式会话对象交给面板

@@ -27,6 +27,7 @@ function sseResponse(content: string) {
 describe('普通消息发送（无 /abstract 命令）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    useChatStore().chatProfile.apiKey = 'test'
     mockDb().chat.listConversations.mockResolvedValue([])
     mockDb().chat.addMessage.mockClear()
     mockDb().settings.get.mockResolvedValue(null)

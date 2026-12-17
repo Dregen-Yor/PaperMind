@@ -1,6 +1,9 @@
 import { retrieveEk5, type Ek5Index } from './ek5/index'
 import type { Sag2Index } from './sag2'
 import { buildSentenceCitationPool, renderAnswer, type SentenceCitation } from './sag2/citations'
+import type { HierarchicalDecision } from './sag2/decision'
+import { packEvidenceAcrossPapers, type EvidenceCandidate } from './sag2/packing'
+import { buildQueryPlan, hasCrossScriptGap, type QueryPlan } from './sag2/queryPlan'
 import { expandSag2Query, retrieveSag2, type Sag2DecisionFn, type Sag2Diagnostics } from './sag2/retrieve'
 import type { SystemOneDecision } from './sag2/systemOneDecision'
 import { collectLeafNodes, scoreAndSelect, type IndexNode, type RetrievalResult, type ScoreOptions } from './pageIndex'
@@ -17,6 +20,10 @@ import type { PassageIndex } from './passageIndex'
 import type { SemanticTree } from './semanticTree'
 import type { ChatLLMFn, LLMFn } from './llm'
 import { buildAnswerMessages } from './answerMessages'
+
+// Node 评测与测试保留兼容路径。桌面构建静态裁掉不使用的检索实现。
+declare const __PAPERMIND_DESKTOP__: boolean
+const desktop = typeof __PAPERMIND_DESKTOP__ !== 'undefined' && __PAPERMIND_DESKTOP__
 
 export { buildAnswerMessages, MATH_FORMAT_INSTRUCTION } from './answerMessages'
 
@@ -125,6 +132,7 @@ export interface PipelineTiming {
 export interface RagPipelineDeps {
   sag2Decision?: Sag2DecisionFn
   systemOne?: SystemOneDecision
+  hierarchicalDecision?: HierarchicalDecision
   now?: () => number
   materialize?: (groups: ContextGroup[]) => MaterializedContext
   /**
@@ -266,11 +274,37 @@ export async function retrieveRagContext(
   const retrievalStartedAt = now()
   let queryRewriteLatencyMs = 0
 
-  // Call 1（条件）：查询改写
+  // Call 1（条件）：查询规划 / 改写
   const recentHistory = history.slice(-REWRITE_HISTORY_WINDOW)
   let retrievalQuery = query
   let rewritten = false
-  if (!skipRetrieval && !systemOne && enableRewrite && recentHistory.length >= REWRITE_MIN_HISTORY) {
+  let sharedQueryPlan: QueryPlan | undefined
+
+  const usesHierarchicalSag2 = retrievalMode === 'sag2'
+    && !skipRetrieval
+    && !deps.sag2Decision
+    && papers.length > 0
+    && papers.every(p => !!p.sag2?.hierarchy)
+    && (!systemOne || !!deps.hierarchicalDecision)
+
+  if (usesHierarchicalSag2) {
+    const needsRewrite = enableRewrite && recentHistory.filter(t => t.content.trim().length > 0).length >= REWRITE_MIN_HISTORY
+    const needsBilingual = papers.some(p => hasCrossScriptGap(query, p.sag2!.hierarchy!.units.map(u => u.text)))
+    const rewriteStartedAt = now()
+    sharedQueryPlan = await buildQueryPlan({
+      query,
+      history: recentHistory,
+      needsRewrite,
+      needsBilingualExpansion: needsBilingual,
+      llm: (needsRewrite || needsBilingual) ? prompt => {
+        llmCalls++
+        return llm(prompt)
+      } : undefined,
+    })
+    if (sharedQueryPlan.usedLlm) queryRewriteLatencyMs = Math.max(0, now() - rewriteStartedAt)
+    retrievalQuery = sharedQueryPlan.standaloneQuery
+    rewritten = sharedQueryPlan.rewritten
+  } else if (!skipRetrieval && !systemOne && enableRewrite && recentHistory.length >= REWRITE_MIN_HISTORY) {
     llmCalls++
     const rewriteStartedAt = now()
     retrievalQuery = await rewriteQuery(query, recentHistory, llm)
@@ -280,10 +314,11 @@ export async function retrieveRagContext(
 
   // Call 2（每篇论文，段落索引 / 单叶节点 / 单节点树时短路不发请求）：评分多选
   let sharedExpansion: Promise<string[]> | undefined
-  const retrievals: PipelineRetrieval[] = []
+  let sharedFallbackExpansion: Promise<string[]> | undefined
+  const retrievals: Array<PipelineRetrieval & { evidenceCandidates?: EvidenceCandidate[] }> = []
   let treeRouted = false
   if (!skipRetrieval) {
-    const passageEmbedder = deps.passage?.embedder ? requestScopedEmbedder(deps.passage.embedder) : undefined
+    const passageEmbedder = !desktop && deps.passage?.embedder ? requestScopedEmbedder(deps.passage.embedder) : undefined
     for (const paper of papers) {
       if (retrievalMode === 'sag2') {
         if (!paper.sag2) throw new Error('SAG2 论文索引未就绪，请重试。')
@@ -294,11 +329,24 @@ export async function retrieveRagContext(
           originalQuestion: query,
           decision: deps.sag2Decision,
           systemOne,
+          hierarchicalDecision: deps.hierarchicalDecision,
+          queryPlan: sharedQueryPlan,
+          fallbackExpand: () => sharedFallbackExpansion ??= buildQueryPlan({
+            query: retrievalQuery,
+            history: [],
+            needsRewrite: false,
+            needsBilingualExpansion: true,
+            llm: prompt => {
+              llmCalls++
+              return llm(prompt)
+            },
+          }).then(p => p.lexicalVariants),
           ...(systemOne ? { expand: (expandLlm: LLMFn) => sharedExpansion ??= expandSag2Query(retrievalQuery, expandLlm) } : {}),
         })
         retrievals.push(result)
         continue
       }
+      if (desktop) throw new Error('桌面端仅支持 SAG2 检索')
       // E-k5 优先，旧分支仅供兼容评测。
       // 后两路的判据与选项逐字不变，不带 `passageIndex` 的论文行为与接入前逐字一致。
       //
@@ -342,10 +390,48 @@ export async function retrieveRagContext(
   let contextPageOrder: number[] | undefined
   let contextTokenCount: number | undefined
   let contextTruncated: boolean
+  let packedTruncation = false
+
+  // Coverage-aware multi-paper evidence packing for hierarchical sag2-v3 retrievals.
+  const effectiveRetrievals = usesHierarchicalSag2 && maxContextChars !== undefined
+    ? (() => {
+        const { packed, truncated } = packEvidenceAcrossPapers(
+          papers.map((p, idx) => ({ documentId: p.documentId ?? `paper-${idx}`, paperLabel: p.paperLabel })),
+          retrievals.map(r => r.evidenceCandidates ?? []),
+          maxContextChars,
+        )
+        packedTruncation = truncated
+        return retrievals.map((r, i) => {
+          const items = packed[i].items
+          return {
+            ...r,
+            context: items.map(item => item.text).join(CONTEXT_GROUP_SEPARATOR),
+            sources: items.map(item => [item.heading, `第 ${item.page + 1} 页`].filter(Boolean).join(' · ')),
+            selected: items.map(item => ({
+              nodeId: item.unitId,
+              title: item.heading ?? `第 ${item.page + 1} 页`,
+              startPage: item.page,
+              endPage: item.page,
+              summary: '',
+              nodes: [],
+            })),
+            contextGroups: items.map(item => ({
+              pieces: [{
+                page: item.page,
+                text: item.text,
+                ...(item.region ? { region: item.region } : {}),
+                ...(item.spans ? { spans: item.spans } : {}),
+              }],
+            })),
+          }
+        })
+      })()
+    : retrievals
+
   const citationPool = retrievalMode === 'sag2'
-    && retrievals.some((retrieval, index) => papers[index]?.documentId && retrieval.selected.length)
-    ? buildSentenceCitationPool(papers, retrievals) : undefined
-  if (!skipRetrieval && !citationPool && deps.materialize) {
+    && effectiveRetrievals.some((retrieval, index) => papers[index]?.documentId && retrieval.selected.length)
+    ? buildSentenceCitationPool(papers, effectiveRetrievals) : undefined
+  if (!desktop && !skipRetrieval && !citationPool && deps.materialize) {
     // benchmark 受控预算：上下文文本与页序从同一次物化产出，禁止事后反推（§3.1 / §4.1）
     const materialized = deps.materialize(retrievals.flatMap(r => r.contextGroups))
     context = materialized.text
@@ -355,26 +441,28 @@ export async function retrieveRagContext(
   } else {
     const unboundedContext = skipRetrieval
       ? (externalContext as string)
-      : citationPool?.context ?? retrievals.flatMap((r, i) => {
+      : citationPool?.context ?? effectiveRetrievals.flatMap((r, i) => {
           if (retrievalMode === 'sag2' && !r.context) return []
           const label = papers[i]?.paperLabel
           return label ? [`[Paper: ${label.replace(/[\r\n]/g, ' ')}]\n${r.context}`] : [r.context]
         }).join(CONTEXT_GROUP_SEPARATOR)
-    if ((retrievalMode === 'ek5' || retrievalMode === 'sag2')
+    if (!usesHierarchicalSag2 && (retrievalMode === 'ek5' || retrievalMode === 'sag2')
       && maxContextChars !== undefined && unboundedContext.length > maxContextChars) {
       throw new Error('所选论文的参考内容超出上下文预算，请减少论文数量、划选原文提问，或在设置中提高参考内容上限。')
     }
-    contextTruncated = maxContextChars !== undefined && unboundedContext.length > maxContextChars
-    context = contextTruncated ? unboundedContext.slice(0, maxContextChars) : unboundedContext
+    contextTruncated = packedTruncation || (maxContextChars !== undefined && unboundedContext.length > maxContextChars)
+    context = maxContextChars !== undefined && unboundedContext.length > maxContextChars
+      ? unboundedContext.slice(0, maxContextChars)
+      : unboundedContext
   }
   if (requiresPaperEvidence && (!retrievals.some(r => r.selected.length) || !context.trim())) {
     throw new Error('未找到可引用的论文证据。请换一种问法，或检查所选论文是否与问题相关。')
   }
-  const sources = retrievals.flatMap(r => r.sources)
+  const sources = effectiveRetrievals.flatMap(r => r.sources)
   const retrievalLatencyMs = Math.max(0, now() - retrievalStartedAt)
 
   return {
-    retrievals,
+    retrievals: effectiveRetrievals,
     retrievalQuery,
     rewritten,
     context,

@@ -30,6 +30,8 @@ const state = vi.hoisted(() => ({
   window: vi.fn(),
 }))
 vi.mock('electron', () => ({
+  Menu: { setApplicationMenu: vi.fn(), buildFromTemplate: vi.fn() },
+  screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1440, height: 900 } }) },
   protocol: { registerSchemesAsPrivileged: vi.fn(), handle: vi.fn() },
   net: { fetch: vi.fn() },
   app: {
@@ -45,7 +47,7 @@ vi.mock('electron', () => ({
   BrowserWindow: class {
     static getAllWindows() { return [] }
     constructor(options: unknown) { state.window(options) }
-    webContents = { setWindowOpenHandler: vi.fn(), on: vi.fn() }
+    webContents = { once: vi.fn(), setWindowOpenHandler: vi.fn(), on: vi.fn() }
     on = vi.fn()
     loadURL = vi.fn()
     loadFile = vi.fn()

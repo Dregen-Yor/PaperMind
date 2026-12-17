@@ -11,7 +11,7 @@ Run `npm run verify:toolchain`, then `npm ci` and `npm run dev`.
   shared PDF, DOCX and Markdown reader.
   Local document QA, indexing, summaries, highlights and notes are PDF-only.
 - [Module map](docs/architecture/modules.md) lists the 8 Pinia stores,
-  renderer adapters, 22 tables and complete IPC surface.
+  renderer adapters, 23 tables and complete IPC surface.
 - [Data flow](docs/architecture/data-flow.md) traces imports, SAG2 and optional
   JEV, multimodal PDF summaries, live web records, recovery and backups.
 - [Configuration](docs/architecture/configuration.md) covers runtime,

@@ -7,6 +7,7 @@ export type { WebSummaryRecord } from './webSummary'
 declare global {
   interface Window {
     db: DbApi
+    onDocumentOpened: (callback: (id: string) => void) => () => void
   }
 }
 

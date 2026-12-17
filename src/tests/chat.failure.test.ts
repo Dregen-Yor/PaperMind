@@ -34,6 +34,7 @@ const timeoutError = () => new DOMException('The operation timed out.', 'Timeout
 describe('问答失败路径（#2）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    useChatStore().chatProfile.apiKey = 'test'
     mockDb().chat.listConversations.mockResolvedValue([])
     mockDb().chat.addMessage.mockClear()
     mockDb().chat.updateMessage.mockClear()

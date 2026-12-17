@@ -54,6 +54,7 @@ async function complete(store: ReturnType<typeof useChatStore>) {
 describe('输出长度上限（0 = 不限制）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    useChatStore().chatProfile.apiKey = 'test'
     mockDb().chat.listConversations.mockResolvedValue([])
     mockDb().settings.get.mockResolvedValue(null)
     mockDb().settings.set.mockClear()

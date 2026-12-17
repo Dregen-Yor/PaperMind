@@ -24,7 +24,7 @@
           <button v-if="capabilities.search" ref="searchButton" type="button" data-action="search" :aria-expanded="panel === 'search'" @click="togglePanel('search')">搜索</button>
           <template v-if="capabilities.paginated">
             <button type="button" data-action="previous-page" :disabled="pageState && pageState.page <= 1" aria-label="上一页" @click="turnPage(-1)"><ArrowUp v-if="document?.type === 'pdf'" class="toolbar-icon" aria-hidden="true" /><template v-else>上一页</template></button>
-            <span v-if="pageState" class="page-indicator"><input v-model="pageInput" class="page-input" type="text" inputmode="numeric" aria-label="跳转到页码" :aria-invalid="!!pageInputError" :disabled="!pageState.total" @keydown.enter.prevent="submitPage" @blur="resetPageInput" /> / {{ pageState.total }} 页</span>
+            <span v-if="pageState" class="page-indicator"><input v-model="pageInput" class="page-input" type="text" inputmode="numeric" aria-label="跳转到页码" :aria-invalid="!!pageInputError" :disabled="!pageState.total" @keydown.enter.prevent="submitPage" @focus="pageNotice = ''" @input="pageInputError = ''" @blur="finishPageInput" /> / {{ pageState.total }} 页</span>
             <button type="button" data-action="next-page" :disabled="pageState && pageState.page >= pageState.total" aria-label="下一页" @click="turnPage(1)"><ArrowDown v-if="document?.type === 'pdf'" class="toolbar-icon" aria-hidden="true" /><template v-else>下一页</template></button>
           </template>
           <template v-if="capabilities.zoom">
@@ -36,7 +36,7 @@
           <button v-if="capabilities.typography" ref="typographyButton" type="button" data-action="typography" :aria-expanded="panel === 'typography'" @click="togglePanel('typography')">阅读样式</button>
         </div>
 
-        <p v-if="pageInputError" class="page-input-error" role="alert">{{ pageInputError }}</p>
+        <p v-if="pageInputError || pageNotice" class="page-input-error" role="alert">{{ pageInputError || pageNotice }}</p>
 
         <div v-if="panel" ref="navigationPane" class="reader-navigation" @keydown.esc.prevent="closePanel">
           <button type="button" class="close-panel" aria-label="关闭阅读面板" @click="closePanel">关闭</button>
@@ -44,16 +44,31 @@
             <p v-if="outlineStatus === 'loading'" role="status">正在加载目录…</p>
             <p v-else-if="outlineStatus === 'failed'" role="alert">目录加载失败，仍可继续阅读正文。</p>
             <p v-else-if="!outline.length">此文档没有目录。</p>
+            <p v-if="outline[0]?.id.startsWith('generated-')">根据正文自动生成，可能不完整</p>
             <ul><li v-for="item in outline" :key="item.id"><button type="button" data-outline-item :style="{ paddingLeft: `${Math.min(Math.max(item.level - 1, 0), 5) * 12 + 8}px` }" @click="go(item.location)">{{ item.title }}</button></li></ul>
           </nav>
           <template v-if="panel === 'search'">
-            <form role="search" @submit.prevent="search(query)">
-              <label>搜索文档<input ref="searchInput" v-model="query" type="search" aria-label="搜索文档" /></label>
+            <form role="search" @submit.prevent="findNext(1)">
+              <label>搜索文档<input ref="searchInput" v-model="query" type="search" @keydown.shift.enter.prevent="findNext(-1)" aria-label="搜索文档" /></label>
               <button type="submit">查找</button>
             </form>
             <p v-if="searchError" role="alert">{{ searchError }}</p>
             <p v-if="!searchError || results.length" role="status" aria-live="polite">{{ searching ? '正在搜索…' : `${results.length} 个结果` }}</p>
-            <ul><li v-for="result in results" :key="result.id"><button type="button" data-search-result @click="go(result.location)">{{ result.text }}</button></li></ul>
+            <div v-if="results.length && props.document?.type === 'pdf'">
+              <button type="button" @click="findNext(-1)">上一处</button>
+              <span>{{ selectedHit + 1 }} / {{ results.length }}</span>
+              <button type="button" @click="findNext(1)">下一处</button>
+            </div>
+            <ul><li v-for="(result, index) in results.slice(hitStart, hitStart + hitLimit)" :key="result.id">
+              <button type="button" data-search-result :aria-current="selectedHit === hitStart + index" @click="chooseHit(hitStart + index)">
+                <template v-if="result.matchStart !== undefined && result.location.position.mode === 'page'">
+                  第 {{ result.location.position.page }} 页 · {{ result.text.slice(0, result.matchStart) }}<mark>{{ result.location.quote }}</mark>{{ result.text.slice(result.matchStart + (result.location.quote?.length ?? 0)) }}
+                </template>
+                <template v-else>{{ result.text }}</template>
+              </button>
+            </li></ul>
+            <button v-if="hitStart" type="button" @click="hitStart -= hitLimit">上一组</button>
+            <button v-if="hitStart + hitLimit < results.length" type="button" @click="hitStart += hitLimit">下一组</button>
           </template>
           <div v-if="panel === 'typography'" class="typography-controls">
             <label>正文字号<input ref="fontInput" v-model.number="fontSize" type="range" min="12" max="28" aria-label="正文字号" @input="applyTypography" /></label>
@@ -109,13 +124,14 @@ import type { DocumentDescriptor, DocumentLocation, DocumentSelection } from '..
 const props = defineProps<{ document: DocumentDescriptor | null; registry: DocumentRendererRegistry }>()
 const emit = defineEmits<{
   recovery: [request: { action: Exclude<DocumentRecoveryAction, 'retry'>; documentId: string | null; generation: number }]
+  pageCount: [id: string, count: number]
   select: [selection: DocumentSelection]
 }>()
 const slots = useSlots()
 const {
   state, component, activeDocument, capabilities, outline, outlineStatus, results, searching, searchError, warning,
   busy, pageState, canFitWidth, fitToWidth,
-  attach, reportError, search, persist, reload, navigate, turnPage, setZoom, setTypography,
+  requestOutline, attach, reportError, search, persist, reload, navigate, turnPage, setZoom, setTypography,
 } = useDocumentReader({ document: () => props.document, registry: () => props.registry })
 const shell = ref<HTMLElement>()
 const contentPane = ref<HTMLElement>()
@@ -129,9 +145,40 @@ const searchInput = ref<HTMLInputElement>()
 const fontInput = ref<HTMLInputElement>()
 const panel = ref<'outline' | 'search' | 'typography' | null>(null)
 const query = ref('')
+const submitted = ref('')
+const selectedHit = ref(-1)
+const hitLimit = 50
+const hitStart = ref(0)
+watch(query, () => {
+  submitted.value = ''
+  selectedHit.value = -1
+  hitStart.value = 0
+  void search('')
+})
+async function findNext(step: number) {
+  if (!query.value.trim() || searching.value) return
+  if (submitted.value !== query.value || !results.value.length) {
+    submitted.value = query.value
+    await search(query.value)
+    return
+  }
+  const count = results.value.length
+  await chooseHit(selectedHit.value < 0 ? (step > 0 ? 0 : count - 1) : (selectedHit.value + step + count) % count)
+}
+async function chooseHit(index: number) {
+  const hit = results.value[index]
+  if (!hit) return
+  selectedHit.value = index
+  hitStart.value = index - index % hitLimit
+  if (hit.location.searchOffset === undefined) return go(hit.location)
+  await navigate(hit.location)
+  searchInput.value?.focus({ preventScroll: true })
+  navigationPane.value?.querySelector('[aria-current="true"]')?.scrollIntoView?.({ block: 'nearest' })
+}
 const zoom = ref(1)
 const pageInput = ref('1')
 const pageInputError = ref('')
+const pageNotice = ref('')
 const fontSize = ref(16)
 const lineHeight = ref(1.7)
 const contentWidth = ref(76)
@@ -196,6 +243,7 @@ watch(() => state.value.generation, () => {
   query.value = ''
   zoom.value = 1
   pageInput.value = '1'
+  pageNotice.value = ''
   pageInputError.value = ''
   fontSize.value = 16
   lineHeight.value = 1.7
@@ -222,6 +270,7 @@ async function togglePanel(name: NonNullable<typeof panel.value>) {
   mobilePane.value = 'content'
   if (panel.value === name && wasContent) return closePanel()
   panel.value = name
+  if (name === 'outline') requestOutline()
   const generation = state.value.generation
   await nextTick()
   if (state.value.generation !== generation) return
@@ -232,6 +281,7 @@ async function togglePanel(name: NonNullable<typeof panel.value>) {
 async function closePanel() {
   const generation = state.value.generation
   const previous = panel.value
+  if (previous === 'search' && searching.value) void search('')
   panel.value = null
   await nextTick()
   if (generation !== state.value.generation) return
@@ -271,14 +321,27 @@ function recover(action: DocumentRecoveryAction) {
 function onSelection(selection: DocumentSelection, generation: number) {
   if (generation === state.value.generation && state.value.phase === 'ready' && capabilities.value?.selection) emit('select', selection)
 }
+watch(() => pageState.value?.total, total => {
+  if (total && activeDocument.value?.type === 'pdf') emit('pageCount', activeDocument.value.id, total)
+})
 watch(() => pageState.value?.page, () => resetPageInput())
 function resetPageInput() {
+  pageNotice.value = ''
   pageInput.value = String(pageState.value?.page ?? 1)
   pageInputError.value = ''
 }
+function validPageInput() {
+  const page = Number(pageInput.value.trim())
+  return /^\d+$/.test(pageInput.value.trim()) && Number.isSafeInteger(page) && page >= 1 && page <= (pageState.value?.total ?? 0)
+}
+function finishPageInput() {
+  const invalid = !validPageInput()
+  resetPageInput()
+  if (invalid && pageState.value?.total) pageNotice.value = `页码范围为 1–${pageState.value.total}，已恢复到第 ${pageInput.value} 页`
+}
 function submitPage() {
   const page = Number(pageInput.value.trim())
-  if (!/^\d+$/.test(pageInput.value.trim()) || !Number.isSafeInteger(page) || page < 1 || page > (pageState.value?.total ?? 0)) {
+  if (!validPageInput()) {
     pageInputError.value = `请输入 1–${pageState.value?.total ?? 0} 之间的整数页码`
     return
   }
@@ -350,6 +413,7 @@ button:focus-visible, input:focus-visible, [tabindex='-1']:focus-visible { outli
 .extension-content { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
 .reader-navigation { max-height: 45%; flex-shrink: 0; overflow: auto; padding: 10px 18px; background: var(--bg-surface); border-bottom: 1px solid var(--border); font-size: 12px; }
 .reader-navigation ul { list-style: none; }
+.reader-navigation li button[aria-current=true] { background: var(--bg-question); color: var(--pine); }
 .reader-navigation li button { text-align: left; width: 100%; overflow-wrap: anywhere; }
 .close-panel { float: right; }
 .reader-navigation form, .typography-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }

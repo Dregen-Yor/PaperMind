@@ -1,5 +1,5 @@
-import { extractPdfDocument } from '../pdfDocument'
-import { buildSag2Index, parseSag2Index, type Sag2Index } from './index'
+import { ensurePdfAnalysis } from '../pdfAnalysisService'
+import { buildSag2Document, parseSag2Index, type Sag2Index } from './index'
 
 interface LoadedIndex {
   index: Sag2Index
@@ -11,9 +11,44 @@ interface CachedIndex extends LoadedIndex {
   pagesJson: string
 }
 
-/** Reuse validated indexes and replace stored records only after a complete build. */
+interface PendingLoad {
+  controller: AbortController
+  consumers: Set<() => void>
+  promise: Promise<LoadedIndex>
+}
+
+function waitWithSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  onCancel: () => void,
+): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    onCancel()
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => {
+      onCancel()
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    signal.addEventListener('abort', abort, { once: true })
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', abort)
+        resolve(value)
+      },
+      error => {
+        signal.removeEventListener('abort', abort)
+        reject(error)
+      },
+    )
+  })
+}
+
+/** Reuse validated v2 indexes and rebuild from canonical two-stage `PdfAnalysis` on miss or version mismatch. */
 export function createSag2Store() {
-  const pending = new Map<string, Promise<LoadedIndex>>()
+  const pending = new Map<string, PendingLoad>()
   const cache = new Map<string, CachedIndex>()
 
   function remember(paperId: string, record: CachedIndex) {
@@ -22,50 +57,99 @@ export function createSag2Store() {
     if (cache.size > 8) cache.delete(cache.keys().next().value!)
   }
 
-  async function load(paperId: string, force = false): Promise<LoadedIndex> {
+  async function load(paperId: string, force = false, signal?: AbortSignal): Promise<LoadedIndex> {
+    signal?.throwIfAborted()
     const existing = pending.get(paperId)
-    if (existing) {
-      if (!force) return existing
-      // A rebuild must run after an older load, even if that load failed.
-      await existing.catch(() => {})
-      return load(paperId, true)
-    }
-
-    const job = (async () => {
+    if (existing && !existing.controller.signal.aborted) {
       if (!force) {
-        const stored = await window.db.index.get(paperId)
-        if (stored) {
-          const cached = cache.get(paperId)
-          if (cached?.raw === stored.indexJson && cached.pagesJson === stored.pagesJson) {
-            remember(paperId, cached)
-            return { index: cached.index, pages: cached.pages }
-          }
-          let pages: string[] | undefined
-          try {
-            pages = JSON.parse(stored.pagesJson)
-          } catch { /* Rebuild damaged records from the PDF. */ }
-          const index = pages && parseSag2Index(stored.indexJson, pages)
-          if (index?.paperId === paperId && pages) {
-            remember(paperId, { raw: stored.indexJson, pagesJson: stored.pagesJson, index, pages })
-            return { index, pages }
+        const cleanup = () => {
+          existing.consumers.delete(cleanup)
+          if (existing.consumers.size === 0) {
+            if (pending.get(paperId) === existing) pending.delete(paperId)
+            existing.controller.abort()
           }
         }
+        existing.consumers.add(cleanup)
+        try {
+          return await waitWithSignal(existing.promise, signal, cleanup)
+        } finally {
+          existing.consumers.delete(cleanup)
+        }
       }
-      const base64 = await window.db.document.readPdfSource(paperId)
-      if (!base64) throw new Error('PDF 原文件缺失，请在文献库中打开该文档，点击「选择原始文件补回」。')
-      const doc = await extractPdfDocument(base64)
-      const index = buildSag2Index(paperId, doc)
-      const raw = JSON.stringify(index)
-      const pagesJson = JSON.stringify(doc.pages)
-      await window.db.index.set(paperId, raw, pagesJson)
-      remember(paperId, { raw, pagesJson, index, pages: doc.pages })
-      return { index, pages: doc.pages }
-    })()
-    pending.set(paperId, job)
+      // A rebuild must run after an older load, even if that load failed.
+      await waitWithSignal(existing.promise.catch(() => {}), signal, () => {})
+      return load(paperId, true, signal)
+    }
+
+    const controller = new AbortController()
+    const entry: PendingLoad = {
+      controller,
+      consumers: new Set(),
+      promise: (async () => {
+        const doc = await window.db.document.get(paperId)
+        controller.signal.throwIfAborted()
+        const expectedSourceHash = doc?.type === 'pdf' ? doc.sourceHash : undefined
+
+        if (!force) {
+          const stored = await window.db.index.get(paperId)
+          controller.signal.throwIfAborted()
+          if (stored) {
+            const cached = cache.get(paperId)
+            if (cached?.raw === stored.indexJson && cached.pagesJson === stored.pagesJson
+              && (expectedSourceHash === undefined || cached.index.sourceHash === expectedSourceHash)) {
+              remember(paperId, cached)
+              return { index: cached.index, pages: cached.pages }
+            }
+            let pages: string[] | undefined
+            try {
+              pages = JSON.parse(stored.pagesJson)
+            } catch { /* Rebuild damaged records from the canonical analysis. */ }
+            const index = pages && parseSag2Index(stored.indexJson, pages, {
+              documentId: paperId,
+              ...(expectedSourceHash ? { sourceHash: expectedSourceHash } : {}),
+            })
+            if (index?.paperId === paperId && pages) {
+              remember(paperId, { raw: stored.indexJson, pagesJson: stored.pagesJson, index, pages })
+              return { index, pages }
+            }
+          }
+        }
+
+        const analysis = await ensurePdfAnalysis({
+          documentId: paperId,
+          force,
+          signal: controller.signal,
+          ...(expectedSourceHash ? { sourceHash: expectedSourceHash } : {}),
+        })
+        controller.signal.throwIfAborted()
+        const { index, pages } = buildSag2Document(analysis)
+        const raw = JSON.stringify(index)
+        const pagesJson = JSON.stringify(pages)
+        controller.signal.throwIfAborted()
+        await window.db.index.set(paperId, raw, pagesJson)
+        remember(paperId, { raw, pagesJson, index, pages })
+        return { index, pages }
+      })(),
+    }
+
+    pending.set(paperId, entry)
+    entry.promise.finally(() => {
+      if (pending.get(paperId) === entry) pending.delete(paperId)
+    }).catch(() => {})
+
+    const cleanup = () => {
+      entry.consumers.delete(cleanup)
+      if (entry.consumers.size === 0) {
+        if (pending.get(paperId) === entry) pending.delete(paperId)
+        entry.controller.abort()
+      }
+    }
+    entry.consumers.add(cleanup)
+
     try {
-      return await job
+      return await waitWithSignal(entry.promise, signal, cleanup)
     } finally {
-      pending.delete(paperId)
+      entry.consumers.delete(cleanup)
     }
   }
 

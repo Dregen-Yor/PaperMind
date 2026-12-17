@@ -30,3 +30,11 @@ describe('HTML preview URL policy', () => {
     expect(isAllowedExternalUrl('https://user@example.org')).toBe(false)
   })
 })
+
+it('rejects unfinished addresses before IPC and gives an actionable HTTP hint', () => {
+  for (const value of ['example', 'example..org', 'https://', 'https:example.org', 'example.']) {
+    expect(() => normalizePreviewUrl(value)).toThrow()
+  }
+  expect(() => normalizePreviewUrl('http://example.org')).toThrow('https://')
+  expect(normalizePreviewUrl('localhost:8443')).toBe('https://localhost:8443/')
+})

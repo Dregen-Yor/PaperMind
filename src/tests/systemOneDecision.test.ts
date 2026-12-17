@@ -73,7 +73,7 @@ describe('System One', () => {
   })
 
   it.each([
-    [401, '认证'], [402, '额度'], [403, '拒绝'], [404, '模型或端点'], [429, '限流'], [503, '服务异常'],
+    [401, '认证'], [402, '额度'], [403, '拒绝'], [404, '模型或端点不存在，请核对 System One 服务地址'], [408, '超时'], [504, '超时'], [429, '限流'], [503, '服务异常'],
   ])('maps HTTP %s without exposing upstream text', async (status, summary) => {
     const fetchImpl = vi.fn().mockResolvedValue(new Response('secret paper text', { status }))
     await expect(probeSystemOne(config, { fetchImpl })).rejects.toThrow(new RegExp(`^JEV .*${summary}.*（HTTP ${status}）。$`))

@@ -1,6 +1,7 @@
+const { desktopPackageErrors } = require('./lib/desktop-package.cjs')
 const { spawnSync } = require('node:child_process')
 const { createHash } = require('node:crypto')
-const { lstatSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
+const { readdirSync, lstatSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
 const { isAbsolute, join, relative, sep } = require('node:path')
 
 function relativeInside(root, candidate) {
@@ -36,6 +37,11 @@ function packagedNativeErrors(result, resources) {
   return errors
 }
 
+function checkArchiveRoots(roots) {
+  const unexpected = roots.filter(name => !['dist', 'dist-electron', 'package.json', 'node_modules'].includes(name))
+  if (unexpected.length) throw new Error('安装包包含非桌面目录：' + unexpected.join(', '))
+}
+
 async function afterPack(context) {
   const product = context.packager.appInfo.productFilename
   const executable = context.electronPlatformName === 'darwin'
@@ -63,6 +69,15 @@ async function afterPack(context) {
   })
   const nativeErrors = [...nativeProbeErrors(native), ...packagedNativeErrors(native, resources)]
   if (nativeErrors.length) throw new Error(`安装包原生模块检查失败：\n${nativeErrors.join('\n')}`)
+  const asar = require('@electron/asar')
+  const archive = join(resources, 'app.asar')
+  checkArchiveRoots(Object.keys(asar.getRawHeader(archive).header.files))
+  const files = [
+    ...asar.listPackage(archive),
+    ...readdirSync(resources, { recursive: true }),
+  ]
+  const unexpected = desktopPackageErrors(files, context.electronPlatformName, runtime.arch || process.arch)
+  if (unexpected.length) throw new Error('安装包包含评测或其他平台文件：' + unexpected.slice(0, 10).join(', '))
   const nativePaths = packagedNativePaths(native, resources)
 
   const policy = readFileSync(join(__dirname, '../config/runtime-security.json'))
@@ -83,4 +98,6 @@ async function afterPack(context) {
 
 afterPack.packagedNativeErrors = packagedNativeErrors
 afterPack.packagedNativePaths = packagedNativePaths
+afterPack.checkArchiveRoots = checkArchiveRoots
+afterPack.desktopPackageErrors = desktopPackageErrors
 module.exports = afterPack

@@ -3,6 +3,11 @@ import type { DbApi, IpcArgs, IpcChannel, IpcResult, TypedInvoke } from '../type
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false
 type Assert<T extends true> = T
 
+type RenameArgs = Assert<Equal<IpcArgs<'kb:rename'>, [string, string]>>
+type InspectArgs = Assert<Equal<IpcArgs<'document:inspectMetadata'>, [string]>>
+type MetadataArgs = Assert<Equal<IpcArgs<'document:fillPdfMetadata'>, [string]>>
+type DataCounts = Assert<Equal<IpcArgs<'data:counts'>, []>>
+type ClearResult = Assert<Equal<IpcResult<'data:clear'>, { compacted: boolean; previewCleared: boolean }>>
 type DocumentUpdateArgs = Assert<Equal<IpcArgs<'document:update'>, Parameters<DbApi['document']['update']>>>
 type DocumentListResult = Assert<Equal<IpcResult<'document:list'>, Awaited<ReturnType<DbApi['document']['list']>>>>
 // No document DTO carries a filesystem path, and no paper storage channel remains.
@@ -10,6 +15,10 @@ type DocumentHasNoPath = Assert<Equal<'filePath' extends keyof NonNullable<IpcRe
 type NoPaperChannel = Assert<Equal<Extract<IpcChannel, `paper:${string}`>, never>>
 type NoPaperNamespace = Assert<Equal<'paper' extends keyof DbApi ? true : false, false>>
 type NoMaintenanceNamespaces = Assert<Equal<Extract<keyof DbApi, 'tree' | 'abstractCheckpoint'>, never>>
+type PdfStructureChannels = Assert<Equal<
+  Extract<IpcChannel, `documentStructure:${string}`>,
+  'documentStructure:get' | 'documentStructure:put'
+>>
 type PdfSummaryChannels = Assert<Equal<
   Extract<IpcChannel, `docling:${string}` | `paperAbstract:${string}` | `documentSummary:${string}`>,
   'docling:readAsset' | 'paperAbstract:get' | 'paperAbstract:save'
@@ -38,6 +47,7 @@ function compileOnly() {
   invoke('document:update', 'id', { title: 'Title', status: 'reading' })
   invoke('preview:readCurrentSource', { finalUrl: 'https://example.org/', navigationGeneration: 1, pageId: 'page-1', entryUrl: 'https://example.org' })
   invoke('webSummary:listByPage', 'page-1')
+  invoke('documentStructure:get', 'paper')
   invoke('documentSummary:readAsset', 'asset', 'paper')
   invoke('documentSummary:readAsset', 'asset')
   const report = { documentId: 'paper', content: 'ok', sources: [], truncated: false }
@@ -67,6 +77,7 @@ void (null as unknown as DocumentHasNoPath)
 void (null as unknown as NoPaperChannel)
 void (null as unknown as NoPaperNamespace)
 void (null as unknown as NoMaintenanceNamespaces)
+void (null as unknown as PdfStructureChannels)
 void (null as unknown as PdfSummaryChannels)
 void (null as unknown as NoLiveHtml)
 void (null as unknown as LivePreviewChannels)

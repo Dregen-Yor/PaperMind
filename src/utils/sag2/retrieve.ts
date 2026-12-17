@@ -1,12 +1,26 @@
-import { scopeCandidates } from './questionScope'
 import { buildBm25Scorer } from '../bm25'
 import { CONTEXT_GROUP_SEPARATOR } from '../contextTrace'
 import { lexicalTokenize } from '../lexicalTokenizer'
-import type { SystemOneDecision } from './systemOneDecision'
 import type { LLMFn } from '../llm'
 import type { RetrievalResult } from '../pageIndex'
+import { createChatHierarchicalDecision } from './chatDecision'
 import { splitEvidenceSentences } from './citations'
-import type { Sag2Index, Sag2Passage } from './index'
+import type { DecisionBlockCandidate, HierarchicalDecision } from './decision'
+import type { CandidateChannel, CandidateOrigin, Sag2Diagnostics } from './diagnostics'
+import {
+  expandStructuralContext, extractCrossSectionTargets, lookupObjectCandidateUnits,
+} from './graph'
+import { matchSectionReferences } from './hierarchy'
+import type { Sag2HierarchyData, Sag2Index, Sag2Passage } from './index'
+import { sag2Tokenize } from './lexical'
+import { buildDocumentLexicalIndex, type DocumentLexicalIndex } from './lexicalIndex'
+import type { EvidenceCandidate } from './packing'
+import { buildQueryPlan, hasCrossScriptGap, type QueryPlan } from './queryPlan'
+import { scopeCandidates } from './questionScope'
+import type { SystemOneDecision } from './systemOneDecision'
+import type { RetrievalUnit } from './units'
+
+export type { CandidateChannel, CandidateOrigin, Sag2Diagnostics } from './diagnostics'
 
 interface Sag2DecisionInput {
   query: string
@@ -24,29 +38,21 @@ interface Sag2Decision {
 
 export type Sag2DecisionFn = (input: Sag2DecisionInput) => Promise<Sag2Decision>
 
-export interface Sag2Diagnostics {
-  /** Number of hops that sent candidates to the decision function. */
-  hops: number
-  expandedTerms: string[]
-  candidateCount: number
-  selectedCount: number
-  systemOneCalls: number
-  expansionReason: 'default' | 'no-hits' | 'script-mismatch' | 'all-rejected' | null
-  stopReason: 'no-candidates' | 'no-evidence' | 'no-bridge' | 'sufficient' | 'max-hops' | 'passage-limit'
-  bridgeTerms: string[]
-}
-
-interface Sag2Options {
+export interface Sag2Options {
   originalQuestion?: string
   maxHops?: number
   maxPassages?: number
   decision?: Sag2DecisionFn
   systemOne?: SystemOneDecision
+  hierarchicalDecision?: HierarchicalDecision
+  queryPlan?: QueryPlan
+  fallbackExpand?: () => Promise<string[]>
   expand?: (llm: LLMFn) => Promise<string[]>
 }
 
 type Scorer = ReturnType<typeof buildBm25Scorer>
 const scorers = new WeakMap<Sag2Index, Scorer>()
+const lexicalIndexes = new WeakMap<Sag2Index, DocumentLexicalIndex>()
 const paperScripts = new WeakMap<Sag2Index, Script>()
 const stopWords = new Set([
   'a an and are as at be been being but by can could did do does for from had has have how i if in into is it its',
@@ -86,7 +92,6 @@ function needsScriptExpansion(index: Sag2Index, scorer: Scorer, query: string): 
   }
   if (paperScript === 'mixed' || queryScript === paperScript) return false
 
-  // BM25 IDF >= log(2) means the term occurs in at most half the passages.
   const minIdf = index.passages.length === 1 ? Math.log(4 / 3) : Math.log(2)
   return !lexicalTokenize(query).some(term => informativeTerm(term) && scorer.idf(term) >= minIdf)
 }
@@ -167,15 +172,450 @@ function defaultDecision(llm: LLMFn): Sag2DecisionFn {
   }
 }
 
+function toDecisionBlock(unit: RetrievalUnit): DecisionBlockCandidate {
+  return {
+    id: unit.id,
+    ...(unit.heading ? { heading: unit.heading } : {}),
+    page: unit.page,
+    kind: unit.kind,
+    text: unit.text,
+  }
+}
+
+function unitSpansRelative(unit: RetrievalUnit): Array<{ start: number; end: number; box: NonNullable<RetrievalUnit['box']> }> {
+  if (unit.spans.length === 1) {
+    return [{ start: 0, end: unit.text.length, box: unit.spans[0].box }]
+  }
+  const out: Array<{ start: number; end: number; box: NonNullable<RetrievalUnit['box']> }> = []
+  let offset = 0
+  for (const span of unit.spans) {
+    const len = span.end - span.start
+    out.push({ start: offset, end: offset + len, box: span.box })
+    offset += len + 2 // '\n\n' separator in buildRetrievalUnits
+  }
+  return out
+}
+
+const SECTION_TOP_K = 4
+const HOP1_CANDIDATE_LIMIT = 18
+const GLOBAL_BYPASS_SLOTS = 4
+const HOP2_CANDIDATE_LIMIT = 12
+const SMALL_DOC_UNIT_THRESHOLD = 16
+
+async function retrieveHierarchical(
+  index: Sag2Index,
+  hierarchy: Sag2HierarchyData,
+  query: string,
+  llm: LLMFn,
+  {
+    originalQuestion = query,
+    maxHops = 2,
+    maxPassages = 8,
+    hierarchicalDecision,
+    queryPlan: suppliedPlan,
+    fallbackExpand,
+  }: Sag2Options,
+): Promise<RetrievalResult & { sag2: Sag2Diagnostics; evidenceCandidates: EvidenceCandidate[] }> {
+  let lexical = lexicalIndexes.get(index)
+  if (!lexical) {
+    lexical = buildDocumentLexicalIndex(hierarchy.units)
+    lexicalIndexes.set(index, lexical)
+  }
+
+  let llmCalled = false
+  const callLlm: LLMFn = prompt => {
+    llmCalled = true
+    return llm(prompt)
+  }
+  const decisionBackend: HierarchicalDecision = hierarchicalDecision ?? createChatHierarchicalDecision(callLlm)
+  const isSystemOne = decisionBackend.backend === 'system-one'
+
+  const sag2: Sag2Diagnostics = {
+    hops: 0,
+    expandedTerms: [],
+    candidateCount: 0,
+    selectedCount: 0,
+    systemOneCalls: 0,
+    logicalDecisions: 0,
+    sectionSelectionUsed: false,
+    selectedSectionIds: [],
+    channelContributions: {},
+    expansionReason: null,
+    stopReason: 'no-candidates',
+    bridgeTerms: [],
+  }
+
+  const recordChannel = (channel: CandidateChannel) => {
+    sag2.channelContributions![channel] = (sag2.channelContributions![channel] ?? 0) + 1
+  }
+
+  // Step 0: Query plan (reuse shared plan from ragPipeline when available).
+  let plan = suppliedPlan
+  if (!plan) {
+    const needsBilingual = hasCrossScriptGap(query, hierarchy.units.map(u => u.text))
+    plan = await buildQueryPlan({
+      query,
+      history: [],
+      needsRewrite: false,
+      needsBilingualExpansion: needsBilingual,
+      llm: needsBilingual ? callLlm : undefined,
+    })
+  }
+  if (plan.lexicalVariants.length) {
+    sag2.expandedTerms = [...plan.lexicalVariants]
+    sag2.expansionReason = 'query-plan'
+  }
+
+  const searchQueries = [
+    plan.standaloneQuery,
+    ...(plan.originalQuery !== plan.standaloneQuery ? [plan.originalQuery] : []),
+    ...plan.lexicalVariants,
+    ...(plan.exactTerms.length ? [plan.exactTerms.join(' ')] : []),
+  ]
+
+  const unitById = new Map(hierarchy.units.map(u => [u.id, u]))
+  const unitIndexById = new Map(hierarchy.units.map((u, idx) => [u.id, idx]))
+  const reviewedUnitIds = new Set<string>()
+  const visitedSectionIds = new Set<string>()
+
+  // Step 1: Conditional section routing (hierarchy as accelerator, never a hard gate).
+  const explicitSectionIds = matchSectionReferences(hierarchy.sections, plan.sectionReferences)
+  const objectCandidateIds = lookupObjectCandidateUnits(hierarchy.objectGraph, plan.objectReferences, 8)
+
+  const shouldUseSectionSelection = hierarchy.units.length > SMALL_DOC_UNIT_THRESHOLD
+    && hierarchy.sectionCards.length > SECTION_TOP_K
+    && hierarchy.overallConfidence !== 'low'
+    && explicitSectionIds.length === 0
+    && !(plan.intent === 'object' && objectCandidateIds.length >= 2)
+
+  let routedSectionIds: string[] = [...explicitSectionIds]
+  if (shouldUseSectionSelection) {
+    sag2.sectionSelectionUsed = true
+    sag2.logicalDecisions = (sag2.logicalDecisions ?? 0) + 1
+    const secResult = await decisionBackend.selectSections({
+      query: plan.standaloneQuery,
+      sections: hierarchy.sectionCards,
+      limit: SECTION_TOP_K,
+    })
+    if (isSystemOne) sag2.systemOneCalls += secResult.transportCalls
+    routedSectionIds = secResult.selected.map(s => s.id)
+    sag2.selectedSectionIds = [...routedSectionIds]
+    for (const sid of routedSectionIds) visitedSectionIds.add(sid)
+  }
+
+  // Step 2: Multi-channel candidate fusion for Hop 1.
+  const candidateOrigins = new Map<string, CandidateOrigin[]>()
+  const addCandidate = (bucket: string[], unitId: string, origin: CandidateOrigin, limit: number) => {
+    if (reviewedUnitIds.has(unitId) || !unitById.has(unitId)) return
+    const origins = candidateOrigins.get(unitId) ?? []
+    origins.push(origin)
+    candidateOrigins.set(unitId, origins)
+    if (!bucket.includes(unitId) && bucket.length < limit) {
+      bucket.push(unitId)
+    }
+  }
+
+  const hop1Ids: string[] = []
+
+  // Channel A: Exact object & graph lookup (figures, tables, formulas).
+  for (const [rank, uid] of objectCandidateIds.entries()) {
+    addCandidate(hop1Ids, uid, { channel: 'object', rank }, HOP1_CANDIDATE_LIMIT)
+  }
+
+  // Channel B: Overview coverage when question asks for paper overview.
+  if (plan.intent === 'overview') {
+    const opening = hierarchy.units.filter(u => u.page === 0).slice(0, 4)
+    const conclusion = hierarchy.sections
+      .filter(s => /\b(?:conclusions?|summary|discussion)\b|结论|总结/i.test(s.title))
+      .flatMap(s => hierarchy.units.filter(u => u.sectionId === s.id).slice(0, 2))
+      .slice(0, 3)
+    for (const [rank, u] of [...opening, ...conclusion].entries()) {
+      addCandidate(hop1Ids, u.id, { channel: 'overview', rank }, HOP1_CANDIDATE_LIMIT)
+    }
+  }
+
+  // Channel C: Section-scoped fine retrieval (or all units in small doc).
+  const sectionBudget = Math.max(8, HOP1_CANDIDATE_LIMIT - GLOBAL_BYPASS_SLOTS)
+  if (hierarchy.units.length <= SMALL_DOC_UNIT_THRESHOLD) {
+    for (const [rank, u] of hierarchy.units.entries()) {
+      addCandidate(hop1Ids, u.id, { channel: 'section', rank }, HOP1_CANDIDATE_LIMIT)
+    }
+  } else if (routedSectionIds.length > 0) {
+    const sectionSet = new Set(routedSectionIds)
+    const sectionUnits = hierarchy.units.filter(u => sectionSet.has(u.sectionId))
+    if (sectionUnits.length <= sectionBudget) {
+      for (const [rank, u] of sectionUnits.entries()) {
+        addCandidate(hop1Ids, u.id, { channel: 'section', rank }, sectionBudget)
+      }
+    } else {
+      const localHits = lexical.search(searchQueries, { sectionIds: sectionSet, limit: sectionBudget })
+      for (const [rank, hit] of localHits.entries()) {
+        addCandidate(hop1Ids, hit.unitId, { channel: 'section', rank }, sectionBudget)
+      }
+      // If lexical hits inside selected sections are sparse (e.g. conceptual question), include lead units of routed sections.
+      if (localHits.length < 4) {
+        for (const sid of routedSectionIds) {
+          for (const [rank, u] of hierarchy.units.filter(u => u.sectionId === sid).slice(0, 3).entries()) {
+            addCandidate(hop1Ids, u.id, { channel: 'section', rank }, sectionBudget)
+          }
+        }
+      }
+    }
+  }
+
+  // Channel D: Independent global lexical bypass (protects against misleading/vague headings).
+  const globalHits = lexical.search(searchQueries, { limit: HOP1_CANDIDATE_LIMIT })
+  for (const [rank, hit] of globalHits.entries()) {
+    addCandidate(hop1Ids, hit.unitId, { channel: 'global-lexical', rank }, HOP1_CANDIDATE_LIMIT)
+  }
+
+  // Fallback if still zero hits and no LLM expansion was run yet: run bilingual expansion once (shared across papers).
+  if (!hop1Ids.length && !plan.usedLlm) {
+    sag2.expansionReason = 'no-hits'
+    const variants = fallbackExpand
+      ? await fallbackExpand()
+      : (await buildQueryPlan({
+          query: plan.standaloneQuery,
+          history: [],
+          needsRewrite: false,
+          needsBilingualExpansion: true,
+          llm: callLlm,
+        })).lexicalVariants
+    if (variants.length) {
+      sag2.expandedTerms = variants
+      const retryHits = lexical.search([plan.standaloneQuery, ...variants], { limit: HOP1_CANDIDATE_LIMIT })
+      for (const [rank, hit] of retryHits.entries()) {
+        addCandidate(hop1Ids, hit.unitId, { channel: 'global-lexical', rank }, HOP1_CANDIDATE_LIMIT)
+      }
+    }
+  }
+
+  const selectedUnits: Array<{ unit: RetrievalUnit; score: number; expanded: boolean; origins: CandidateOrigin[] }> = []
+  const selectedIds = new Set<string>()
+
+  const runSelectionHop = async (candidateIds: string[], hop: number, quota: number) => {
+    const candidates = candidateIds
+      .map(id => unitById.get(id))
+      .filter((u): u is RetrievalUnit => !!u)
+    if (!candidates.length || quota <= 0) return null
+    for (const u of candidates) reviewedUnitIds.add(u.id)
+    sag2.hops++
+    sag2.logicalDecisions = (sag2.logicalDecisions ?? 0) + 1
+    const result = await decisionBackend.selectBlocks({
+      query: plan.standaloneQuery,
+      candidates: candidates.map(toDecisionBlock),
+      selectedSoFar: selectedUnits.map(item => toDecisionBlock(item.unit)),
+      limit: quota,
+      hop,
+      maxHops,
+    })
+    if (isSystemOne) sag2.systemOneCalls += result.transportCalls
+    for (const item of result.selected) {
+      if (selectedIds.has(item.id)) continue
+      const unit = unitById.get(item.id)
+      if (!unit) continue
+      selectedIds.add(item.id)
+      visitedSectionIds.add(unit.sectionId)
+      const origins = candidateOrigins.get(item.id) ?? []
+      for (const o of origins) recordChannel(o.channel)
+      selectedUnits.push({
+        unit,
+        score: item.score ?? Math.max(0.5, 1 - item.rank * 0.05),
+        expanded: false,
+        origins,
+      })
+    }
+    return result
+  }
+
+  const hop1Quota = maxHops > 1 ? Math.min(Math.max(4, Math.ceil(maxPassages * 0.65)), maxPassages) : maxPassages
+  const hop1Result = await runSelectionHop(hop1Ids, 1, hop1Quota)
+
+  if (!selectedUnits.length) {
+    sag2.stopReason = hop1Ids.length ? 'no-evidence' : 'no-candidates'
+  } else {
+    // Step 2.5: Zero-cost bounded local structural expansion (respecting maxPassages).
+    const expansionCap = Math.max(0, Math.min(3, maxPassages - selectedUnits.length))
+    const expanded = expandStructuralContext(
+      selectedUnits.map(s => s.unit),
+      unitById,
+      hierarchy.objectGraph,
+      expansionCap,
+    )
+    for (const item of expanded) {
+      if (selectedIds.has(item.unit.id)) continue
+      selectedIds.add(item.unit.id)
+      recordChannel(item.origin.channel)
+      selectedUnits.push({
+        unit: item.unit,
+        score: 0.45,
+        expanded: true,
+        origins: [item.origin],
+      })
+    }
+
+    // Step 4: Targeted Hop 2 — only if actionable unreviewed & unselected candidates exist AND evidence is insufficient.
+    const remainingBudget = Math.max(0, maxPassages - selectedUnits.length)
+    if (maxHops > 1 && remainingBudget > 0) {
+      const hop2Excluded = new Set([...reviewedUnitIds, ...selectedIds])
+      const addHop2 = (bucket: string[], unitId: string, origin: CandidateOrigin) => {
+        if (hop2Excluded.has(unitId) || !unitById.has(unitId)) return
+        const origins = candidateOrigins.get(unitId) ?? []
+        origins.push(origin)
+        candidateOrigins.set(unitId, origins)
+        if (!bucket.includes(unitId) && bucket.length < HOP2_CANDIDATE_LIMIT) {
+          bucket.push(unitId)
+        }
+      }
+
+      const hop2Ids: string[] = []
+      const crossRefs = extractCrossSectionTargets(selectedUnits.map(s => s.unit))
+      const crossSectionIds = matchSectionReferences(hierarchy.sections, crossRefs)
+      for (const sid of crossSectionIds) {
+        const secHits = lexical.search(searchQueries, {
+          sectionIds: new Set([sid]),
+          excludeUnitIds: hop2Excluded,
+          limit: 4,
+        })
+        for (const [rank, hit] of secHits.entries()) {
+          addHop2(hop2Ids, hit.unitId, { channel: 'cross-reference', rank })
+        }
+        if (!secHits.length) {
+          for (const [rank, u] of hierarchy.units.filter(u => u.sectionId === sid && !hop2Excluded.has(u.id)).slice(0, 3).entries()) {
+            addHop2(hop2Ids, u.id, { channel: 'cross-reference', rank })
+          }
+        }
+      }
+
+      const excludedTerms = new Set(sag2Tokenize([plan.standaloneQuery, ...plan.lexicalVariants].join(' ')))
+      const bridgeTerms = hop1Result?.bridgeTerms?.length
+        ? hop1Result.bridgeTerms
+        : lexical.topDistinctiveTerms(
+            selectedUnits.map(s => unitIndexById.get(s.unit.id)).filter((i): i is number => i !== undefined),
+            4,
+            excludedTerms,
+          )
+      if (bridgeTerms.length) {
+        const bridgeHits = lexical.search([bridgeTerms.join(' '), plan.standaloneQuery], {
+          excludeUnitIds: hop2Excluded,
+          limit: HOP2_CANDIDATE_LIMIT,
+        })
+        const sortedBridge = [...bridgeHits].sort((a, b) => {
+          const aVisited = visitedSectionIds.has(unitById.get(a.unitId)?.sectionId ?? '') ? 1 : 0
+          const bVisited = visitedSectionIds.has(unitById.get(b.unitId)?.sectionId ?? '') ? 1 : 0
+          return aVisited - bVisited || b.score - a.score
+        })
+        for (const [rank, hit] of sortedBridge.entries()) {
+          addHop2(hop2Ids, hit.unitId, { channel: 'bridge', rank })
+        }
+      }
+
+      if (!hop2Ids.length) {
+        sag2.stopReason = 'no-bridge'
+      } else {
+        let sufficient = false
+        if (hop1Result?.provisionalSufficient === true && expanded.length === 0) {
+          sufficient = true
+        } else {
+          const citable = selectedUnits.filter(s => splitEvidenceSentences(s.unit.text).length > 0)
+          if (citable.length) {
+            sag2.logicalDecisions = (sag2.logicalDecisions ?? 0) + 1
+            const suffResult = await decisionBackend.checkSufficient({
+              query: plan.standaloneQuery,
+              evidence: citable.map(s => toDecisionBlock(s.unit)),
+            })
+            if (isSystemOne) sag2.systemOneCalls += suffResult.transportCalls
+            sufficient = suffResult.sufficient
+            if (!sufficient && suffResult.bridgeTerms?.length) {
+              sag2.bridgeTerms.push(...suffResult.bridgeTerms)
+              const extraHits = lexical.search(suffResult.bridgeTerms, {
+                excludeUnitIds: hop2Excluded,
+                limit: 6,
+              })
+              for (const [rank, hit] of extraHits.entries()) {
+                addHop2(hop2Ids, hit.unitId, { channel: 'bridge', rank })
+              }
+            }
+          }
+        }
+
+        if (sufficient) {
+          sag2.stopReason = 'sufficient'
+        } else {
+          sag2.bridgeTerms.push(...bridgeTerms)
+          await runSelectionHop(hop2Ids, 2, remainingBudget)
+          sag2.stopReason = 'max-hops'
+        }
+      }
+    } else {
+      sag2.stopReason = remainingBudget <= 0 ? 'passage-limit' : 'max-hops'
+    }
+  }
+
+  const ordered = [...selectedUnits].sort((a, b) => a.unit.page - b.unit.page || a.unit.start - b.unit.start)
+  const evidenceCandidates: EvidenceCandidate[] = ordered.map(item => ({
+    documentId: index.paperId,
+    unitId: item.unit.id,
+    page: item.unit.page,
+    start: item.unit.start,
+    end: item.unit.end,
+    text: item.unit.text,
+    ...(item.unit.heading ? { heading: item.unit.heading } : {}),
+    ...(item.unit.box ? { region: item.unit.box } : {}),
+    spans: unitSpansRelative(item.unit),
+    score: item.score,
+    expanded: item.expanded,
+    origins: item.origins,
+  }))
+
+  const selected = ordered.map(({ unit }) => ({
+    nodeId: unit.id,
+    title: unit.heading ?? `第 ${unit.page + 1} 页`,
+    startPage: unit.page,
+    endPage: unit.page,
+    summary: '',
+    nodes: [],
+  }))
+
+  return {
+    context: ordered.map(({ unit }) => unit.text).join(CONTEXT_GROUP_SEPARATOR),
+    contextGroups: ordered.map(({ unit }) => ({
+      pieces: [{
+        page: unit.page,
+        text: unit.text,
+        ...(unit.box ? { region: unit.box } : {}),
+        spans: unitSpansRelative(unit),
+      }],
+    })),
+    sources: ordered.map(({ unit }) => [
+      unit.heading,
+      `第 ${unit.page + 1} 页`,
+    ].filter(Boolean).join(' · ')),
+    selected,
+    scores: [],
+    degraded: selected.length === 0,
+    llmCalled,
+    sag2: { ...sag2, candidateCount: reviewedUnitIds.size, selectedCount: selected.length },
+    evidenceCandidates,
+  }
+}
+
 export async function retrieveSag2(
   index: Sag2Index,
   query: string,
   llm: LLMFn,
-  { originalQuestion = query, maxHops = 2, maxPassages = 8, decision, systemOne, expand = llm => expandSag2Query(query, llm) }: Sag2Options = {},
-): Promise<RetrievalResult & { sag2: Sag2Diagnostics }> {
+  options: Sag2Options = {},
+): Promise<RetrievalResult & { sag2: Sag2Diagnostics; evidenceCandidates?: EvidenceCandidate[] }> {
+  const { originalQuestion = query, maxHops = 2, maxPassages = 8, decision, systemOne, hierarchicalDecision, expand = llm => expandSag2Query(query, llm) } = options
   if (!query.trim()) throw new Error('请输入检索问题。')
   if (!Number.isInteger(maxHops) || maxHops < 1 || !Number.isInteger(maxPassages) || maxPassages < 1) {
     throw new Error('SAG2 的检索跳数和段落上限必须为正整数。')
+  }
+
+  // Use the new hierarchical block-level orchestrator whenever `index.hierarchy` is present
+  // and no legacy test-injected `decision` or legacy `systemOne` override (without `hierarchicalDecision`) is supplied.
+  if (index.hierarchy && !decision && (!systemOne || hierarchicalDecision)) {
+    return retrieveHierarchical(index, index.hierarchy, query, llm, options)
   }
 
   let scorer = scorers.get(index)
@@ -309,7 +749,24 @@ export async function retrieveSag2(
   }))
   return {
     context: passages.map(passage => passage.text).join(CONTEXT_GROUP_SEPARATOR),
-    contextGroups: passages.map(passage => ({ pieces: [{ page: passage.page, text: passage.text }] })),
+    contextGroups: passages.map(passage => {
+      const pageSpans = index.spansByPage?.[passage.page]
+      const spans = pageSpans
+        ?.filter(span => span.start < passage.end && span.end > passage.start)
+        .map(span => ({
+          start: Math.max(0, span.start - passage.start),
+          end: Math.min(passage.text.length, span.end - passage.start),
+          box: span.box,
+        }))
+      return {
+        pieces: [{
+          page: passage.page,
+          text: passage.text,
+          ...(passage.box ? { region: passage.box } : {}),
+          ...(spans?.length ? { spans } : {}),
+        }],
+      }
+    }),
     sources: passages.map(passage => [
       passage.heading,
       `第 ${passage.page + 1} 页`,

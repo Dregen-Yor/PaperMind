@@ -6,7 +6,7 @@
 
 | 设置键 | 所有权与用途 |
 |---|---|
-| `llm_profiles` | 每个服务保存一次地址与凭据。`models` 是启用列表，`availableModels` 是候选列表，`custom` 标记自定义服务。`model` 是当前模型，缺少列表的旧配置按单模型使用。聊天框和默认模型共用选择，切换不改变进行中的请求快照。OpenAI 兼容接口和 Anthropic 需要 API Key，Ollama 可免填。论文与网页摘要都要求 OpenAI 兼容接口 |
+| `llm_profiles` | 未修改的出厂模板仅供界面使用，不写入服务列表。显式空数组表示没有服务，启动时不会从旧 `llm_config` 恢复凭据。每个服务保存一次地址与凭据。`models` 是启用列表，`availableModels` 是候选列表，`custom` 标记自定义服务。`model` 是当前模型，缺少列表的旧配置按单模型使用。聊天框和默认模型共用选择，切换不改变进行中的请求快照。OpenAI 兼容接口和 Anthropic 需要 API Key，Ollama 可免填。论文与网页摘要都要求 OpenAI 兼容接口 |
 | `chat_reasoning_mode` | PDF 与网页问答共享快速（fast）、自动（auto，默认）、深度（deep）三档。自动根据问题长度和关键词选择快速或标准推理。已适配的 DeepSeek 和 OpenAI 直连模型使用原生参数，其余配置在手动模式下使用回答提示。仅用于最终问答，不改变检索、标题和摘要。 |
 | `llm_profile_chat` | 当前对话配置 ID。仍选中缺少密钥的非 Ollama 出厂配置时，成功保存另一可用配置会自动切换 |
 | `sag2_decision_config` | 检索决策的模式、根地址、模型、自定义标记和独立 API Key 或对话配置 ID。未保存过配置时由对话模型决策，已保存的配置损坏时提示重新保存 |

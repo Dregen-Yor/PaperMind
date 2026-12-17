@@ -464,6 +464,17 @@ ${schema.slice(end)}`
 
 /** Fresh databases start directly at the current document-domain version. */
 export const DOCUMENT_SCHEMA = `${currentDocumentSchema(PREPARED_DOCUMENT_SCHEMA)}
+CREATE TABLE IF NOT EXISTS document_structures (
+  document_id        TEXT PRIMARY KEY,
+  source_hash        TEXT NOT NULL,
+  extraction_version TEXT NOT NULL,
+  structure_version  TEXT NOT NULL,
+  page_count         INTEGER NOT NULL CHECK (page_count > 0),
+  structure_json     TEXT NOT NULL,
+  outline_json       TEXT NOT NULL,
+  created_at         INTEGER NOT NULL,
+  FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS papermind_schema_versions (
   domain TEXT PRIMARY KEY,
   version INTEGER NOT NULL

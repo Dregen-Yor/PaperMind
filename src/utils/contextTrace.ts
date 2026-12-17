@@ -1,3 +1,5 @@
+import type { PdfBox } from '../types/pdfAnalysis'
+
 export const CONTEXT_GROUP_SEPARATOR = '\n\n---\n\n'
 
 export interface ContextTokenizer {
@@ -7,6 +9,9 @@ export interface ContextTokenizer {
 export interface ContextPiece {
   page: number
   text: string
+  region?: PdfBox
+  /** Block spans with UTF-16 offsets relative to `text`, used for sentence-level region lookup. */
+  spans?: Array<{ start: number; end: number; box: PdfBox }>
 }
 
 export interface ContextGroup {

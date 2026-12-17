@@ -1,8 +1,10 @@
 {
   "name": "papermind",
   "productName": "PaperMind",
-  "version": "0.1.0",
-  "description": "",
+  "version": "0.1.3",
+  "description": "PaperMind 文献阅读助手，支持 PDF 问答、图文摘要和网页阅读",
+  "author": "Dregen_Yor",
+  "license": "MIT",
   "main": "dist-electron/main.js",
   "packageManager": "npm@10.9.4",
   "engines": {
@@ -53,6 +55,8 @@
     "prebench:trees": "npm run verify:toolchain"
   },
   "devDependencies": {
+    "@electron/asar": "3.4.1",
+    "@huggingface/transformers": "3.8.1",
     "@types/better-sqlite3": "7.6.13",
     "@types/markdown-it": "14.1.2",
     "@types/node": "26.4.1",
@@ -62,6 +66,7 @@
     "electron": "44.11.3",
     "electron-builder": "24.13.3",
     "jsdom": "29.1.1",
+    "pdfjs-dist": "6.0.227",
     "tsx": "4.23.13",
     "typescript": "5.9.3",
     "vite": "6.4.3",
@@ -72,7 +77,6 @@
   },
   "dependencies": {
     "@element-plus/icons-vue": "2.3.2",
-    "@huggingface/transformers": "3.8.1",
     "better-sqlite3": "13.0.3",
     "docx-preview": "0.4.1",
     "dompurify": "3.4.12",
@@ -82,7 +86,6 @@
     "markdown-it": "14.3.0",
     "markdown-it-texmath": "1.0.0",
     "parse5": "8.0.1",
-    "pdfjs-dist": "6.0.227",
     "pinia": "3.0.4",
     "sharp": "0.34.5",
     "vue": "3.5.35",
@@ -93,10 +96,6 @@
     "directories": {
       "output": "release"
     },
-    "files": [
-      "dist/**/*",
-      "dist-electron/**/*"
-    ],
     "extraResources": [
       {
         "from": "assets/icons",
@@ -107,25 +106,64 @@
       }
     ],
     "asarUnpack": [
+      "dist-electron/*.mjs",
       "**/node_modules/better-sqlite3/**",
       "**/node_modules/sharp/**",
       "**/node_modules/@img/**"
     ],
     "linux": {
       "target": "AppImage",
+      "executableArgs": ["--papermind-open", "%f"],
+      "mimeTypes": [
+        "application/pdf",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "text/markdown",
+        "text/x-markdown"
+      ],
       "icon": "assets/icons/linux",
       "executableName": "com.papermind.app",
       "desktop": {
         "StartupWMClass": "com.papermind.app"
-      }
+      },
+      "files": [
+        "dist/**/*",
+        "dist-electron/{main.js,preload.js,pdfInspectorWorker.mjs,pdf.min.mjs,pdf.worker.min.mjs}",
+        "!bench{,/**/*}",
+        "!config/docling-service.json",
+        "!node_modules/@img/sharp-*linuxmusl-*{,/**/*}",
+        "!node_modules/better-sqlite3/prebuilds/!(linux-${arch}).node",
+        "!node_modules/!(@img|sharp|better-sqlite3|detect-libc|semver){,/**/*}",
+        "!node_modules/better-sqlite3/{deps,src}/**/*"
+      ]
     },
     "mac": {
       "target": "dmg",
-      "icon": "assets/icons/mac.icns"
+      "icon": "assets/icons/mac.icns",
+      "files": [
+        "dist/**/*",
+        "dist-electron/{main.js,preload.js,pdfInspectorWorker.mjs,pdf.min.mjs,pdf.worker.min.mjs}",
+        "!bench{,/**/*}",
+        "!config/docling-service.json",
+        "!node_modules/@img/sharp-*linuxmusl-*{,/**/*}",
+        "!node_modules/better-sqlite3/prebuilds/!(darwin-${arch}).node",
+        "!node_modules/!(@img|sharp|better-sqlite3|detect-libc|semver){,/**/*}",
+        "!node_modules/better-sqlite3/{deps,src}/**/*"
+      ]
     },
+    "nsis": { "include": "scripts/windows-open.nsh" },
     "win": {
       "target": "nsis",
-      "icon": "assets/icons/win.ico"
+      "icon": "assets/icons/win.ico",
+      "files": [
+        "dist/**/*",
+        "dist-electron/{main.js,preload.js,pdfInspectorWorker.mjs,pdf.min.mjs,pdf.worker.min.mjs}",
+        "!bench{,/**/*}",
+        "!config/docling-service.json",
+        "!node_modules/@img/sharp-*linuxmusl-*{,/**/*}",
+        "!node_modules/better-sqlite3/prebuilds/!(win32-${arch}).node",
+        "!node_modules/!(@img|sharp|better-sqlite3|detect-libc|semver){,/**/*}",
+        "!node_modules/better-sqlite3/{deps,src}/**/*"
+      ]
     },
     "afterPack": "scripts/check-packaged-runtime.cjs"
   }

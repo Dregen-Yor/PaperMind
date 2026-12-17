@@ -133,6 +133,7 @@
 
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useLibraryWorkspaceStore } from '../stores/libraryWorkspace'
 import { routeLocationKey } from 'vue-router'
 import { Delete } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -162,6 +163,10 @@ function currentNavigation() {
 const qa = useWebQa(currentNavigation)
 const history = useWebPageHistory(window.preview, window.db.webQa, qa)
 const webSummary = useWebSummary(history.selectedPage, history.currentSource, currentNavigation)
+const workspace = useLibraryWorkspaceStore()
+watch([qa.busy, webSummary.busy], ([asking, summarizing]) => {
+  workspace.webBusy = asking || summarizing
+}, { immediate: true, flush: 'sync' })
 const qaPanel = ref<InstanceType<typeof WebQaPanel>>()
 let contextVersion = 0
 const resolvingQuestion = ref(false)
@@ -424,10 +429,17 @@ async function openUrl(url: string) {
     const page = await history.openExplicit(url, measuredBounds())
     if (version === routeVersion) syncAddress(page.lastFinalUrl)
   } catch (cause) {
-    if (mounted && version === routeVersion && !superseded(cause) && !previewState.value.error) inputError.value = cause instanceof Error ? cause.message : '网页未能打开，请重试。'
+    if (mounted && version === routeVersion && !superseded(cause) && !previewState.value.error) inputError.value = addressFailure(cause)
   } finally {
     if (version === routeVersion) restoringHistory.value = false
   }
+}
+function addressFailure(cause: unknown) {
+  const message = cause instanceof Error ? cause.message : ''
+  if (message.includes('ERR_NAME_NOT_RESOLVED')) return '无法解析域名，请检查网址拼写和网络连接。'
+  if (message.includes('ERR_CERT_')) return '网站证书验证失败，请核对网址。'
+  if (!message || /remote method|net::|IPC|invoke/i.test(message)) return '网页未能打开，请检查 HTTPS 地址和网络后重试。'
+  return message
 }
 async function openAddress() {
   cancelRouteRestore()
@@ -473,7 +485,7 @@ async function selectPage(id: string) {
     if (!mounted || version !== routeVersion) return
     await restorePage(id, version)
   } catch (cause) {
-    if (mounted && version === routeVersion && !superseded(cause) && !previewState.value.error) inputError.value = cause instanceof Error ? cause.message : '网页暂时无法打开'
+    if (mounted && version === routeVersion && !superseded(cause) && !previewState.value.error) inputError.value = addressFailure(cause)
   } finally {
     if (version === routeVersion) restoringHistory.value = false
   }
@@ -541,7 +553,7 @@ onMounted(async () => {
       changeContext()
       history.invalidateNavigation()
     }
-    previewState.value = next
+    previewState.value = next.error ? { ...next, error: addressFailure(new Error(next.error)) } : next
     if (next.visible || next.loading) reading.value = true
     if (changed || previous.loading !== next.loading || previous.error !== next.error) {
       webSummary.navigationChanged(next.url, next.visible && !next.loading && !next.error, !!next.error)
@@ -565,6 +577,7 @@ onMounted(async () => {
   void restoreRoute()
 })
 onBeforeUnmount(() => {
+  workspace.webBusy = false
   mounted = false
   routeVersion++
   history.clearSelection()

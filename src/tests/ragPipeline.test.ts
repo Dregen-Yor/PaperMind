@@ -173,7 +173,7 @@ describe('SAG2 pipeline', () => {
       [{ ...paper, documentId: 'paper', paperLabel: 'Laser study' }],
       '激光', [], llm, generate, 'system', { retrievalMode: 'sag2' }, { sag2Decision: decision },
     )
-    expect(result.context).toBe('[Paper: Laser study]\n[S1] Laser cavity evidence')
+    expect(result.context).toBe('[Paper: Laser study]\n第 2 页\n[S1] Laser cavity evidence')
     expect(generate).toHaveBeenCalledWith(expect.arrayContaining([
       expect.objectContaining({ role: 'system', content: expect.stringContaining('只能引用参考内容中实际出现的编号') }),
     ]))

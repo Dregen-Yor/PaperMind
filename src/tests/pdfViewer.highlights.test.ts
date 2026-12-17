@@ -864,11 +864,21 @@ describe('PDF reading position and direct page entry', () => {
     await flushPromises()
     expect((input.element as HTMLInputElement).value).toBe('3')
     expect((wrapper!.get('.pdf-scroll').element as HTMLElement).scrollTop).toBe(1668)
-    for (const invalid of ['', '1.5', '99', '0']) {
+    await input.setValue('abc')
+    await input.trigger('blur')
+    expect(wrapper!.get('.page-input-error').text()).toContain('已恢复')
+    expect((input.element as HTMLInputElement).value).toBe('3')
+    await input.trigger('focus')
+    expect(wrapper!.find('.page-input-error').exists()).toBe(false)
+    for (const invalid of ['', '1.5', '99', '0', 'abc', '  ']) {
       await input.setValue(invalid)
       await input.trigger('keydown', { key: 'Enter' })
       expect((wrapper!.get('.pdf-scroll').element as HTMLElement).scrollTop).toBe(1668)
       expect(wrapper!.find('[role="alert"]').exists()).toBe(true)
+      expect(input.attributes('aria-invalid')).toBe('true')
+      await input.trigger('blur')
+      expect((input.element as HTMLInputElement).value).toBe('3')
+      expect(input.attributes('aria-invalid')).toBe('false')
     }
   })
   it('gives explicit navigation priority over a saved position and clamps it to actual page count', async () => {

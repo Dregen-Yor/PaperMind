@@ -18,6 +18,11 @@ export const useLibraryWorkspaceStore = defineStore('libraryWorkspace', () => {
   const statusFilter = ref<LibraryFilters['status']>('all')
   const typeFilter = ref<LocalDocumentType | 'all'>('all')
   const sortOrder = ref<LibraryFilters['sort']>('recent')
+  const webBusy = ref(false)
+  const metadataResult = ref('')
+  const metadataProgress = ref('')
+  const stopFill = ref(false)
+  const metadataBusy = ref(false)
   const deletions = ref<DeleteTask[]>([])
   const timers = new Map<string, ReturnType<typeof setTimeout>>()
 
@@ -32,6 +37,13 @@ export const useLibraryWorkspaceStore = defineStore('libraryWorkspace', () => {
     if (deletions.value.some(task => task.paper.id === paper.id)) return
     deletions.value.push({ paper, state: 'waiting', error: '' })
     timers.set(paper.id, setTimeout(() => { void commitDelete(paper.id) }, 5000))
+  }
+
+  function prepareOpen(id: string) {
+    if (deletions.value.some(task => task.paper.id === id && task.state === 'deleting')) return false
+    undoDelete(id)
+    dismissDeleteError(id)
+    return true
   }
 
   function undoDelete(id: string) {
@@ -64,7 +76,7 @@ export const useLibraryWorkspaceStore = defineStore('libraryWorkspace', () => {
   }
 
   return {
-    activeKbId, searchQuery, statusFilter, typeFilter, sortOrder, deletions,
-    ensureKnowledgeBase, scheduleDelete, undoDelete, commitDelete, dismissDeleteError,
+    activeKbId, searchQuery, statusFilter, typeFilter, sortOrder, deletions, metadataBusy, metadataResult, metadataProgress, stopFill, webBusy,
+    ensureKnowledgeBase, prepareOpen, scheduleDelete, undoDelete, commitDelete, dismissDeleteError,
   }
 })

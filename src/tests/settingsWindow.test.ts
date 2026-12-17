@@ -6,9 +6,11 @@ import { useChatStore } from '../stores/chat'
 import { settingsOpen } from '../composables/useSettingsWindow'
 
 let wrapper: VueWrapper
-function setup() {
+function setup(configured = false) {
   const pinia = createPinia()
   const store = useChatStore(pinia)
+  if (configured) store.profiles = [{ ...store.chatProfile, name: 'DeepSeek', provider: 'openai',
+    baseUrl: 'https://api.deepseek.com', apiKey: 'test', model: 'demo' }]
   settingsOpen.value = true
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }))
   wrapper = mount(SettingsWindow, {
@@ -83,4 +85,38 @@ it('tests the LLM endpoint without adding or enabling the discovered model', asy
   expect(wrapper.get('.status').text()).toBe('连接成功')
   expect(wrapper.text()).toContain('已启用 0')
   expect(wrapper.text()).not.toContain('unexpected')
+})
+
+it('allows undoing a manual model without losing other edits or activating an unconfigured service', async () => {
+  const store = setup()
+  await wrapper.get('.add').trigger('click')
+  const input = wrapper.get('[placeholder="输入模型 ID"]')
+  await input.setValue(' ')
+  await input.trigger('keydown.enter')
+  expect(wrapper.get('.error').text()).toContain('模型 ID')
+  await input.setValue('manual')
+  await input.trigger('keydown.enter')
+  expect(wrapper.get('[aria-label="manual"]').attributes('aria-checked')).toBe('false')
+  await wrapper.get('[aria-label="manual"]').trigger('click')
+  expect(wrapper.get('.error').text()).toContain('服务')
+  await wrapper.get('#service-key').setValue('test')
+  await wrapper.get('[aria-label="移除 manual"]').trigger('click')
+  expect(wrapper.find('.model').exists()).toBe(false)
+  expect((wrapper.get('#service-key').element as HTMLInputElement).value).toBe('test')
+  await wrapper.get('.add').trigger('click')
+  await wrapper.get('[placeholder="输入模型 ID"]').setValue('correct')
+  await wrapper.get('.primary').trigger('click')
+  await flushPromises()
+  expect(store.chatProfile.models).toEqual(['correct'])
+})
+
+it('copies a preset endpoint into an independent custom service without credentials', async () => {
+  const store = setup(true)
+  expect((wrapper.get('#service-key').element as HTMLInputElement).value).toBe('test')
+  await wrapper.get('[data-copy-preset]').trigger('click')
+  await flushPromises()
+  expect((wrapper.get('#base-url').element as HTMLInputElement).value).toBe('https://api.deepseek.com')
+  expect(wrapper.get('#base-url').attributes('readonly')).toBeUndefined()
+  expect((wrapper.get('#service-key').element as HTMLInputElement).value).toBe('')
+  expect(store.profiles).toHaveLength(1)
 })

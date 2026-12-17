@@ -47,6 +47,7 @@ export type DocumentPosition =
 export interface DocumentLocation {
   position: DocumentPosition
   /** Saved PDF highlight within this document, independent of repeated quote text. */
+  searchOffset?: number
   highlightId?: string
   quote?: string
   /** Normalized page evidence bounds; ignored by flow renderers. */
@@ -64,6 +65,7 @@ export type DocumentErrorCode =
   | 'UNSUPPORTED_FORMAT'
   | 'INVALID_SIGNATURE'
   | 'CORRUPT_DOCUMENT'
+  | 'PDF_EMPTY'
   | 'PDF_PASSWORD_PROTECTED'
   | 'RESOURCE_MISSING'
   | 'ACCESS_DENIED'
@@ -91,7 +93,7 @@ export interface DocumentResourceWarning {
 }
 
 export type DocumentImportResult =
-  | { success: true; outcome: 'created' | 'existing' | 'repaired'; document: LocalDocument; warnings?: DocumentResourceWarning[] }
+  | { success: true; outcome: 'created' | 'existing' | 'repaired'; document: LocalDocument; sourceName?: string; pageCount?: number; warnings?: DocumentResourceWarning[] }
   | { success: false; sourceName: string; error: DocumentError }
 
 export type DocumentMetadataPatch = Partial<Pick<LocalDocument,

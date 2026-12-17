@@ -39,7 +39,7 @@
 | `visualSummary.ts` | PDF 摘要材料与目录准备、生成队列、引用解析、报告保存、续写和取消 |
 
 - [ragPipeline.ts](../../src/utils/ragPipeline.ts) 编排多论文检索与生成。`src/utils/sag2/` 管理索引、BM25 和证据决策。[providerStreams.ts](../../src/utils/providerStreams.ts) 校验各服务的流式结束标记。
-- [multimodalPdfSummary.ts](../../src/utils/multimodalPdfSummary.ts) 独立缓存逐页材料和可引用对象目录。主进程与渲染进程共用 [pdfSummaryCatalog.ts](../../src/utils/pdfSummaryCatalog.ts) 校验目录格式和版本。[parsedSummary.ts](../../src/utils/parsedSummary.ts) 为论文和网页分别构造模型输入。
+- [multimodalPdfSummary.ts](../../src/utils/multimodalPdfSummary.ts) 生成临时逐页材料并持久化可引用对象目录。主进程与渲染进程共用 [pdfSummaryCatalog.ts](../../src/utils/pdfSummaryCatalog.ts) 校验目录格式和版本。[parsedSummary.ts](../../src/utils/parsedSummary.ts) 为论文和网页分别构造模型输入。
 - `src/composables/` 下的 `useWebPageHistory.ts`、`useWebQa.ts`、`useWebSummary.ts` 分别协调网页身份、问答轮次与摘要历史，直接调用对应桥接接口。
 
 ### PDF 摘要的两阶段解析
@@ -68,12 +68,12 @@ PDF 问答仍走 SAG2。
 
 [electron/main.ts](../../electron/main.ts) 负责单实例、窗口和协议注册。[documentImport.ts](../../electron/documentImport.ts) 协调原生选择、内容检查和补回。[documentProtocol.ts](../../electron/documentProtocol.ts) 只读受管文件。[documentFiles.ts](../../electron/documentFiles.ts) 协调目录变更和 SQL 提交。[webPreview.ts](../../electron/webPreview.ts) 按主窗口管理网页视图，委托 [liveWebSource.ts](../../electron/liveWebSource.ts) 冻结实时来源、[webSummaryCapture.ts](../../electron/webSummaryCapture.ts) 准备摘要材料。
 
-[electron/db/index.ts](../../electron/db/index.ts) 初始化 SQLite、协调迁移与恢复，组装仓库和 PDF 类型检查。[当前 schema](../../electron/db/schema.ts) 有 22 张表。旧网页表仅作为迁移输入。
+[electron/db/index.ts](../../electron/db/index.ts) 初始化 SQLite、协调迁移与恢复，组装仓库和 PDF 类型检查。[当前 schema](../../electron/db/schema.ts) 有 23 张表。旧网页表仅作为迁移输入。
 
 | 用途 | 表名 |
 |---|---|
 | 文献库与批注 | `knowledge_bases`、`documents`、`document_resources`、`highlights` |
-| 对话、配置与索引 | `conversations`、`messages`、`settings`、`document_indexes` |
+| 对话、配置与索引 | `conversations`、`messages`、`settings`、`document_structures`、`document_indexes` |
 | 论文摘要 | `document_abstracts`、`document_summary_records`、`document_summary_assets` |
 | 网页历史 | `web_pages`、`web_qa_sessions`、`web_qa_messages`、`web_summaries`、`web_summary_assets` |
 | 历史数据兼容 | `document_trees`、`document_parses`、`document_assets`、`abstract_checkpoints` |
@@ -81,22 +81,25 @@ PDF 问答仍走 SAG2。
 
 ## IPC Surface
 
-`window.db` 暴露 13 个 namespace，共 60 个调用通道。`window.preview` 另有 10 个调用通道。下表列出全部 70 个调用的命名空间和通道后缀。
+Linux 桌面入口使用 `--papermind-open %f`，Windows 的“打开方式”使用 `--papermind-open "%1"`。主进程串行处理首次启动及后续实例请求，用户在原生对话框选择知识库后，按指定知识库执行导入校验。单向事件 `document:opened` 只向主窗口传文档 ID，页面重新读取记录后打开阅读器。
+
+`window.db` 暴露 14 个 namespace，共 66 个调用通道。`window.preview` 另有 10 个调用通道。下表列出全部 76 个调用的命名空间和通道后缀。
 
 | namespace | 通道后缀 |
 |---|---|
-| `document` | `list`、`get`、`update`、`selectAndImport`、`remove`、`sourceUrl`、`readPdfSource`、`resources`、`repair`、`openSource`、`openExternalUrl` |
+| `document` | `list`、`get`、`update`、`selectAndImport`、`remove`、`sourceUrl`、`readPdfSource`、`inspectMetadata`、`fillPdfMetadata`、`resources`、`repair`、`openSource`、`openExternalUrl` |
+| `documentStructure` | `get`、`put` |
 | `documentSummary` | `get`、`save`、`saveAsset`、`readAsset` |
 | `webQa` | `upsertPage`、`listPages`、`getPage`、`listSessions`、`getSession`、`createSession`、`appendTurn`、`updateMessage`、`removeSession`、`removePage` |
 | `webSummary` | `listByPage`、`get`、`start`、`complete`、`fail`、`cancel`、`remove`、`readAsset` |
 | `docling` | `readAsset` |
 | `paperAbstract` | `get`、`save` |
-| `kb` | `list`、`create`、`remove` |
+| `kb` | `list`、`create`、`rename`、`remove` |
 | `chat` | `listConversations`、`createConversation`、`updateConversation`、`removeConversation`、`addMessage`、`updateMessage` |
 | `highlight` | `listByDocument`、`create`、`remove`、`update` |
 | `jev` | `request`、`cancel` |
 | `settings` | `get`、`set` |
-| `data` | `export`、`export-file`、`clear`、`import` |
+| `data` | `export`、`export-file`、`counts`、`clear`、`import` |
 | `index` | `list`、`get`、`set` |
 | `preview` | `open`、`setBounds`、`back`、`forward`、`reload`、`close`、`openExternal`、`readCurrentSource`、`locateCitation`、`prepareSummary` |
 
@@ -107,7 +110,7 @@ PDF 问答仍走 SAG2。
 `paperAbstract` 以文档 ID 存取论文摘要报告。`documentSummary` 按 `paper` 来源存取材料、任务和报告，数据库及备份中的来源类型为 `document`。结构化摘要复用已有 IPC 通道。
 
 - `paperAbstract:save(report, native)` 传入展示报告及解析报告。主进程校验 PDF 类型后，调用[摘要仓库](../../electron/db/documentSummary.ts)的 `publish`，在同一 SQLite 事务中保存两份报告和任务完成标记。省略第二个参数时保留原有单份报告写入路径。
-- `documentSummary:readAsset(id, sourceId)` 传入文档 ID 时检查 PDF 类型和素材归属。恢复页图缓存时提供文档 ID。仅传素材 ID 的读取方式仍兼容旧调用，`docling:readAsset` 仅用于本地历史图片。网页图片用 `webSummary:readAsset` 核对摘要与素材 ID。
+- `documentSummary:readAsset(id, sourceId)` 传入文档 ID 时检查 PDF 类型和素材归属。读取旧版页图缓存时提供文档 ID。仅传素材 ID 的读取方式仍兼容旧调用，`docling:readAsset` 仅用于本地历史图片。网页图片用 `webSummary:readAsset` 核对摘要与素材 ID。
 
 修改通道时，对照 [IPC 契约](../../src/types/ipcContract.ts)、[preload](../../electron/preload.ts)、[处理器](../../electron/ipc.ts)、`src/types/db.d.ts` 和 `src/types/webPreview.d.ts`。同步维护 `src/tests/setup.ts`、`src/tests/ipcContract.types.ts` 与 `src/tests/ipcContract.scenario.test.ts`。
 
@@ -118,3 +121,8 @@ PDF 问答仍走 SAG2。
 `npm run bench:pdf-speed` 在 Node 中复用论文材料准备与引用解析，默认离线规划单请求和分节并行实验。仅显式使用 `--live` 时通过 `BENCH_LLM_API_KEY` 向 DeepSeek 发送论文材料。实验不读应用设置或历史报告，不改变桌面端生成逻辑。计时口径和质量核对见[速度与引用对照](../../bench/README.md#论文摘要速度与引用对照)。
 
 `npm run bench:product` 保留 E-k5 与 Docling 的历史评测路径，`--smoke` 使用合成输入和固定输出。该结果不能代表当前桌面 SAG2/JEV 检索、本地多模态论文摘要或 GUI/IPC 验收。评测服务约束见[配置](./configuration.md)。
+
+
+### 桌面构建边界
+
+桌面构建仅启用 SAG2。Vite 检查渲染进程、主进程和 preload 的输出模块，禁止引入评测入口和专用检索实现。PDF.js 在构建时打入网页资源，Node Canvas、Transformers 和 ONNX 只供开发与评测使用。各平台的打包白名单只复制桌面构建输出及 SQLite、Sharp 所需运行时。打包后检查 ASAR 根目录、实际依赖和目标平台原生库，并在打包应用内运行 SQLite 和 Sharp 探针。

@@ -1,6 +1,7 @@
-import type { PDFPageProxy, PageViewport } from 'pdfjs-dist/legacy/build/pdf.mjs'
+import type { PDFPageProxy } from 'pdfjs-dist/legacy/build/pdf.mjs'
 import type { PdfBox, PdfLayoutPage } from '../types/pdfAnalysis'
 import { extractPdfLayout } from './pdfLayout'
+import { openPdf, paintPdfPage } from './pdfRender'
 import { MAX_CROPPED_SUMMARY_IMAGES, MAX_SUMMARY_PDF_PAGES } from './pdfSummaryCatalog'
 import type { VisualSummaryPage } from './visualSummary'
 
@@ -38,36 +39,94 @@ export function checkSummaryPdfImageBudget(bytes: number) {
   }
 }
 
-/** Dynamic loading avoids PDF.js side effects in stores which only read cached summaries. */
-async function openPdf(base64: string, signal?: AbortSignal) {
-  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
+/** Render only the requested 0-based page indexes as JPEGs (e.g. scanned Quick fallback). */
+export async function renderPdfPageImages(
+  base64: string,
+  pageIndexes: readonly number[],
+  onProgress?: (label: string) => void,
+  signal?: AbortSignal,
+): Promise<VisualSummaryPage[]> {
   signal?.throwIfAborted()
-  pdfjs.GlobalWorkerOptions.workerSrc = './pdf.worker.min.mjs'
-  const binary = atob(base64.replace(/^data:application\/pdf;base64,/, ''))
-  const loading = pdfjs.getDocument({ data: Uint8Array.from(binary, c => c.charCodeAt(0)) })
-  return { pdfjs, loading }
+  const unique = [...new Set(pageIndexes)].filter(index => Number.isInteger(index) && index >= 0).sort((a, b) => a - b)
+  if (!unique.length) return []
+  const { loading } = await openPdf(base64, signal)
+  try {
+    const pdf = await loading.promise
+    signal?.throwIfAborted()
+    const pages: VisualSummaryPage[] = []
+    let imageBytes = 0
+    for (const [position, pageIndex] of unique.entries()) {
+      if (pageIndex >= pdf.numPages) continue
+      onProgress?.(`渲染原文页面 ${position + 1}/${unique.length}`)
+      const page = await pdf.getPage(pageIndex + 1)
+      const canvas = document.createElement('canvas')
+      try {
+        signal?.throwIfAborted()
+        const original = page.getViewport({ scale: 1 })
+        const viewport = page.getViewport({ scale: MULTIMODAL_PDF_LONG_EDGE / Math.max(original.width, original.height) })
+        canvas.width = Math.ceil(viewport.width)
+        canvas.height = Math.ceil(viewport.height)
+        await paintPdfPage(page, viewport, canvas, signal)
+        const data = canvas.toDataURL('image/jpeg', MULTIMODAL_PDF_JPEG_QUALITY)
+        imageBytes += countSummaryImageBytes(data)
+        checkSummaryPdfImageBudget(imageBytes)
+        pages.push({ page: pageIndex, width: canvas.width, height: canvas.height, data })
+      } finally {
+        canvas.width = 0
+        canvas.height = 0
+        page.cleanup()
+      }
+    }
+    return pages
+  } finally {
+    await loading.destroy()
+  }
 }
 
-async function paint(
-  page: PDFPageProxy, viewport: PageViewport, canvas: HTMLCanvasElement, signal?: AbortSignal,
-  record = false, transform?: number[],
-) {
+/** Image-only full-page renderer for Deep Summary (no text/layout re-extraction). */
+export async function renderFullPdfImages(
+  base64: string,
+  expectedPageCount?: number,
+  onProgress?: (label: string) => void,
+  signal?: AbortSignal,
+): Promise<VisualSummaryPage[]> {
   signal?.throwIfAborted()
-  const context = canvas.getContext('2d')
-  if (!context) throw new Error('无法渲染 PDF 原文页面')
-  // Display intent waits for animation frames that Chromium pauses in hidden windows.
-  const render = page.render({
-    canvasContext: context, canvas, viewport, intent: 'print', transform,
-    recordImages: record, recordOperations: record,
-  })
-  const stop = () => render.cancel()
-  signal?.addEventListener('abort', stop, { once: true })
+  if (expectedPageCount !== undefined && expectedPageCount > MAX_SUMMARY_PDF_PAGES) {
+    throw new Error('文档超过本次完整视觉摘要的 120 页上限，未省略任何页面')
+  }
+  const { loading } = await openPdf(base64, signal)
   try {
-    await render.promise
-    return render
-  } finally {
-    signal?.removeEventListener('abort', stop)
+    const pdf = await loading.promise
     signal?.throwIfAborted()
+    if (pdf.numPages > MAX_SUMMARY_PDF_PAGES) {
+      throw new Error('文档超过本次完整视觉摘要的 120 页上限，未省略任何页面')
+    }
+    const pages: VisualSummaryPage[] = []
+    let imageBytes = 0
+    for (let i = 1; i <= pdf.numPages; i++) {
+      onProgress?.(`渲染原文页面 ${i}/${pdf.numPages}`)
+      const page = await pdf.getPage(i)
+      const canvas = document.createElement('canvas')
+      try {
+        signal?.throwIfAborted()
+        const original = page.getViewport({ scale: 1 })
+        const viewport = page.getViewport({ scale: MULTIMODAL_PDF_LONG_EDGE / Math.max(original.width, original.height) })
+        canvas.width = Math.ceil(viewport.width)
+        canvas.height = Math.ceil(viewport.height)
+        await paintPdfPage(page, viewport, canvas, signal)
+        const data = canvas.toDataURL('image/jpeg', MULTIMODAL_PDF_JPEG_QUALITY)
+        imageBytes += countSummaryImageBytes(data)
+        checkSummaryPdfImageBudget(imageBytes)
+        pages.push({ page: i - 1, width: canvas.width, height: canvas.height, data })
+      } finally {
+        canvas.width = 0
+        canvas.height = 0
+        page.cleanup()
+      }
+    }
+    return pages
+  } finally {
+    await loading.destroy()
   }
 }
 
@@ -103,7 +162,7 @@ export async function renderSummaryPdf(
         let rendered = false
         if (record && content) {
           try {
-            const render = await paint(page, viewport, canvas, signal, true)
+            const render = await paintPdfPage(page, viewport, canvas, signal, true)
             rendered = true
             layout = await extractPdfLayout(page, i - 1, content, viewport, pdfjs.OPS, signal, render)
             remaining = applyPdfLayoutBudget(layout, remaining)
@@ -113,7 +172,7 @@ export async function renderSummaryPdf(
             if (!rendered) canvas.width = Math.ceil(viewport.width)
           }
         }
-        if (!rendered) await paint(page, viewport, canvas, signal)
+        if (!rendered) await paintPdfPage(page, viewport, canvas, signal)
         if (includeLayout && !layout) {
           layout = { page: i - 1, width: viewport.width, height: viewport.height, rotation: viewport.rotation ?? 0,
             elements: [], warnings: [record ? 'graphics-incomplete' : 'layout-truncated'] }
@@ -168,7 +227,6 @@ export async function renderPdfRegions(
   try {
     const pdf = await loading.promise
     signal?.throwIfAborted()
-    if (pdf.numPages > MAX_SUMMARY_PDF_PAGES) return
     const seen = new Set<string>()
     for (const { id, page: index, box } of regions) {
       signal?.throwIfAborted()
@@ -190,7 +248,7 @@ export async function renderPdfRegions(
         if (!(w >= 1 && h >= 1 && w <= REGION_LONG_EDGE + 0.01 && h <= REGION_LONG_EDGE + 0.01)) continue
         canvas.width = Math.round(w)
         canvas.height = Math.round(h)
-        await paint(page, viewport, canvas, signal, false, [1, 0, 0, 1, -x * viewport.width, -y * viewport.height])
+        await paintPdfPage(page, viewport, canvas, signal, false, [1, 0, 0, 1, -x * viewport.width, -y * viewport.height])
         if (!hasVisibleContent(canvas)) continue
         const data = canvas.toDataURL('image/jpeg', 0.94)
         if (data.startsWith('data:image/jpeg;base64,') && countSummaryImageBytes(data) <= 12 * 1024 * 1024) {

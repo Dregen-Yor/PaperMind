@@ -108,7 +108,12 @@ function validateTurn(input: WebQaTurnInput) {
 }
 
 export function createLiveWebQaRepository(db: Database.Database) {
-  const pageQuery = `SELECT p.*,
+  const pageQuery = `SELECT p.id,p.entry_url,p.last_final_url,p.created_at,p.last_opened_at,
+    CASE WHEN trim(p.title) IN ('',p.entry_url,p.last_final_url) THEN COALESCE(
+      (SELECT trim(r.source_title) FROM web_summaries r
+       WHERE r.page_id=p.id AND r.source_url=p.last_final_url AND r.status='completed'
+         AND trim(r.source_title) NOT IN ('',p.entry_url,p.last_final_url)
+       ORDER BY r.source_read_at DESC,r.id DESC LIMIT 1), p.title) ELSE p.title END AS title,
     (SELECT COUNT(*) FROM web_qa_sessions s WHERE s.page_id=p.id) AS session_count,
     (SELECT COUNT(*) FROM web_summaries r WHERE r.page_id=p.id) AS summary_count
     FROM web_pages p`

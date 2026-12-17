@@ -13,6 +13,7 @@ export interface DocumentOutlineItem {
 }
 
 export interface DocumentSearchResult {
+  matchStart?: number
   id: string
   text: string
   location: DocumentLocation
@@ -41,7 +42,7 @@ export interface DocumentRendererExpose {
   fitToWidth?(): Promise<void> | void
   load(source: DocumentDescriptor, generation: number, context: DocumentRendererContext): Promise<void>
   outline(): Promise<DocumentOutlineItem[]>
-  search(query: string, onIncomplete?: (skippedPages: number) => void): Promise<DocumentSearchResult[]>
+  search(query: string, onIncomplete?: (skippedPages: number) => void, current?: () => boolean): Promise<DocumentSearchResult[]>
   navigate(location: DocumentLocation): Promise<void>
   getPosition(): DocumentPosition
   restorePosition(position: DocumentPosition): Promise<void>
@@ -86,6 +87,7 @@ export const documentErrorPresentation: Record<DocumentErrorCode, { message: str
   UNSUPPORTED_FORMAT: { message: '暂不支持此格式。支持 PDF、DOCX 和 Markdown。', actions: ['back'] },
   INVALID_SIGNATURE: { message: '文件内容与格式不符，请重新导入。', actions: ['reimport', 'back'] },
   CORRUPT_DOCUMENT: { message: '文档已损坏，请重新导入或在外部应用中打开。', actions: ['reimport', 'open-external'] },
+  PDF_EMPTY: { message: 'PDF 没有可读取的页面', actions: ['back'] },
   PDF_PASSWORD_PROTECTED: {
     message: '该 PDF 受密码保护，当前不支持直接打开加密 PDF。请使用外部应用打开，或先解密再导入。',
     actions: ['open-external', 'back'],
@@ -245,7 +247,7 @@ export function useDocumentReader(options: {
       if (!current(candidate)) return
       candidate.ready = true
       transition({ type: 'READY', generation: candidate.generation })
-      void refreshOutline(candidate)
+      if (activeDocument.value?.type !== 'pdf') void refreshOutline(candidate)
     } catch (error) {
       reportError(error, candidate.generation)
     }
@@ -322,7 +324,7 @@ export function useDocumentReader(options: {
     try {
       const found = await candidate.adapter.search(query, skippedPages => {
         if (isCurrent()) searchError.value = `有 ${skippedPages} 页文字提取失败，搜索结果可能不完整。请重试。`
-      })
+      }, () => !!isCurrent())
       if (isCurrent()) results.value = found
     } catch {
       if (isCurrent()) searchError.value = '搜索失败，请重试。'
@@ -374,6 +376,11 @@ export function useDocumentReader(options: {
     canFitWidth: computed(() => !!activeRenderer.value?.fitToWidth),
     fitToWidth: () => run(adapter => adapter.fitToWidth?.(), 'zoom'),
     busy: computed(() => state.value.phase === 'loading' || state.value.phase === 'reloading'),
+    requestOutline() {
+      if (session?.ready && activeDocument.value?.type === 'pdf' && !outline.value.length && outlineStatus.value !== 'loading') {
+        void refreshOutline(session)
+      }
+    },
     attach, reportError, search, persist, reload,
     navigate: (location: DocumentLocation) => run(adapter => adapter.navigate(location)),
     turnPage: (delta: number) => run(adapter => {

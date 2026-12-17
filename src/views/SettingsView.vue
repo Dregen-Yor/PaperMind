@@ -64,7 +64,11 @@
         <div class="action-row">
           <el-button @click="exportDialogVisible = true">导出数据</el-button>
           <el-button :disabled="restoreBusy" @click="triggerImport">从备份恢复</el-button>
-          <el-button type="danger" plain @click="clearData">清空所有数据</el-button>
+          <el-button type="danger" plain :disabled="restoreBusy || exporting" @click="previewClear">清空所有数据</el-button>
+        </div>
+        <div v-if="backupReadError" class="restore-error" role="alert">
+          无法读取备份，请检查文件是否完整、格式是否受支持，然后重新选择。
+          <el-button text aria-label="关闭备份错误" @click="backupReadError = false">关闭</el-button>
         </div>
         <input
           ref="importInput"
@@ -74,6 +78,24 @@
           @change="onImportFile"
         />
       </section>
+
+      <el-dialog :append-to-body="!!section" :model-value="!!clearCounts" title="清空所有数据" width="520px"
+        :close-on-click-modal="false" :close-on-press-escape="!restoreBusy" :show-close="!restoreBusy" @close="cancelClear">
+        <div v-if="clearCounts" data-test="clear-preview" class="restore-preview">
+          <p><strong>清空后无法撤销。建议先导出备份。</strong></p>
+          <p>将删除 {{ clearCounts.knowledgeBases }} 个知识库、{{ clearCounts.documents }} 份文档、
+            {{ clearCounts.highlights }} 条高亮与笔记、{{ clearCounts.conversations }} 段对话、
+            {{ clearCounts.webPages }} 个网页和 {{ clearCounts.summaries }} 条摘要记录。</p>
+          <p>阅读位置、网页缓存、设置和密钥也会清除。备份默认不含密钥和令牌。</p>
+          <p v-if="clearNotice" role="status">{{ clearNotice }}</p>
+          <p v-if="restoreError" class="restore-error" role="alert">{{ restoreError }}</p>
+        </div>
+        <template #footer>
+          <el-button :disabled="restoreBusy" @click="cancelClear">取消</el-button>
+          <el-button data-test="clear-backup" :disabled="restoreBusy" @click="backupBeforeRestore">先备份当前资料</el-button>
+          <el-button data-test="clear-confirm" type="danger" :disabled="restoreBusy" @click="clearData">确认清空</el-button>
+        </template>
+      </el-dialog>
 
       <!-- ── 导出备份 Dialog ── -->
       <el-dialog :append-to-body="!!section" v-model="exportDialogVisible" title="导出备份" width="460px">
@@ -106,7 +128,7 @@
         <img class="about-mark" :src="paperMindMark" alt="" />
         <div>
           <h3>关于</h3>
-          <p class="card-desc">PaperMind 0.1.0</p>
+          <p class="card-desc">{{ buildLabel }}</p>
         </div>
       </section>
     </div>
@@ -250,6 +272,7 @@
 </template>
 
 <script setup lang="ts">
+const buildLabel = import.meta.env.VITE_BUILD_LABEL
 import { ref, shallowRef, reactive, computed, watch, inject, onBeforeUnmount } from 'vue'
 import DecisionSettings from '../components/DecisionSettings.vue'
 import ConnectionPulse from '../components/ConnectionPulse.vue'
@@ -262,6 +285,9 @@ import {
   type LLMProfile,
 } from '../stores/chat'
 import { storeToRefs } from 'pinia'
+import { useLibraryWorkspaceStore } from '../stores/libraryWorkspace'
+import { useLibraryImportStore } from '../stores/libraryImport'
+import { useVisualSummaryStore } from '../stores/visualSummary'
 import { useDocumentStore } from '../stores/document'
 import { previewBackup, type BackupPreview } from '../utils/backupPreview'
 import { modelIconUrl } from '../utils/modelIcons'
@@ -489,6 +515,7 @@ async function doExport() {
   }
 }
 
+const backupReadError = ref(false)
 const importInput = ref<HTMLInputElement>()
 const restorePreview = shallowRef<BackupPreview | null>(null)
 const restoreBusy = ref(false)
@@ -503,6 +530,7 @@ async function onImportFile(e: Event) {
   input.value = ''
   if (!file) return
   if (restoreBusy.value) return
+  backupReadError.value = false
   const version = ++selectionVersion
   try {
     const text = await file.text()
@@ -510,8 +538,8 @@ async function onImportFile(e: Event) {
     if (version !== selectionVersion) return
     restorePreview.value = preview
     restoreError.value = ''
-  } catch (err) {
-    ElMessage.error(`导入失败：${err instanceof Error ? err.message : '未知错误'}`)
+  } catch {
+    if (version === selectionVersion) backupReadError.value = true
   }
 }
 
@@ -521,18 +549,46 @@ function cancelRestore() {
   restorePreview.value = null
   restoreError.value = ''
 }
+const clearCounts = ref<Awaited<ReturnType<typeof window.db.data.counts>> | null>(null)
+const clearNotice = ref('')
+const imports = useLibraryImportStore()
+const workspace = useLibraryWorkspaceStore()
+function canReplaceData() {
+  if (imports.running || chatStore.hasPendingWork() || exporting.value || workspace.metadataBusy || workspace.webBusy
+    || workspace.deletions.some(task => task.state !== 'error')
+    || Object.values(summaries.states).some(s => s.preparing || s.generating)) {
+    restoreError.value = '有任务正在进行，请先停止或等待完成再操作。'
+    return false
+  }
+  return true
+}
+const summaries = useVisualSummaryStore()
+
+function cancelClear() {
+  if (!restoreBusy.value) clearCounts.value = null
+}
+async function previewClear() {
+  if (restoreBusy.value || exporting.value) return
+  restoreBusy.value = true
+  restoreError.value = clearNotice.value = ''
+  try { clearCounts.value = await window.db.data.counts() }
+  catch { ElMessage.error('无法读取资料数量，请稍后重试') }
+  finally { restoreBusy.value = false }
+}
+
 async function backupBeforeRestore() {
   if (restoreBusy.value) return
   restoreBusy.value = true
   restoreError.value = ''
   try {
     const result = await window.db.data.exportFile({ includeApiKey: false })
-    if (!result.canceled) ElMessage.success(`当前资料已备份到 ${result.filePath}，确认后可继续恢复`)
+    if (clearCounts.value) clearNotice.value = result.canceled ? '已取消备份，尚未清空。' : '已备份当前资料，尚未清空。'
+    else if (!result.canceled) ElMessage.success(`当前资料已备份到 ${result.filePath}，确认后可继续恢复`)
   } catch (error) { restoreError.value = error instanceof Error ? error.message : '备份失败' }
   finally { restoreBusy.value = false }
 }
 async function confirmRestore() {
-  if (restoreBusy.value || !restorePreview.value) return
+  if (restoreBusy.value || !restorePreview.value || !canReplaceData()) return
   restoreBusy.value = true
   restoreError.value = ''
   try {
@@ -549,10 +605,39 @@ async function confirmRestore() {
 }
 
 async function clearData() {
-  await ElMessageBox.confirm('将删除所有文档、网页记录、对话、摘要和配置，此操作不可恢复。确认继续？', '清空数据', { type: 'warning' })
-  await window.db.data.clear()
-  ElMessage.success('已清空，刷新后生效')
-  setTimeout(() => location.reload(), 800)
+  if (restoreBusy.value || !clearCounts.value) return
+  if (!canReplaceData()) return
+  restoreBusy.value = true
+  restoreError.value = clearNotice.value = ''
+  try {
+    const counts = await window.db.data.counts()
+    if (JSON.stringify(counts) !== JSON.stringify(clearCounts.value)) {
+      clearCounts.value = counts
+      restoreError.value = '资料数量已变化，请重新确认。'
+      restoreBusy.value = false
+      return
+    }
+    if (!canReplaceData()) {
+      restoreBusy.value = false
+      return
+    }
+    const { compacted, previewCleared } = await window.db.data.clear()
+    restoredForReload = true
+    const pending = []
+    if (!compacted) pending.push('数据库空间回收')
+    if (!previewCleared) pending.push('网页缓存清理')
+    try {
+      for (const key of Object.keys(localStorage)) {
+        if (/^(document-pages:|document-position:|papermind:reading-position(?:-migrated)?:)/.test(key)) localStorage.removeItem(key)
+      }
+    } catch { pending.push('阅读位置清理') }
+    dialogVisible.value = false
+    clearNotice.value = pending.length ? '资料已删除，以下操作未完成：' + pending.join('、') : '已清空，正在刷新…'
+    restoreReloadTimer = window.setTimeout(() => location.reload(), pending.length ? 4000 : 800)
+  } catch {
+    restoreError.value = '清空失败，请检查磁盘空间和文件权限后重试。'
+    restoreBusy.value = false
+  }
 }
 defineProps<{ section?: 'retrieval' | 'data' }>()
 defineExpose({ restoreBusy })

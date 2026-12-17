@@ -1,3 +1,4 @@
+import type { PdfBox } from '../../types/pdfAnalysis'
 import { citationGroup, ABBREVIATION, markdownRanges, renderCitations, type CitationRange, hidePartialCitation } from '../citationDisplay'
 import { CONTEXT_GROUP_SEPARATOR } from '../contextTrace'
 import type { RetrievalResult } from '../pageIndex'
@@ -8,6 +9,7 @@ export interface SentenceCitation {
   documentId: string
   page: number
   quote: string
+  region?: PdfBox
 }
 
 const MAX_QUOTE_LENGTH = 400
@@ -28,9 +30,16 @@ export function splitEvidenceSentences(text: string): string[] {
     if (remaining.isWellFormed() && (remaining.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= 4) sentences.push(remaining)
   }
 
-  // Join wrapped lines only when the previous line has no terminal punctuation and the next starts lowercase/digit.
-  const normalized = text.replace(/([^\r\n。！？!?.])\r?\n([ \t]*[a-z0-9])/g, '$1 $2')
-  // PDF line breaks and control characters cannot be part of a source-link quote.
+  // Join wrapped prose lines only when the previous line has no terminal punctuation,
+  // is not a tab-separated table row, and the next starts lowercase/digit.
+  const normalized = text
+    .replace(/([^\r\n\t。！？!?.])\r?\n([ \t]*[a-z0-9])/g, (match, prev, next, offset, full) => {
+      const lineStart = full.lastIndexOf('\n', offset) + 1
+      if (full.slice(lineStart, offset + 1).includes('\t')) return match
+      return `${prev} ${next}`
+    })
+    .replace(/\t/g, ' ')
+  // PDF line breaks and control characters cannot be part of a source-link quote (tabs already normalized above).
   for (const line of normalized.split(/[\u0000-\u001f\u2028\u2029]+/)) {
     let start = 0
     for (const match of line.matchAll(/(?:[。！？!?]+|\.+(?=\s|$))[”’」』"']*/g)) {
@@ -44,6 +53,52 @@ export function splitEvidenceSentences(text: string): string[] {
   return sentences
 }
 
+function normalizeWithOffsets(text: string): { normalized: string; indexMap: number[] } {
+  let normalized = ''
+  const indexMap: number[] = []
+  const pattern = /([^\r\n\t。！？!?.])\r?\n([ \t]*[a-z0-9])/g
+  let last = 0
+  const pushChar = (ch: string, origIdx: number) => {
+    normalized += ch === '\t' ? ' ' : ch
+    indexMap.push(origIdx)
+  }
+  for (const match of text.matchAll(pattern)) {
+    const start = match.index!
+    const lineStart = text.lastIndexOf('\n', start) + 1
+    if (text.slice(lineStart, start + 1).includes('\t')) continue
+    for (let i = last; i < start; i++) pushChar(text[i], i)
+    const prev = match[1]
+    const next = match[2]
+    pushChar(prev, start)
+    const nextStart = start + match[0].length - next.length
+    normalized += ' '
+    indexMap.push(start + prev.length)
+    for (let j = 0; j < next.length; j++) pushChar(next[j], nextStart + j)
+    last = start + match[0].length
+  }
+  for (let i = last; i < text.length; i++) pushChar(text[i], i)
+  return { normalized, indexMap }
+}
+
+function sentenceRegion(
+  normalizedText: string,
+  indexMap: number[],
+  quote: string,
+  fallbackRegion: PdfBox | undefined,
+  spans: Array<{ start: number; end: number; box: PdfBox }> | undefined,
+  searchFrom: number,
+): { region: PdfBox | undefined; nextCursor: number } {
+  if (!spans?.length) return { region: fallbackRegion, nextCursor: searchFrom }
+  const idx = normalizedText.indexOf(quote, searchFrom)
+  if (idx < 0 || idx >= indexMap.length) return { region: fallbackRegion, nextCursor: searchFrom }
+  const endNorm = idx + quote.length
+  const origStart = indexMap[idx]
+  const origEnd = (indexMap[Math.min(endNorm - 1, indexMap.length - 1)] ?? origStart) + 1
+  const overlapping = spans.filter(span => span.start < origEnd && span.end > origStart)
+  const region = overlapping.length === 1 ? overlapping[0].box : undefined
+  return { region, nextCursor: endNorm }
+}
+
 export function buildSentenceCitationPool(
   papers: readonly { documentId?: string; paperLabel?: string }[],
   retrievals: readonly Pick<RetrievalResult, 'context' | 'contextGroups'>[],
@@ -51,13 +106,17 @@ export function buildSentenceCitationPool(
   const citations = new Map<string, SentenceCitation>()
   const groups = retrievals.flatMap((retrieval, index) => {
     const { documentId, paperLabel } = papers[index] ?? {}
-    const content = documentId ? retrieval.contextGroups.map(group => group.pieces.flatMap(({ page, text }) =>
-      splitEvidenceSentences(text).map(quote => {
+    const content = documentId ? retrieval.contextGroups.map(group => group.pieces.flatMap(({ page, text, region, spans }) => {
+      const { normalized, indexMap } = spans?.length ? normalizeWithOffsets(text) : { normalized: text, indexMap: [] }
+      let cursor = 0
+      return splitEvidenceSentences(text).map((quote, sentenceIndex) => {
         const id = `S${citations.size + 1}`
-        citations.set(id, { id, documentId, page, quote })
-        return `[${id}] ${quote}`
-      }),
-    ).join('\n')).filter(Boolean).join(CONTEXT_GROUP_SEPARATOR) : retrieval.context
+        const resolved = sentenceRegion(normalized, indexMap, quote, region, spans, cursor)
+        cursor = resolved.nextCursor
+        citations.set(id, { id, documentId, page, quote, ...(resolved.region ? { region: resolved.region } : {}) })
+        return (sentenceIndex === 0 ? `第 ${page + 1} 页\n` : '') + `[${id}] ${quote}`
+      })
+    }).join('\n')).filter(Boolean).join(CONTEXT_GROUP_SEPARATOR) : retrieval.context
     if (!content) return []
     return [paperLabel ? `[Paper: ${paperLabel.replace(/[\r\n]/g, ' ')}]\n${content}` : content]
   })
@@ -132,13 +191,26 @@ export function materializeSentenceCitations(
   // Parse the preceding answer as well, so a continuation can finish an open code block.
   const text = previous + answer
   const trustedLinks = new Set<string>()
-  const linkFor = (group: string) => lookup(group, citations).map(({ documentId, page, quote }) => {
-    const link = `[p${page + 1}](${evidenceHref(documentId, page, undefined, quote)})`
+  const linkFor = (group: string) => lookup(group, citations).map(({ documentId, page, quote, region }) => {
+    const link = `[p${page + 1}](${evidenceHref(documentId, page, region, quote)})`
     trustedLinks.add(link)
     return link
   }).join('')
 
-  const result = rewriteMarkdown(text, previous.length, prose => prose.replace(SOURCE_REF_DEF, '').replace(BARE_SOURCE, '').replace(CITATION_GROUP, linkFor))
+  // Some providers output [p3] instead of [S1]. Never guess between
+  // papers or passages, and leave bare variables, code and Markdown links alone.
+  const byPage = new Map<number, string | null>()
+  if (/\[p\d+\]/i.test(answer)) {
+    for (const [id, entry] of citations) {
+      const page = entry.page + 1
+      byPage.set(page, byPage.has(page) ? null : id)
+    }
+  }
+  const result = rewriteMarkdown(text, previous.length, prose => prose.replace(SOURCE_REF_DEF, '').replace(BARE_SOURCE, '')
+    .replace(/\[p(\d+)\](?![([])/gi, (marker, n) => {
+      const id = byPage.get(Number(n))
+      return id ? `[${id}]` : marker
+    }).replace(CITATION_GROUP, linkFor))
   // Removing an ID can join text that Markdown then recognizes as a link.
   const clean = rewriteMarkdown(result, previous.length, prose => prose.replace(SOURCE_REF_DEF, '').replace(BARE_SOURCE, ''), trustedLinks)
   return dedupeSentenceCitations(clean, previous.length)

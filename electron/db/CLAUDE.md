@@ -3,7 +3,7 @@
 [Main process](../CLAUDE.md) · [Schema and IPC](../../docs/architecture/modules.md) · [Recovery checks](../../docs/testing/database-recovery.md)
 
 `initDb()` in `index.ts` opens `userData/papermind.db` with WAL and foreign keys.
-The current schema in `schema.ts` has 22 tables. Count the final schema after
+The current schema in `schema.ts` has 23 tables. Count the final schema after
 migration. The preparation template still contains a legacy web table.
 
 - `document.ts` stores document metadata and Markdown resource registrations.
@@ -18,6 +18,7 @@ migration. The preparation template still contains a legacy web table.
   deletions. Recovery rolls back uncommitted changes and finishes committed
   cleanup. Missing-source repair uses an exclusive link after validation.
   Test failure and restart paths whenever these operations change.
+- `documentStructure.ts` owns canonical two-stage PDF analysis (`document_structures`).
 - `documentSummary.ts` owns PDF materials, tasks, reports and assets.
   `paperAbstract.ts` stores the reader report. `webQa.ts` and `webSummary.ts`
   own live-page history, conversations, summaries and referenced images.

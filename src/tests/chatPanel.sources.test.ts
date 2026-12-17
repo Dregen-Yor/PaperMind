@@ -27,10 +27,11 @@ async function mountPanel(conversation: Conversation) {
 describe('论文问答行内引用', () => {
   it('places the reasoning selector next to send and saves the selection', async () => {
     wrapper = await mountPanel(conv([]))
-    const select = wrapper.get('select[aria-label="推理强度"]')
+    const select = wrapper.get('button[aria-label="推理强度"]')
     expect(select.element.parentElement?.nextElementSibling?.classList.contains('send-button')).toBe(true)
     expect(select.text()).toContain('自动')
-    await select.setValue('deep')
+    await select.trigger('click')
+    await wrapper.get('[data-mode="deep"]').trigger('click')
     expect(window.db.settings.set).toHaveBeenCalledWith('chat_reasoning_mode', 'deep')
   })
 
@@ -56,4 +57,15 @@ describe('论文问答行内引用', () => {
     expect(wrapper.text()).not.toContain('旧来源')
     expect(wrapper.find('.copy-answer').exists()).toBe(true)
   })
+})
+
+it('distinguishes equal page numbers by original paper and keeps navigation intact', async () => {
+  const conversation = conv([])
+  const message = conversation.messages[0]
+  message.context = JSON.stringify({ kind: 'paper-qa', documentIds: ['a', 'b'] })
+  message.content = `A [p1](${evidenceHref('a', 0, undefined, 'First result.')})。B [p1](${evidenceHref('b', 0, undefined, 'Second result.')})。`
+  wrapper = await mountPanel(conversation)
+  await vi.waitFor(() => expect(wrapper!.findAll('.paper-source').map(link => link.text())).toEqual(['论文 1 · p1', '论文 2 · p1']))
+  await wrapper.findAll('.paper-source')[1].trigger('click')
+  expect(wrapper.emitted('open-source')![0][0]).toMatchObject({ documentId: 'b', startPage: 0, quote: 'Second result.' })
 })

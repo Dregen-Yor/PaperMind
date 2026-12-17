@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
-import { computed, reactive, ref } from 'vue'
+import { computed, onScopeDispose, reactive, ref } from 'vue'
 import { ElMessageBox } from 'element-plus'
+import { useLibraryWorkspaceStore } from './libraryWorkspace'
 import { useDocumentStore } from './document'
 
 export type ImportStatus = 'pending' | 'parsing' | 'done' | 'error' | 'skipped'
@@ -18,6 +19,7 @@ interface ImportBatch {
 }
 
 export const useLibraryImportStore = defineStore('libraryImport', () => {
+  const workspace = useLibraryWorkspaceStore()
   const documents = useDocumentStore()
   const items = ref<ImportItem[]>([])
   const showPanel = ref(false)
@@ -28,7 +30,11 @@ export const useLibraryImportStore = defineStore('libraryImport', () => {
   const hasError = computed(() => items.value.some(item => item.status === 'error'))
   const percent = computed(() => items.value.length ? Math.round(doneCount.value / items.value.length * 100) : 0)
 
+  let dismiss: ReturnType<typeof setTimeout> | undefined
+  onScopeDispose(() => clearTimeout(dismiss))
+
   function enqueueNative(knowledgeBaseId: string): Promise<string> {
+    clearTimeout(dismiss)
     if (!running.value) items.value = []
     const target = { id: knowledgeBaseId, name: documents.knowledgeBases.find(kb => kb.id === knowledgeBaseId)?.name ?? '所选知识库' }
     const item = reactive<ImportItem>({ id: crypto.randomUUID(), name: '选择文档', targetName: target.name, status: 'pending' })
@@ -55,12 +61,12 @@ export const useLibraryImportStore = defineStore('libraryImport', () => {
         // Reconcile every native success before any dialog can suspend the batch.
         // Never reinsert a returned DTO after the user has deleted or edited it.
         const reconciled = await Promise.all(results.map(async result => {
-          if (!result.success) return { document: null, failed: false }
+          if (!result.success || !workspace.prepareOpen(result.document.id)) return { document: null, failed: false }
           try { return { document: await documents.reconcileDocument(result.document.id), failed: false } }
           catch { return { document: null, failed: true } }
         }))
         const entries = results.map(result => reactive<ImportItem>({
-          id: crypto.randomUUID(), name: result.success ? result.document.sourceName : result.sourceName,
+          id: crypto.randomUUID(), name: result.success ? result.sourceName ?? result.document.sourceName : result.sourceName,
           targetName: batch.target.name, status: 'pending',
         }))
         const position = items.value.findIndex(item => item.id === batch.item.id)
@@ -83,13 +89,14 @@ export const useLibraryImportStore = defineStore('libraryImport', () => {
             item.status = 'skipped'
             continue
           }
+          if (result.pageCount) documents.rememberPages(existing.id, result.pageCount)
           if (result.outcome === 'created') {
             item.status = 'done'
             continue
           }
           if (result.outcome === 'existing') {
             try {
-              await ElMessageBox.confirm(`《${existing.title || existing.sourceName}》已在库中，是否打开现有条目？`, '重复导入', {
+              await ElMessageBox.confirm(`“${item.name}”与库中《${existing.title || existing.sourceName}》内容相同，是否打开现有条目？`, '重复导入', {
                 type: 'info', confirmButtonText: '打开现有条目', cancelButtonText: '跳过',
               })
             } catch {
@@ -114,6 +121,9 @@ export const useLibraryImportStore = defineStore('libraryImport', () => {
     }
     running.value = false
     if (!items.value.length) showPanel.value = false
+    else if (!hasError.value) dismiss = setTimeout(() => {
+      if (!running.value && allDone.value) showPanel.value = false
+    }, 2500)
   }
   return { items, showPanel, running, doneCount, allDone, hasError, percent, enqueueNative }
 })

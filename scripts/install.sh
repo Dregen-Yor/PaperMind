@@ -48,7 +48,8 @@ install_linux_appimage() (
   cat > "$scratch/com.papermind.app.desktop" <<DESKTOP
 [Desktop Entry]
 Name=PaperMind
-Exec="$exec_path" %U
+Exec="$exec_path" --papermind-open %f
+MimeType=application/pdf;application/vnd.openxmlformats-officedocument.wordprocessingml.document;text/markdown;text/x-markdown;
 Icon=com.papermind.app
 StartupWMClass=com.papermind.app
 Terminal=false

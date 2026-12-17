@@ -3,25 +3,34 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({ GlobalWorkerOptions: { workerSrc: '' } }))
 vi.mock('../utils/transformersEmbedder', () => ({ createTransformersEmbedder: vi.fn().mockRejectedValue(new Error('offline test')) }))
+vi.mock('../utils/pdfAnalysisExtractor', () => ({
+  extractPdfAnalysis: vi.fn(),
+}))
 vi.mock('../utils/visualSummaryPdf', async original => ({
   ...await original<typeof import('../utils/visualSummaryPdf')>(),
-  renderSummaryPdf: vi.fn().mockResolvedValue([
-    { page: 0, width: 640, height: 1280, text: 'Original evidence', data: 'data:image/jpeg;base64,/9j/' },
+  renderFullPdfImages: vi.fn().mockResolvedValue([
+    { page: 0, width: 640, height: 1280, data: 'data:image/jpeg;base64,/9j/' },
   ]),
 }))
 vi.mock('../utils/visualSummary', async original => ({ ...await original<object>(), hashVisualSource: vi.fn().mockResolvedValue('visual-test-hash') }))
 
 import { useVisualSummaryStore } from '../stores/visualSummary'
 import { useChatStore } from '../stores/chat'
-import { renderSummaryPdf } from '../utils/visualSummaryPdf'
+import { extractPdfAnalysis } from '../utils/pdfAnalysisExtractor'
+import { renderFullPdfImages } from '../utils/visualSummaryPdf'
 import type { PaperAbstractReport } from '../utils/paperAbstract'
+import { analysisFromExtractedPdf } from './fixtures/pdfAnalysis'
 
 const db = () => (globalThis as any).mockDb
 const response = (content: string, reason = 'stop') => ({ ok: true, json: async () => ({ choices: [{ message: { content }, finish_reason: reason }] }) })
 
 beforeEach(() => {
   setActivePinia(createPinia())
-  vi.mocked(renderSummaryPdf).mockClear()
+  vi.mocked(extractPdfAnalysis).mockReset().mockImplementation(async source =>
+    analysisFromExtractedPdf(source, { pages: ['Original evidence'], layoutLines: [], outline: [] }))
+  vi.mocked(renderFullPdfImages).mockClear()
+  db().documentStructure.get.mockReset().mockResolvedValue(null)
+  db().documentStructure.put.mockReset().mockResolvedValue(undefined)
   db().document.readPdfSource.mockClear().mockResolvedValue('YQ==')
   db().documentSummary.saveAsset.mockClear()
   db().documentSummary.get.mockReset().mockResolvedValue(null)
@@ -74,7 +83,7 @@ describe('paper summary tab generation', () => {
     expect(store.paperAbstractStates.paper).toMatchObject({ generating: false, report: saved ? report : null })
     expect(generate).not.toHaveBeenCalled()
     expect(window.db.document.readPdfSource).not.toHaveBeenCalled()
-    expect(renderSummaryPdf).not.toHaveBeenCalled()
+    expect(renderFullPdfImages).not.toHaveBeenCalled()
     expect(window.db.documentSummary.saveAsset).not.toHaveBeenCalled()
     expect(window.db.paperAbstract.save).not.toHaveBeenCalled()
     expect(fetch).not.toHaveBeenCalled()
@@ -103,7 +112,7 @@ describe('paper summary tab generation', () => {
     const store = useChatStore()
     await store.init()
     expect(await store.generatePaperAbstract('paper')).toEqual(saved)
-    expect(renderSummaryPdf).not.toHaveBeenCalled()
+    expect(renderFullPdfImages).not.toHaveBeenCalled()
     expect(fetch).not.toHaveBeenCalled()
     expect(db().paperAbstract.save).not.toHaveBeenCalled()
   })
@@ -117,7 +126,7 @@ describe('paper summary tab generation', () => {
     const result = await store.generatePaperAbstract('paper', true)
     expect(result.content).toContain('New report')
     expect(result.content).not.toContain('Old report')
-    expect(renderSummaryPdf).toHaveBeenCalledOnce()
+    expect(renderFullPdfImages).toHaveBeenCalledOnce()
     expect(global.fetch).toHaveBeenCalledOnce()
   })
 
@@ -128,7 +137,7 @@ describe('paper summary tab generation', () => {
     global.fetch = vi.fn().mockResolvedValue(response('## 解读\nEvidence {{cite:text-1}}'))
     const result = await store.generatePaperAbstract('paper')
     expect(result.content).toContain('Evidence')
-    expect(renderSummaryPdf).toHaveBeenCalledWith('YQ==', expect.any(Function), expect.objectContaining({ includeText: true }))
+    expect(renderFullPdfImages).toHaveBeenCalledWith('YQ==', 1, expect.any(Function), expect.any(AbortSignal))
     const [, request] = vi.mocked(fetch).mock.calls[0]
     const body = JSON.parse(request!.body as string)
     expect(body.messages[1].content).toContainEqual({ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,/9j/' } })
@@ -206,7 +215,7 @@ describe('paper summary tab generation', () => {
     global.fetch = vi.fn()
     await expect(store.generatePaperAbstract('paper')).rejects.toThrow('重新生成')
     expect(store.paperAbstractStates.paper).toMatchObject({ regenerationRequired: true, report: partial })
-    expect(renderSummaryPdf).not.toHaveBeenCalled()
+    expect(renderFullPdfImages).not.toHaveBeenCalled()
     expect(fetch).not.toHaveBeenCalled()
     expect(db().paperAbstract.save).not.toHaveBeenCalled()
   })

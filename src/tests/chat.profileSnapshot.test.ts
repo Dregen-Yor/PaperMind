@@ -1,11 +1,12 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useChatStore } from '../stores/chat'
-import { extractPdfDocument } from '../utils/pdfDocument'
+import { extractPdfAnalysis } from '../utils/pdfAnalysisExtractor'
 import { ek5Doc } from './fixtures/ek5'
+import { analysisFromExtractedPdf } from './fixtures/pdfAnalysis'
 
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({ GlobalWorkerOptions: {} }))
-vi.mock('../utils/pdfDocument', () => ({ extractPdfDocument: vi.fn() }))
+vi.mock('../utils/pdfAnalysisExtractor', () => ({ extractPdfAnalysis: vi.fn() }))
 
 const original = {
   name: '论文模型', provider: 'anthropic' as const, baseUrl: 'https://paper.example.com',
@@ -23,11 +24,9 @@ async function respond(url: string, init: RequestInit) {
     )
   }
   const prompt: string = body.messages.at(-1).content
-  const text = prompt.startsWith('Based on the following conversation')
-    ? 'lasers'
-    : prompt.startsWith('Expand the question')
-      ? '["lasers","method","激光"]'
-      : '{"selectedIds":["p1-0"],"sufficient":true,"bridgeTerms":[]}'
+  const text = prompt.startsWith('Prepare a retrieval plan')
+    ? '{"standaloneQuery":"lasers","lexicalVariants":["lasers","method"]}'
+    : '{"selectedIds":["p1-0"],"sufficient":true,"bridgeTerms":[]}'
   return Response.json(openai ? { choices: [{ message: { content: text } }] } : { content: [{ text }] })
 }
 
@@ -35,7 +34,7 @@ describe('对话请求的模型快照', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.mocked(window.db.document.readPdfSource).mockResolvedValue('PDF')
-    vi.mocked(extractPdfDocument).mockResolvedValue(ek5Doc)
+    vi.mocked(extractPdfAnalysis).mockImplementation(async source => analysisFromExtractedPdf(source, ek5Doc))
   })
 
   afterEach(() => {
@@ -74,13 +73,15 @@ describe('对话请求的模型快照', () => {
       url, headers: init.headers, body: JSON.parse(init.body as string),
     }))
     const paperCalls = calls.filter(call => call.url === 'https://paper.example.com/v1/messages')
-    expect(paperCalls).toHaveLength(action === '续写' ? 4 : 3)
+    expect(paperCalls).toHaveLength(action === '续写' ? 3 : 2)
     for (const { headers, body } of paperCalls) {
       expect(headers).toMatchObject({ 'x-api-key': original.apiKey })
       expect(body).toMatchObject({ model: original.model, temperature: 0.3, max_tokens: 1234, top_k: 17 })
     }
-    expect(paperCalls.at(-3)!.body.messages[0].content).toContain('Expand the question')
-    expect(paperCalls.at(-2)!.body.messages[0].content).toContain('Select passages')
+    if (action === '续写') {
+      expect(paperCalls.at(-3)!.body.messages[0].content).toContain('Prepare a retrieval plan')
+    }
+    expect(paperCalls.at(-2)!.body.messages[0].content).toContain('Select candidate units')
     expect(paperCalls.at(-1)!.body).toMatchObject({ stream: true, system: expect.stringContaining(original.systemPrompt) })
     expect(paper.messages.at(-1)!.content).toBe(action === '续写' ? '前文论文回答' : '论文回答')
     expect(calls.filter(call => call.url !== paperCalls[0].url)).toMatchObject([{

@@ -2,6 +2,7 @@ import type { PdfBox, PdfGraphicElement, PdfObject } from '../types/pdfAnalysis'
 import { MAX_INLINE_PAGE_FRACTION } from './pdfSummaryCatalog'
 import { bottom, centerY, overlapX, overlapY, right, union, type Line } from './pdfBlocks'
 import { groupFormulas } from './pdfFormulas'
+import { detectBorderlessTable } from './pdfTables'
 
 export interface Candidate {
   kind: PdfObject['kind']
@@ -38,7 +39,7 @@ function clearances(candidate: Candidate, excluded: Array<{ box: PdfBox }>, typi
   const b = candidate.box
   const space = Math.min(0.003, typical / 5)
   let left = Math.max(0, b.x - space), top = Math.max(0, b.y - space)
-  let end = Math.min(1, right(b) + space), foot = Math.min(1, bottom(b) + space)
+  let end = Math.min(1, right(b) + space), foot = Math.min(1, bottom(b) + (candidate.kind === 'figure' ? Math.min(typical * 0.45, 0.008) : space))
   for (const { box } of excluded) {
     if (intersects(box, b)) {
       candidate.reasons.push('content-overlap')
@@ -204,15 +205,11 @@ function nearestGroup(caption: Line, captions: Line[], graphics: PdfGraphicEleme
       }
       result.lines = cells.filter(l => inLane(l.box) || extra.has(l))
     } else {
-      // Borderless tables need at least two aligned multi-cell rows. Preserve
-      // their original strings, without inferring blank cells or numeric values.
-      const candidates = rows.filter(l => inLane(l.box) && along(l.box, above) < 0.16 && along(l.box, above) >= 0)
-        .sort((a, b) => along(a.box, above) - along(b.box, above))
-      const groups = groupRows(candidates, typical)
-      const aligned = alignedRows(groups, typical)
-      if (aligned.length >= 2 && along(aligned[0][0].box, above) < 0.04) {
-        result.lines = (above ? aligned.reverse() : aligned).flat()
-        if (interrupted || aligned.length < 3 || aligned.length !== groups.length && groups[aligned.length].length > 1) {
+      // Borderless / booktabs tables: detect row-aligned cells on either side of the caption.
+      const detected = detectBorderlessTable(caption, lines, typical, inLane, peers.length > 0, top, foot, above)
+      if (detected) {
+        result.lines = detected.lines
+        if (interrupted || detected.incomplete) {
           result.reasons.push('incomplete-table')
         }
       }
@@ -220,6 +217,15 @@ function nearestGroup(caption: Line, captions: Line[], graphics: PdfGraphicEleme
   } else if (result.graphics.length) {
     const visual = envelope(result.graphics)
     result.lines = figureLabels(visual, lines, typical)
+    // Tick labels can sit between the plotted region and its axis title.
+    // Extend once, only below the plot and above this figure's caption.
+    const edge = bottom(envelope([...result.graphics, ...result.lines]))
+    if (edge > bottom(visual) && result.caption) {
+      const limit = result.caption.box.y
+      result.lines.push(...lines.filter(line => annotation(line, typical)
+        && line.box.y >= edge && line.box.y - edge < typical && bottom(line.box) < limit
+        && line.box.x >= visual.x && right(line.box) <= right(visual)))
+    }
   }
   const parts = [...result.graphics, ...result.lines]
   if (parts.length) result.box = envelope(parts)
@@ -275,7 +281,7 @@ export function pageCandidates(lines: Line[], graphics: PdfGraphicElement[], typ
   objects.sort((a, b) => a.box.y - b.box.y || a.box.x - b.box.x)
   for (const object of objects) {
     const members = new Set<Line | PdfGraphicElement>([...object.graphics, ...object.lines])
-    if (scan || warnings.some(w => /layout-truncated|graphics-incomplete|text-incomplete|text-unavailable|invalid-geometry/.test(w))) {
+    if (scan || warnings.some(w => /layout-truncated|graphics-incomplete|graphics-budget-exceeded|text-incomplete|text-unavailable|invalid-geometry/.test(w))) {
       object.reasons.push('incomplete-layout')
     }
     if (objects.some(other => other !== object && intersects(other.box, object.box))) {

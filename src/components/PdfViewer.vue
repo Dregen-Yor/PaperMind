@@ -120,7 +120,8 @@ let undoTimer: ReturnType<typeof setTimeout> | undefined
 let documentGeneration = 0
 let popupGeneration = 0
 let pointerStart: { x: number; y: number; moved: boolean } | null = null
-let activeEvidence: SourceRef | null = null
+type ViewerEvidence = SourceRef & { searchOffset?: number }
+let activeEvidence: ViewerEvidence | null = null
 const evidenceNotice = ref('')
 
 const highlightSegments = computed<HighlightSegment[]>(() => highlights.value.map(h => ({ page: h.pageNum, start: h.startOffset, end: h.endOffset })))
@@ -202,7 +203,7 @@ function readTextLayer(layer: HTMLElement) {
   return { text, boundaries }
 }
 
-function paintEvidence(pageDiv: HTMLElement, source: SourceRef): 'matched' | 'ambiguous' | 'missing' {
+function paintEvidence(pageDiv: HTMLElement, source: ViewerEvidence): 'matched' | 'ambiguous' | 'missing' {
   const layer = pageDiv.querySelector<HTMLElement>('.pdf-evidence-layer')
   const textLayer = pageDiv.querySelector<HTMLElement>('.text-layer')
   if (!layer) return 'missing'
@@ -218,7 +219,10 @@ function paintEvidence(pageDiv: HTMLElement, source: SourceRef): 'matched' | 'am
   if (source.quote && textLayer) {
     const { text, boundaries } = readTextLayer(textLayer)
     const pageRect = pageDiv.getBoundingClientRect()
-    const ranges = findEvidenceRanges(text, source.quote, boundaries, regionRect && (({ start, end }) => {
+    const offset = source.searchOffset
+    const ranges = offset !== undefined && text.slice(offset, offset + source.quote.length) === source.quote
+      ? [{ start: offset, end: offset + source.quote.length }]
+      : findEvidenceRanges(text, source.quote, boundaries, regionRect && (({ start, end }) => {
       const rects = getHighlightRects(textLayer, start, end, pageRect)
       return rects.length > 0 && rects.every(rect => {
         const centerX = rect.left + rect.width / 2
@@ -512,7 +516,7 @@ async function scrollToRenderedPage(requestedPage: number, targetName: string, f
   focus(pageDiv)
 }
 
-async function scrollToEvidence(source: SourceRef) {
+async function scrollToEvidence(source: ViewerEvidence) {
   if (source.documentId !== props.documentId || source.startPage === undefined) return
   const page = source.startPage + 1
   if (!source.region && !source.quote) {
@@ -935,29 +939,70 @@ async function getOutline(): Promise<DocumentOutlineItem[]> {
     }
   }
   await visit(items, 1)
+  if (!result.length) {
+    const seen = new Set<string>()
+    for (let page = 1; page <= document.numPages; page++) {
+      if (generation !== documentGeneration || disposed) return []
+      try {
+        const content = await (await document.getPage(page)).getTextContent()
+        const text: import('pdfjs-dist/types/src/display/api').TextContent = content
+        const items = text.items.filter((item): item is import('pdfjs-dist/types/src/display/api').TextItem =>
+          'str' in item && !!item.str.trim())
+        const heights = items.map(item => item.height).sort((a, b) => a - b)
+        const threshold = Math.min(12, (heights[Math.floor(heights.length / 2)] || 12) * 1.06)
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i]
+          let title = item.str.trim()
+          let end = item.transform?.[4] + item.width
+          while (/^\d/.test(title) && title.length <= 100 && !item.hasEOL && i + 1 < items.length) {
+            const next = items[i + 1]
+            if (!item.transform || !next.transform
+              || Math.abs(next.transform[5] - item.transform[5]) > 2
+              || Math.abs(next.height - item.height) > 1
+              || next.transform[4] < end - 2 || next.transform[4] > end + item.height * 3) break
+            title += ' ' + next.str.trim()
+            end = next.transform[4] + next.width
+            i++
+            if (next.hasEOL) break
+          }
+          if (title.length > 100 || /[。.!?；;]$/.test(title) || seen.has(title)) continue
+          const section = title.match(/^(\d{1,2}(?:\.\d{1,2}){0,3})[.、]?(?:\s+\p{L}|\p{Script=Han})/u)
+          if (!(section && item.height >= threshold)
+            && !/^(abstract|introduction|conclusions?|references|摘要|引言|结论|参考文献|第[一二三四五六七八九十\d]+章.+)$/i.test(title)) continue
+          seen.add(title)
+          result.push({ id: `generated-${result.length}`, title, level: section?.[1].split('.').length ?? 1,
+            location: { position: { mode: 'page', page } } })
+        }
+      } catch { /* A page without extractable text need not hide other chapters. */ }
+    }
+  }
   return generation === documentGeneration && !disposed ? result : []
 }
-async function search(query: string, onIncomplete?: (skippedPages: number) => void): Promise<DocumentSearchResult[]> {
+async function search(query: string, onIncomplete?: (skippedPages: number) => void, current = () => true): Promise<DocumentSearchResult[]> {
   const generation = documentGeneration
   const document = pdfDoc
   const text = query.trim()
   if (!document || disposed || !text) return []
   const results: DocumentSearchResult[] = []
+  const literal = new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu')
   let skippedPages = 0
   for (let page = 1; page <= document.numPages; page++) {
-    if (generation !== documentGeneration || disposed) return []
+    if (!current() || generation !== documentGeneration || disposed) return []
     let fullText: string
     try {
       const content = await (await document.getPage(page)).getTextContent()
-      fullText = content.items.map((item: { str?: string }) => item.str ?? '').join(' ')
+      fullText = content.items.map((item: { str?: string }) => item.str ?? '').join('')
     } catch {
       skippedPages++
       continue
     }
     if (generation !== documentGeneration || disposed) return []
-    const start = fullText.toLocaleLowerCase().indexOf(text.toLocaleLowerCase())
-    if (start >= 0) results.push({ id: `pdf-search-${page}`, text: fullText.slice(Math.max(0, start - 60), start + text.length + 100),
-      location: { position: { mode: 'page', page }, quote: text } })
+    for (const match of fullText.matchAll(literal)) {
+      const start = match.index
+      const from = Math.max(0, start - 60)
+      results.push({ id: `pdf-search-${page}-${start}`, text: fullText.slice(from, start + match[0].length + 100),
+        matchStart: start - from, location: { position: { mode: 'page', page }, quote: match[0], searchOffset: start } })
+    }
   }
   if (generation !== documentGeneration || disposed) return []
   if (skippedPages) onIncomplete?.(skippedPages)
