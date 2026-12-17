@@ -33,6 +33,7 @@ const addContext = (wrapper: VueWrapper, value: string) => (wrapper.vm as unknow
 
 beforeEach(() => {
   pinia = createPinia()
+  useChatStore(pinia).chatProfile.apiKey = 'test'
   vi.mocked(db().addMessage).mockReset().mockResolvedValue(undefined)
   vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body))
@@ -349,4 +350,58 @@ describe('conversation-owned composer drafts', () => {
     expect(text(wrapper)).toBe('保留我的问题')
     expect(wrapper.get('.context-chips').text()).toContain('保留我的原文')
   })
+})
+
+async function openChatView() {
+  const { default: ChatView } = await import('../views/ChatView.vue')
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }))
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat', component: ChatView }] })
+  await router.push('/chat')
+  const store = useChatStore(pinia)
+  store.loaded = true
+  const wrapper = mount(ChatView, { global: { plugins: [pinia, router, ElementPlus], stubs: { ChatSources: true, ParamPanel: true } } })
+  wrappers.push(wrapper)
+  return wrapper
+}
+
+it('creates one conversation with selected papers on first Enter and saves the typed message', async () => {
+  const wrapper = await openChatView()
+  const store = useChatStore(pinia)
+  const sources = wrapper.getComponent({ name: 'ChatSources' })
+  for (const id of ['a', 'b']) sources.vm.$emit('toggle-paper', id)
+  const input = wrapper.get('textarea')
+  expect(input.attributes('disabled')).toBeUndefined()
+  await input.setValue('对比两篇论文')
+  expect(store.conversations).toHaveLength(0)
+  await input.trigger('keydown.enter')
+  await flushPromises()
+  expect(store.conversations).toHaveLength(1)
+  expect(store.conversations[0].documentIds).toEqual(['a', 'b'])
+  expect(store.conversations[0].messages[0]).toMatchObject({ role: 'user', content: '对比两篇论文' })
+  expect((input.element as HTMLTextAreaElement).value).toBe('')
+})
+
+it('keeps the initial draft if creating the conversation fails', async () => {
+  const wrapper = await openChatView()
+  vi.mocked(db().createConversation).mockRejectedValueOnce(new Error('写入失败'))
+  const input = wrapper.get('textarea')
+  await input.setValue('保留问题')
+  await input.trigger('keydown.enter')
+  await flushPromises()
+  expect(useChatStore(pinia).conversations).toHaveLength(0)
+  expect((input.element as HTMLTextAreaElement).value).toBe('保留问题')
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+it('opens completed untitled history without contacting a newly configured service', async () => {
+  const store = useChatStore(pinia)
+  const conv = await store.newConversation('新对话', [])
+  await store.addMessage(conv.id, 'user', '旧问题')
+  await store.addMessage(conv.id, 'assistant', '旧答案', undefined, { runStatus: 'completed' })
+  store.chatProfile.baseUrl = 'https://new.example.org/v1'
+  const wrapper = await openChatView()
+  wrapper.getComponent({ name: 'ChatSources' }).vm.$emit('select-conversation', conv)
+  await flushPromises()
+  expect(fetch).not.toHaveBeenCalled()
+  expect(conv.title).toBe('新对话')
 })

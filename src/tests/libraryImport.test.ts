@@ -102,7 +102,7 @@ describe('native local-document library', () => {
     vi.mocked(window.db.document.selectAndImport).mockResolvedValue([{ success: true, outcome: 'existing', document: existing }])
     const queue = useLibraryImportStore()
     expect(await queue.enqueueNative('default')).toBe('')
-    expect(ElMessageBox.confirm).toHaveBeenCalledWith('《Existing-ID》已在库中，是否打开现有条目？', '重复导入', expect.any(Object))
+    expect(ElMessageBox.confirm).toHaveBeenCalledWith('“Existing-ID.markdown”与库中《Existing-ID》内容相同，是否打开现有条目？', '重复导入', expect.any(Object))
     expect(window.db.document.sourceUrl).not.toHaveBeenCalled()
     expect(queue.items[0].status).toBe('skipped')
     expect(store.documents.map(row => row.id)).toEqual(['Existing-ID'])
@@ -206,6 +206,7 @@ it('keeps a confirmed duplicate as the open target when the batch also repairs a
 it('rejects stale non-PDF conversation selections before persisting a message', async () => {
   const { useChatStore } = await import('../stores/chat')
   const chats = useChatStore()
+  chats.chatProfile.apiKey = 'test'
   chats.conversations = [{ id: 'stale', title: '', documentIds: ['word'], messages: [], createdAt: 1 }]
   vi.mocked(window.db.document.get).mockResolvedValue(document('word', 'docx'))
   await expect(chats.sendMessage('stale', 'Question', 'Selected text')).rejects.toThrow('PDF')
@@ -289,4 +290,35 @@ it('keeps a document accepted during initialization instead of overwriting it wi
   await store.init()
   expect(store.pdfDocuments.map(row => row.id)).toEqual(['New-PDF', 'Canonical'])
   expect(window.db.document.list).toHaveBeenCalledTimes(1)
+})
+
+it('shows the selected duplicate name and dismisses completion without a mounted view', async () => {
+  await useDocumentStore().init()
+  const queue = useLibraryImportStore()
+  const row = document('old')
+  nativeRows.set(row.id, row)
+  vi.mocked(window.db.document.selectAndImport).mockResolvedValue([
+    { success: true, outcome: 'existing', document: row, sourceName: 'new.pdf' },
+  ])
+  vi.useFakeTimers()
+  try {
+    await queue.enqueueNative('default')
+    expect(queue.items[0].name).toBe('new.pdf')
+    vi.advanceTimersByTime(2500)
+    expect(queue.showPanel).toBe(false)
+  } finally { vi.useRealTimers() }
+})
+
+it('restores page counts for unindexed imports only for the same document and source', async () => {
+  const store = useDocumentStore()
+  await store.init()
+  const result = imported('cache-test')
+  vi.mocked(window.db.document.selectAndImport).mockResolvedValueOnce([Object.assign(result, { pageCount: 17 })])
+  await useLibraryImportStore().enqueueNative('default')
+  vi.mocked(window.db.document.list).mockResolvedValue([document('cache-test')])
+  const next = useDocumentStore(createPinia())
+  await next.init()
+  expect(next.pageCounts.get('cache-test')).toBe(17)
+  next.acceptDocument({ ...document('cache-test'), sourceHash: 'new' })
+  expect(next.pageCounts.has('cache-test')).toBe(false)
 })

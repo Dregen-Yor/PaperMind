@@ -66,7 +66,82 @@ export function buildLines(runs: PdfTextElement[]): Line[] {
   return lines
 }
 
-export function classifyLines(lines: Line[], repeated: Set<string>, typical: number, headingIds: Set<string>) {
+const NUMBERED_HEADING_PREFIX = /^(?:(?:\d+(?:\.\d+)*|[A-Z](?:\.\d+)+)\.?\s+|[一二三四五六七八九十]+[、.．\s]+)/
+const NUMBERED_HEADING = /^(?:(?:\d+(?:\.\d+)*|[A-Z](?:\.\d+)+)\.?\s+[A-Z\u4e00-\u9fff][^\n]{1,80}|[一二三四五六七八九十]+[、.．\s]+[^\n]{1,60})$/
+const UNCONDITIONAL_HEADING = /^(?:abstract|references|acknowledg(?:e)?ments?|摘要|参考文献|致谢)$/i
+const STANDALONE_HEADING = /^(?:introduction|background|related work|method(?:ology)?|experiments?|results?|discussion|conclusions?|appendix(?:\s+[A-Z\d]+)?|limitations?|ethics statement|broader impact|引言|相关工作|方法|实验|结果|讨论|结论|附录)$/i
+const NON_HEADING_BOILERPLATE = /^(?:provided proper attribution|reproduce the tables and figures|scholarly works\.?$|arxiv:\d{4}\.\d+)/i
+const REFERENCE_ENTRY = /^\[\d+\]\s|^\d+\.\s+[A-Z][a-z]+,\s+[A-Z]\.|(?:\b(?:19|20)\d{2}[a-z]?\)?[.,;]\s*$)/
+
+/**
+ * Compute in O(n log n) which lines share a baseline with another cell in the same
+ * horizontal column (ignoring unrelated opposite-column prose in two-column layouts).
+ */
+function buildSameColumnPeerSet(lines: readonly Line[], typical: number): Set<Line> {
+  const peers = new Set<Line>()
+  const sorted = [...lines].sort((a, b) => centerY(a.box) - centerY(b.box))
+  const tol = typical * 0.5
+  let rowStart = 0
+  for (let i = 0; i < sorted.length; i++) {
+    const a = sorted[i]
+    const ay = centerY(a.box)
+    while (rowStart < i && ay - centerY(sorted[rowStart].box) >= tol) rowStart++
+    for (let j = rowStart; j < i; j++) {
+      const b = sorted[j]
+      if (overlapX(a.box, b.box) > 0.01) continue
+      const [left, rightLine] = a.box.x <= b.box.x ? [a, b] : [b, a]
+      // Ignore opposite-column prose across the page center gutter (e.g. left heading vs right prose).
+      const leftInLeftCol = right(left.box) <= 0.51
+      const rightInRightCol = rightLine.box.x >= 0.49
+      const wideOther = (rightLine.box.width > 0.24 && rightLine.text.length > 26)
+        || (left.box.width > 0.24 && left.text.length > 26)
+      if (leftInLeftCol && rightInRightCol && wideOther) continue
+      peers.add(a)
+      peers.add(b)
+    }
+  }
+  return peers
+}
+
+function isLikelyHeadingLine(line: Line, sameColumnPeers: ReadonlySet<Line>, bodyHeight: number): boolean {
+  const { box, text } = line
+  const trimmed = text.trim()
+  if (!trimmed || trimmed.length >= 120) return false
+  // Reject vertical/rotated margin stamps (e.g., arXiv sidebar text).
+  if (box.height > box.width * 1.5) return false
+  if (NON_HEADING_BOILERPLATE.test(trimmed)) return false
+  if (REFERENCE_ENTRY.test(trimmed)) return false
+  // Obvious mid-sentence continuation or dangling fragment.
+  if (/[,;:\-–—(（[]$/.test(trimmed)) return false
+
+  // Strip valid section-number prefix (e.g. "1. Introduction", "3.1. Setup") before checking internal sentence breaks.
+  const withoutNum = trimmed.replace(NUMBERED_HEADING_PREFIX, '').trim()
+  if (/[.!?。！？]\s+[A-Z\u4e00-\u9fff]/.test(withoutNum || trimmed)) return false
+
+  if (UNCONDITIONAL_HEADING.test(trimmed)) return true
+  if (NUMBERED_HEADING.test(trimmed) && !/[.!?。！？]$/.test(trimmed)) return true
+
+  const standalone = !sameColumnPeers.has(line)
+  if (STANDALONE_HEADING.test(trimmed) && standalone) return true
+
+  // Typographically prominent line: must be clearly larger than body height, standalone in its column, and title-like.
+  if (box.height > bodyHeight * 1.24 && trimmed.length >= 3 && trimmed.length <= 90 && standalone) {
+    if (/^[a-z]/.test(trimmed)) return false
+    if (/[.。]$/.test(trimmed) && trimmed.length > 35) return false
+    if (!/[A-Za-z\u4e00-\u9fff]{3,}/.test(trimmed)) return false
+    return true
+  }
+  return false
+}
+
+export function classifyLines(
+  lines: Line[],
+  repeated: Set<string>,
+  typical: number,
+  headingIds: Set<string>,
+  bodyHeight: number = typical,
+) {
+  const sameColumnPeers = buildSameColumnPeerSet(lines, typical)
   for (const line of lines) {
     const key = marginKey(line)
     const { box, text } = line
@@ -75,8 +150,7 @@ export function classifyLines(lines: Line[], repeated: Set<string>, typical: num
     else if (key && (repeated.has(key) || key === '#')) line.kind = box.y < 0.08 ? 'header' : 'footer'
     else if (text.length < 160 && math.test(text) && (equationNumber.test(text)
       || (!/[\u4e00-\u9fff]|[A-Za-z]{6}|[.!?]$/.test(text) && text.length < 65))) line.kind = 'formula'
-    else if (line.memberIds.some(id => headingIds.has(id)) || text.length < 120 && (box.height > typical * 1.28
-      || /^(?:abstract|references|摘要|参考文献|\d+(?:\.\d+)*\.?\s+[A-Z][^.]{1,60})$/i.test(text))) line.kind = 'heading'
+    else if (line.memberIds.some(id => headingIds.has(id)) || isLikelyHeadingLine(line, sameColumnPeers, bodyHeight)) line.kind = 'heading'
   }
   return wrapCaptions(lines, typical)
 }

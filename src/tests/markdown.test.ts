@@ -9,6 +9,8 @@ describe('renderMarkdown', () => {
   }
 
   it.each([
+    ['**Paper A：**中文结论', 'Paper A：'],
+    ['**Paper B:**对照结果', 'Paper B:'],
     ['**MCE（2026）**进一步说明', 'MCE（2026）'],
     ['采用**“上下文工程”**方法', '“上下文工程”'],
     ['采用**(context)**方法', '(context)'],

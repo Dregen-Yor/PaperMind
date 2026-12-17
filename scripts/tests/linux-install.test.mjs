@@ -39,7 +39,7 @@ function fixture(prefix, binName, dataName) {
 
 // desktop 规范对 Exec 值分两层还原：先通用转义（\\ \s \n \t \r），再引号规则（\" \$ \` \\），最后 %% 还原字面 %
 function decodeExec(execValue) {
-  const quoted = execValue.match(/^"(.*)" %U$/s)
+  const quoted = execValue.match(/^"(.*)" --papermind-open %f$/s)
   assert.ok(quoted, `无法解析的 Exec 值：${execValue}`)
   return quoted[1]
     .replace(/\\([\\snrt])/g, (_, char) => ({ '\\': '\\', s: ' ', n: '\n', t: '\t', r: '\r' }[char]))
@@ -62,7 +62,7 @@ test('Linux install persists icon and quotes a spaced executable path', linuxOnl
     const result = install(image, bin, data)
     assert.equal(result.status, 0, result.stderr)
     const desktop = readFileSync(desktopOf(data), 'utf8')
-    assert.ok(desktop.includes(`Exec="${join(bin, 'papermind.AppImage')}" %U`))
+    assert.ok(desktop.includes(`Exec="${join(bin, 'papermind.AppImage')}" --papermind-open %f`))
     assert.ok(desktop.includes('Icon=com.papermind.app\n'))
     assert.ok(desktop.includes('StartupWMClass=com.papermind.app\n'))
     assert.ok(existsSync(iconOf(data)))
@@ -121,7 +121,7 @@ test('the Exec value round-trips a path with %, $, quotes, backtick, backslash a
     assert.equal(result.status, 0, result.stderr)
     const line = readFileSync(desktopOf(data), 'utf8').split('\n').find(entry => entry.startsWith('Exec='))
     assert.ok(line, 'desktop 文件缺少 Exec')
-    assert.ok(line.endsWith(' %U'), line)
+    assert.ok(line.endsWith(' --papermind-open %f'), line)
     assert.equal(decodeExec(line.slice('Exec='.length)), join(bin, 'papermind.AppImage'))
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
@@ -207,4 +207,34 @@ test('a piped invocation still reaches main', linuxOnly, () => {
     assert.match(result.stderr, /command not found/)
     assert.doesNotMatch(result.stderr, /unbound variable/)
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('desktop manifest identifies the product and matches the repository license', () => {
+  const manifest = JSON.parse(readFileSync('package.json', 'utf8'))
+  assert.match(manifest.description, /PDF/)
+  assert.ok(manifest.author)
+  assert.equal(manifest.license, 'MIT')
+  assert.ok(readFileSync('LICENSE', 'utf8').includes(manifest.author))
+})
+
+test('Linux launchers accept a single local PDF, DOCX or Markdown file', () => {
+  const { linux } = JSON.parse(readFileSync('package.json', 'utf8')).build
+  assert.deepEqual(linux.executableArgs, ['--papermind-open', '%f'])
+  const script = readFileSync(installer, 'utf8')
+  for (const mime of ['application/pdf', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'text/markdown']) {
+    assert.ok(linux.mimeTypes.includes(mime))
+    assert.ok(script.includes(mime + ';'))
+  }
+})
+
+test('Windows Open With entries register and uninstall without replacing defaults', () => {
+  const { nsis } = JSON.parse(readFileSync('package.json', 'utf8')).build
+  const script = readFileSync(nsis.include, 'utf8')
+  assert.ok(script.includes('--papermind-open "%1"'))
+  for (const ext of ['pdf', 'docx', 'md', 'markdown']) {
+    assert.ok(script.includes('!insertmacro paperMindAdd ' + ext + '\n'))
+    assert.ok(script.includes('!insertmacro paperMindRemove ' + ext + '\n'))
+  }
+  assert.equal(script.split('Classes\\.${EXT}\\OpenWithProgids').length, 3)
+  assert.doesNotMatch(script, /UserChoice|APP_ASSOCIATE/)
 })

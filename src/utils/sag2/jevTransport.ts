@@ -58,8 +58,9 @@ async function statusError(response: Response, signal: AbortSignal): Promise<Jev
   else if (status === 403) summary = await forbidden(response, signal)
   else if (status === 407) summary = '代理需要认证，请检查系统代理设置'
   else if (status === 402) summary = '账户额度不足'
-  else if (status === 404) summary = '模型或端点不存在'
-  else if (status === 429) summary = '请求被限流'
+  else if (status === 404) summary = '模型或端点不存在，请核对 System One 服务地址和模型名称'
+  else if (status === 429) summary = '请求被限流，请稍后重试'
+  else if (status === 408 || status === 504) summary = '请求超时，请检查网络后重试'
   else if (status >= 500) summary = '上游服务异常'
   return { error: `JEV ${summary}（HTTP ${status}）。` }
 }

@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
-import { extractPdfDocument, type ExtractedPdfDocument } from '../utils/pdfDocument'
+import { extractPdfAnalysis } from '../utils/pdfAnalysisExtractor'
+import type { ExtractedPdfDocument } from '../utils/pdfDocument'
+import { analysisFromExtractedPdf } from './fixtures/pdfAnalysis'
 import { buildSag2Index, parseSag2Index, type Sag2Passage } from '../utils/sag2'
 import { retrieveSag2, type Sag2DecisionFn } from '../utils/sag2/retrieve'
 import { createSag2Store } from '../utils/sag2/store'
 import { createTransformersEmbedder } from '../utils/transformersEmbedder'
 
-vi.mock('../utils/pdfDocument', () => ({ extractPdfDocument: vi.fn() }))
+vi.mock('../utils/pdfAnalysisExtractor', () => ({ extractPdfAnalysis: vi.fn() }))
 vi.mock('../utils/transformersEmbedder', () => ({ createTransformersEmbedder: vi.fn() }))
 
 function pdf(...pages: string[]): ExtractedPdfDocument {
@@ -160,19 +162,19 @@ describe('SAG2 store', () => {
     vi.mocked(window.db.index.get).mockResolvedValueOnce(null)
     vi.mocked(window.db.document.readPdfSource).mockResolvedValueOnce(null)
     await expect(createSag2Store().load('missing')).rejects.toThrow(/打开该文档.*「选择原始文件补回」/)
-    expect(extractPdfDocument).not.toHaveBeenCalled()
+    expect(extractPdfAnalysis).not.toHaveBeenCalled()
     expect(window.db.index.set).not.toHaveBeenCalled()
   })
 
   it('deduplicates concurrent loads, reuses cached indexes and forces a rebuild without a model', async () => {
     const doc = pdf('Evidence')
     vi.mocked(window.db.document.readPdfSource).mockResolvedValue('pdf')
-    vi.mocked(extractPdfDocument).mockResolvedValue(doc)
+    vi.mocked(extractPdfAnalysis).mockImplementation(async source => analysisFromExtractedPdf(source, doc))
     vi.mocked(window.db.index.get).mockResolvedValue(null)
     const store = createSag2Store()
     const [a, b] = await Promise.all([store.load('paper'), store.load('paper')])
     expect(a.index).toBe(b.index)
-    expect(extractPdfDocument).toHaveBeenCalledTimes(1)
+    expect(extractPdfAnalysis).toHaveBeenCalledTimes(1)
     const [[, indexJson, pagesJson]] = vi.mocked(window.db.index.set).mock.calls
     vi.mocked(window.db.index.get).mockResolvedValue({ indexJson, pagesJson })
     expect((await store.load('paper')).index).toBe(a.index)
@@ -180,7 +182,7 @@ describe('SAG2 store', () => {
     const forced = store.load('paper', true)
     expect((await cached).index).toBe(a.index)
     expect((await forced).index).not.toBe(a.index)
-    expect(extractPdfDocument).toHaveBeenCalledTimes(2)
+    expect(extractPdfAnalysis).toHaveBeenCalledTimes(2)
     expect(createTransformersEmbedder).not.toHaveBeenCalled()
   })
 })

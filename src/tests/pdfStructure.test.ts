@@ -236,3 +236,124 @@ describe('caption direction and partial-group safeguards', () => {
     expect(objects.some(o => o.availability === 'inline')).toBe(false)
   })
 })
+
+it('keeps a second row of axis labels before the caption', () => {
+  const result = analyze(page([
+    graphic('chart', 0.1, 0.1, 0.4, 0.2),
+    text('tick', 0.14, 0.304, 0.04, '100'),
+    text('axis', 0.23, 0.322, 0.12, 'Iterations'),
+    text('caption', 0.1, 0.345, 0.4, 'Figure 9: Accuracy.'),
+  ]))
+  const chart = result.objects.find(o => o.label === 'Figure 9')!
+  expect(chart.memberIds).toContain('axis')
+  expect(chart.box.y + chart.box.height).toBeGreaterThan(0.334)
+  expect(chart.box.y + chart.box.height).toBeLessThan(0.345)
+})
+
+describe('typography-robust headings and borderless row-major tables', () => {
+  it('does not misclassify body prose as headings on diagram-heavy pages with many tiny labels', () => {
+    const tinyLabels = Array.from({ length: 30 }, (_, i) =>
+      text(`lbl${i}`, 0.1 + (i % 5) * 0.07, 0.1 + Math.floor(i / 5) * 0.015, 0.04, `t${i}`, 0.0075),
+    )
+    const bodyLines = [
+      text('p1', 0.52, 0.42, 0.38, 'the tensor2tensor library. Because the use', 0.0115),
+      text('p2', 0.52, 0.436, 0.38, 'of Transformers has become common and our im-', 0.0115),
+      text('p3', 0.52, 0.452, 0.38, 'plementation is almost identical to the original,', 0.0115),
+      text('p4', 0.52, 0.468, 0.38, 'we omit an exhaustive background description.', 0.0115),
+    ]
+    const verticalStamp = {
+      kind: 'text' as const,
+      id: 'arxiv',
+      box: { x: 0.02, y: 0.25, width: 0.02, height: 0.4 },
+      text: 'arXiv:1810.04805v2 [cs.CL] 24 May 2019',
+      fontSize: 12,
+    }
+    const realHeading = text('h1', 0.52, 0.38, 0.22, '3.1 Pre-training BERT', 0.0145)
+    const result = analyze(page([...tinyLabels, verticalStamp, realHeading, ...bodyLines]))
+    const headings = result.blocks.filter(b => b.kind === 'heading').map(b => b.text)
+    expect(headings).toEqual(['3.1 Pre-training BERT'])
+    expect(result.blocks.some(b => b.kind === 'paragraph' && b.text.includes('tensor2tensor'))).toBe(true)
+  })
+
+  it('reconstructs ragged booktabs tables with superscripts in row-major order and isolates single-column tables from right-column prose', () => {
+    const result = analyze(
+      page([
+        text('cap', 0.18, 0.09, 0.64, 'Table 2: Translation quality and training cost.'),
+        text('h1', 0.22, 0.135, 0.08, 'Model'),
+        text('h2', 0.48, 0.125, 0.07, 'BLEU'),
+        text('h3', 0.63, 0.125, 0.15, 'Training Cost (FLOPs)'),
+        text('r1c1', 0.22, 0.16, 0.12, 'Transformer (base)'),
+        text('r1c2', 0.48, 0.16, 0.04, '27.3'),
+        text('r1c3', 0.66, 0.16, 0.05, '3.3 10'),
+        text('r1op', 0.69, 0.159, 0.005, '·'),
+        text('r1exp', 0.715, 0.156, 0.015, '18', 0.008),
+        text('r2c1', 0.22, 0.18, 0.12, 'Transformer (big)'),
+        text('r2c2', 0.48, 0.18, 0.04, '28.4'),
+        text('r2c3', 0.66, 0.18, 0.05, '2.3 10'),
+        text('r2op', 0.69, 0.179, 0.005, '·'),
+        text('r2exp', 0.715, 0.176, 0.015, '19', 0.008),
+        text('body', 0.18, 0.24, 0.64, 'Residual dropout is applied to the output of each sub-layer before addition.'),
+      ]),
+      page([
+        text('t5r0c0', 0.10, 0.12, 0.10, 'Tasks'),
+        text('t5r0c1', 0.24, 0.12, 0.08, 'MNLI'),
+        text('t5r0c2', 0.34, 0.12, 0.08, 'QNLI'),
+        text('t5r1c0', 0.10, 0.14, 0.10, 'BERTBASE'),
+        text('t5r1c1', 0.24, 0.14, 0.08, '84.4'),
+        text('t5r1c2', 0.34, 0.14, 0.08, '88.4'),
+        text('t5r2c0', 0.10, 0.16, 0.10, 'No NSP'),
+        text('t5r2c1', 0.24, 0.16, 0.08, '83.9'),
+        text('t5r2c2', 0.34, 0.16, 0.08, '84.9'),
+        text('t5cap', 0.10, 0.185, 0.36, 'Table 5: Ablation over pre-training tasks.'),
+        text('rc1', 0.54, 0.12, 0.36, 'We recognize that it would also be possible to'),
+        text('rc2', 0.54, 0.14, 0.36, 'train separate LTR and RTL models and combine'),
+        text('rc3', 0.54, 0.16, 0.36, 'their representations at each token position.'),
+      ]),
+    )
+
+    const t2Block = result.blocks.find(b => b.page === 0 && b.kind === 'table')
+    expect(t2Block?.text).toContain('Transformer (big)\t28.4\t2.3 10· 19')
+    expect(result.links).toContainEqual({ from: t2Block!.id, to: t2Block!.objectId, kind: 'contains' })
+
+    const t5Block = result.blocks.find(b => b.page === 1 && b.kind === 'table')
+    expect(t5Block?.text).toContain('No NSP\t83.9\t84.9')
+    expect(t5Block?.text).not.toContain('We recognize')
+  })
+
+  it('recognizes numbered headings with trailing periods, column-isolated unnumbered headings, and protects tables from short trailing prose or clipped inline crops', () => {
+    const result = analyze(
+      page([
+        text('h1', 0.1, 0.1, 0.3, '1. Introduction', 0.014),
+        text('h2', 0.1, 0.14, 0.3, '3.1. Experimental Setup', 0.014),
+        text('h3', 0.1, 0.2, 0.12, 'Results', 0.012),
+        text('rp', 0.54, 0.2, 0.36, 'The right column continues discussing another topic in detail.', 0.012),
+      ]),
+      page([
+        text('cap', 0.1, 0.1, 0.36, 'Table 3: Ablation results.'),
+        text('a0', 0.1, 0.13, 0.1, 'Model'), text('b0', 0.24, 0.13, 0.08, 'MNLI'), text('c0', 0.34, 0.13, 0.08, 'QNLI'),
+        text('a1', 0.1, 0.15, 0.1, 'Alpha'), text('b1', 0.24, 0.15, 0.08, '84.4'), text('c1', 0.34, 0.15, 0.08, '88.4'),
+        text('a2', 0.1, 0.17, 0.1, 'Beta'), text('b2', 0.24, 0.17, 0.08, '83.9'), text('c2', 0.34, 0.17, 0.08, '84.9'),
+        text('prose', 0.1, 0.195, 0.35, 'We observe a clear improvement.'),
+      ]),
+      page([
+        text('narrow', 0.1, 0.1, 0.32, 'Table 4: Wide metrics.'),
+        ...[0.13, 0.15, 0.17].flatMap((y, i) => [
+          text(`w1_${i}`, 0.1, y, 0.1, `M${i}`),
+          text(`w2_${i}`, 0.24, y, 0.08, `${80 + i}.1`),
+          text(`w3_${i}`, 0.46, y, 0.08, `${90 + i}.2`),
+        ]),
+      ]),
+    )
+
+    const p0Headings = result.blocks.filter(b => b.page === 0 && b.kind === 'heading').map(b => b.text)
+    expect(p0Headings).toEqual(['1. Introduction', '3.1. Experimental Setup', 'Results'])
+
+    const t3Block = result.blocks.find(b => b.page === 1 && b.kind === 'table')
+    expect(t3Block?.text).toContain('Beta\t83.9\t84.9')
+    expect(t3Block?.text).not.toContain('We observe a clear improvement.')
+    expect(result.blocks.some(b => b.page === 1 && b.kind === 'paragraph' && b.text.includes('We observe a clear improvement.'))).toBe(true)
+
+    const t4Obj = result.objects.find(o => o.page === 2 && o.label === 'Table 4')
+    expect(t4Obj?.availability).toBe('location-only')
+  })
+})

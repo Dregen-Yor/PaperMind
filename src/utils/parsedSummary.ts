@@ -247,7 +247,17 @@ export async function parsedSummaryFingerprint(input: ParsedSummaryInput, profil
         data: image.assetId ? undefined : image.data,
       })),
     })) },
-    model: { provider: profile.provider, model: profile.model, baseUrl: profile.baseUrl.replace(/\/+$/, ''),
-      temperature: profile.temperature, maxTokens: profile.maxTokens, systemPrompt: profile.systemPrompt.trim() },
+    model: modelIdentity(profile),
   }))
+}
+
+function modelIdentity(profile: LLMProfile) {
+  return { provider: profile.provider, model: profile.model, baseUrl: profile.baseUrl.replace(/\/+$/, ''),
+    temperature: profile.temperature, maxTokens: profile.maxTokens, systemPrompt: profile.systemPrompt.trim() }
+}
+
+// A finished report can be reused without rendering pages just to fingerprint them.
+export function pdfReportKey(fileHash: string, title: string, profile: LLMProfile, mode: PaperSummaryMode) {
+  return hashVisualSource(JSON.stringify([fileHash, title, MULTIMODAL_PDF_PARSER_KEY, PARSED_SUMMARY_PROTOCOL,
+    mode, mode === 'quick' ? QUICK_PROMPT : MULTIMODAL_PDF_SUMMARY_PROMPT, modelIdentity(profile)]))
 }

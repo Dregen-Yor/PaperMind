@@ -37,7 +37,7 @@ describe('SAG2 sentence citations', () => {
   })
 
   it('assigns globally unique IDs to exact paper and page slices', () => {
-    expect(context).toBe(`[Paper: Paper A]\n[S1] ${english}\n\n---\n\n[Paper: Paper B]\n[S2] ${chinese}`)
+    expect(context).toBe(`[Paper: Paper A]\n第 3 页\n[S1] ${english}\n\n---\n\n[Paper: Paper B]\n第 1 页\n[S2] ${chinese}`)
     expect([...citations]).toEqual([
       ['S1', { id: 'S1', documentId: 'paper-a', page: 2, quote: english }],
       ['S2', { id: 'S2', documentId: 'paper-b', page: 0, quote: chinese }],
@@ -127,4 +127,12 @@ describe('SAG2 sentence citations', () => {
     const { start, end } = findEvidenceRanges(page, quote)[0]
     expect(page.slice(start, end)).toBe(quote)
   })
+})
+
+it('resolves explicit page markers only with one unambiguous evidence sentence', () => {
+  expect(materializeSentenceCitations('据此 [p3]。', citations)).toBe('据此 ' + first + '。')
+  const ambiguous = new Map(citations)
+  ambiguous.set('S3', { id: 'S3', page: 2, documentId: 'paper-b', quote: 'Another paper.' })
+  expect(materializeSentenceCitations('据此 [p3]。', ambiguous)).not.toContain('paper-source:')
+  expect(materializeSentenceCitations('参数 `[p3]` 和 p3。', citations)).toBe('参数 `[p3]` 和 p3。')
 })

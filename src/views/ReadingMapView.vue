@@ -38,7 +38,7 @@ const opening = ref(false)
 const error = ref('')
 let generation = 0
 const filters: Array<{ value: ReadingFilter; label: string }> = [
-  { value: 'all', label: '全部' }, { value: 'web', label: '网页' }, { value: 'pdf', label: 'PDF' },
+  { value: 'all', label: 'PDF 与网页' }, { value: 'web', label: '网页' }, { value: 'pdf', label: 'PDF' },
 ]
 const source = computed<ReadingFilter>(() => route.query.source === 'web' || route.query.source === 'pdf' ? route.query.source : 'all')
 const query = computed(() => typeof route.query.q === 'string' ? route.query.q : '')

@@ -69,3 +69,8 @@ describe('local reading map', () => {
     expect(wrapper!.find('[data-state="empty"]').exists()).toBe(true)
   })
 })
+
+it('names both supported star sources', async () => {
+  await open()
+  expect(wrapper!.get('[data-filter="all"]').text()).toContain('PDF 与网页')
+})

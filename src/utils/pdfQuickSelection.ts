@@ -81,8 +81,11 @@ export function selectQuickObjects(objects: CatalogEntry[], texts: string[]): Ar
     }
   }
 
+  // Only standalone headings start an appendix. Ignore inline cross-references.
+  const appendix = texts.findIndex(text => /^\s*(?:appendix(?:[ \t]+[A-Z0-9])?|appendices|supplementary material|附录[ \t]*[A-Z0-9]?)(?:[.:：][ \t]*[^\n]{1,70})?\s*$/im.test(text))
   const candidates = inline
-    .map(visual => ({ visual, score: rank(visual, context.get(visual) ?? '') }))
+    .map(visual => ({ visual, score: rank(visual, context.get(visual) ?? '')
+      - (appendix >= 0 && visual.page >= appendix ? 4 : 0) }))
     .sort((a, b) => b.score - a.score || (b.visual.mentionPages?.length ?? 0) - (a.visual.mentionPages?.length ?? 0))
   const ranked = candidates.filter(item => item.score > 0)
   if (!ranked.length) {

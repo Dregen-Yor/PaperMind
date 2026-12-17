@@ -12,10 +12,10 @@ const star: ReadingStar = {
 afterEach(() => { vi.useRealTimers() })
 
 describe('reading star details', () => {
-  it('shows titles only in the active preview and closes after leaving star and preview', async () => {
+  it('shows a persistent title and closes after leaving star and preview', async () => {
     vi.useFakeTimers()
     const wrapper = mount(ReadingStarMap, { props: { stars: [star], total: 1 } })
-    expect(wrapper.text()).not.toContain('Saved document')
+    expect(wrapper.get('.star-label').text()).toBe('Saved document')
     const target = wrapper.get('[data-reading-star]')
     await target.trigger('mouseenter')
     expect(wrapper.get('.star-detail').text()).toContain('Saved document')
@@ -80,4 +80,15 @@ describe('reading star details', () => {
     expect(wrapper.emitted('open')).toBeUndefined()
     wrapper.unmount()
   })
+})
+
+it('prioritizes recent labels and keeps crowded positions stable on zoom', async () => {
+  const stars = Array.from({ length: 15 }, (_, i) => ({ ...star, id: String(i), title: 'paper ' + i, activityAt: i }))
+  const wrapper = mount(ReadingStarMap, { props: { stars, total: stars.length } })
+  expect(wrapper.findAll('.star-label').map(label => label.text())).toEqual(['paper 13', 'paper 14'])
+  expect(wrapper.findAll('.star-label').length).toBeLessThan(15)
+  await wrapper.get('[aria-label="放大星图"]').trigger('click')
+  expect(wrapper.get('.sky-field').attributes('style')).toContain('125%')
+  expect(wrapper.get('.document-star').attributes('style')).toContain('40%')
+  wrapper.unmount()
 })

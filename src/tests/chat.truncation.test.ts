@@ -50,6 +50,7 @@ const ollamaSse = (text: string, doneReason = 'stop') => ({
 describe('截断与继续（#3）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    useChatStore().chatProfile.apiKey = 'test'
     mockDb().chat.listConversations.mockResolvedValue([])
     mockDb().chat.addMessage.mockClear()
     mockDb().chat.updateMessage.mockClear()

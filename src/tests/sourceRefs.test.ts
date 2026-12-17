@@ -1,12 +1,15 @@
-vi.mock('../utils/pdfDocument', () => ({ extractPdfDocument: vi.fn(async () => (await import('./fixtures/ek5')).ek5Doc) }))
+vi.mock('../utils/pdfAnalysisExtractor', () => ({
+  extractPdfAnalysis: vi.fn(async source => (await import('./fixtures/pdfAnalysis')).analysisFromExtractedPdf(source, (await import('./fixtures/ek5')).ek5Doc)),
+}))
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({ default: {}, GlobalWorkerOptions: { workerSrc: '' } }))
 
 import { useChatStore } from '../stores/chat'
-import { extractPdfDocument } from '../utils/pdfDocument'
-import { buildSag2Index } from '../utils/sag2/index'
+import { extractPdfAnalysis } from '../utils/pdfAnalysisExtractor'
+import { buildSag2Document } from '../utils/sag2/index'
+import { analysisFromExtractedPdf } from './fixtures/pdfAnalysis'
 
 const mockDb = () => (globalThis as any).mockDb
 const llm = (content: string) => ({
@@ -33,6 +36,7 @@ describe('来源芯片与跳转一致性（#1）', () => {
     vi.mocked(window.db.document.readPdfSource).mockResolvedValue('PDF')
     vi.mocked(window.db.document.list).mockResolvedValue([])
     setActivePinia(createPinia())
+    useChatStore().chatProfile.apiKey = 'test'
     mockDb().chat.listConversations.mockResolvedValue([])
     mockDb().chat.addMessage.mockClear()
     mockDb().settings.get.mockResolvedValue(null)
@@ -42,7 +46,6 @@ describe('来源芯片与跳转一致性（#1）', () => {
 
   it('芯片文本页区间与 startPage 一致，且带 documentId', async () => {
     global.fetch = vi.fn()
-      .mockResolvedValueOnce(llm('["lasers","method","激光"]'))
       .mockResolvedValueOnce(llm('{"selectedIds":["p1-0"],"sufficient":true,"bridgeTerms":[]}'))
       .mockResolvedValueOnce(sse('答案'))
     const store = useChatStore()
@@ -71,17 +74,18 @@ describe('来源芯片与跳转一致性（#1）', () => {
 
   it('stores one source when several retrieved passages share a section and page', async () => {
     const pdf = {
-      pages: [`Abstract\n${'The abstract reports the laser results. '.repeat(32)}`],
+      pages: [`Abstract\n${'The abstract reports the laser results. '.repeat(40)}`],
       layoutLines: [],
       outline: [{ id: 'abstract', title: 'Abstract', page: 0, children: [] }],
     }
-    const { passages } = buildSag2Index('p1', pdf)
-    expect(passages).toHaveLength(2)
-    vi.mocked(extractPdfDocument).mockResolvedValueOnce(pdf)
+    const analysis = analysisFromExtractedPdf({ documentId: 'p1', sourceHash: 'a'.repeat(64) }, pdf)
+    const { index } = buildSag2Document(analysis)
+    const unitIds = index.hierarchy!.units.map(u => u.id)
+    expect(unitIds.length).toBeGreaterThanOrEqual(2)
+    vi.mocked(extractPdfAnalysis).mockImplementationOnce(async source => analysisFromExtractedPdf(source, pdf))
     global.fetch = vi.fn()
-      .mockResolvedValueOnce(llm('["laser","results","激光"]'))
       .mockResolvedValueOnce(llm(JSON.stringify({
-        selectedIds: passages.map(passage => passage.id), sufficient: true, bridgeTerms: [],
+        selectedIds: unitIds, sufficient: true, bridgeTerms: [],
       })))
       .mockResolvedValueOnce(sse('答案'))
     const store = useChatStore()

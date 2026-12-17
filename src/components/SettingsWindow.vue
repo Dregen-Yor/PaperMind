@@ -40,6 +40,7 @@
               <h1 class="cut">{{ draft.name || '添加自定义服务' }}</h1>
               <span v-if="draft.id && !dirty && ready(draft)" class="badge right row"><span class="dot" />已配置</span>
             </div>
+            <button v-if="!draft.custom" class="outline" data-copy-preset @click="copyPreset">复制为自定义服务（不复制密钥）</button>
             <div v-if="draft.custom" class="pair block">
               <div><label for="service-name">服务名称</label><div class="field"><input id="service-name" v-model="draft.name" maxlength="64" placeholder="自定义服务" /></div></div>
               <div><label for="protocol">接口协议</label><div class="field"><select id="protocol" v-model="draft.provider" @change="resetTarget">
@@ -75,11 +76,13 @@
                 <img v-if="logo(draft, model)" :src="logo(draft, model)" alt="" /><Cpu v-else />
                 <span class="cut" :title="model">{{ model }}</span>
                 <button class="toggle right" role="switch" :aria-label="model" :aria-checked="enabled.includes(model)" @click="toggle(model)" />
+                <button class="delete" :aria-label="'移除 ' + model" title="从列表移除" @click="forget(model)"><Delete /></button>
               </div>
             </div>
             <div v-if="manual" class="field">
               <input ref="modelInput" v-model.trim="modelId" placeholder="输入模型 ID" @keydown.enter.prevent="include" />
               <button @click="include">添加</button>
+              <button @click="manual = false; modelId = error = ''">取消</button>
             </div>
             <button v-else class="green add" @click="manual = true; nextTick(() => modelInput?.focus())"><Plus />手动添加</button>
             <details :key="draft.id || draft.baseUrl">
@@ -97,6 +100,7 @@
             <div class="save row">
               <button v-if="draft.id" class="delete" title="删除服务" aria-label="删除服务" @click="remove"><Delete /></button>
               <small role="alert" class="error">{{ error }}</small>
+              <button v-if="dirty" class="green" :disabled="saving" @click="load(original)">撤销修改</button>
               <button class="primary" :disabled="saving" @click="save">保存并返回</button>
             </div>
           </div>
@@ -104,7 +108,8 @@
         <div v-else-if="tab === 'default'" id="detail">
           <h1>默认模型</h1>
           <p class="note">聊天框中切换的模型也会作为下次默认选择。</p>
-          <ModelChoices :profiles="services.filter(ready)" :model-value="store.chatProfileId" />
+          <p v-if="!services.some(ready)" class="note">尚未启用模型。请先选择服务、配置连接并启用至少一个模型。</p>
+          <ModelChoices v-else :profiles="services.filter(ready)" :model-value="store.chatProfileId" />
           <button class="green add" @click="navigate('services')"><Connection />管理模型服务</button>
         </div>
         <DecisionSettings v-else-if="tab === 'retrieval'" v-show="stage !== 'nav' || !narrow"
@@ -122,7 +127,7 @@ import { ElMessageBox, ElMessage } from 'element-plus'
 import ConnectionPulse from './ConnectionPulse.vue'
 import ModelChoices from './ModelChoices.vue'
 import { settingsOpen } from '../composables/useSettingsWindow'
-import { PROMPT_TEMPLATES, ChatProfileActivationError, DEFAULT_PROFILE, MAX_TOKENS_LIMIT, useChatStore, type LLMProfile } from '../stores/chat'
+import { PROMPT_TEMPLATES, ChatProfileActivationError, DEFAULT_PROFILE, isFactoryProfile, MAX_TOKENS_LIMIT, useChatStore, type LLMProfile } from '../stores/chat'
 import { llmProfileError } from '../utils/llmProfile'
 import { modelIconUrl } from '../utils/modelIcons'
 
@@ -160,9 +165,7 @@ const presets = [
 ]
 function ready(p: LLMProfile) { return !llmProfileError(p) }
 function logo(p: LLMProfile, model = '') { return modelIconUrl(p.provider, model, p.baseUrl) }
-function pristine(p: LLMProfile) {
-  return p.id === 'default' && Object.entries(DEFAULT_PROFILE).every(([key, value]) => p[key as keyof LLMProfile] === value) && !p.models
-}
+const pristine = isFactoryProfile
 const services = computed(() => {
   const all: LLMProfile[] = store.profiles.filter(p => !pristine(p)).map(p => ({ ...p, custom: true }))
   for (const base of presets) {
@@ -211,7 +214,9 @@ function resetTarget() {
   known.value = []
   filter.value = modelId.value = ''
 }
+let original: LLMProfile
 function load(p: LLMProfile) {
+  original = p
   invalidate()
   draft.value = { ...p }
   enabled.value = [...(p.models ?? (p.model ? [p.model] : []))]
@@ -231,6 +236,10 @@ async function canLeave() {
     decision.value?.reset()
     return true
   } catch { return false }
+}
+function copyPreset() {
+  const { name, provider, baseUrl } = draft.value
+  void edit({ ...blank(), name: name + ' 副本', provider, baseUrl, apiKey: '' })
 }
 async function edit(p: LLMProfile) {
   if (!await canLeave()) return
@@ -252,17 +261,27 @@ async function back() {
   load(current())
   stage.value = stage.value === 'detail' && tab.value === 'services' ? 'list' : 'nav'
 }
+function forget(model: string) {
+  invalidate()
+  enabled.value = enabled.value.filter(m => m !== model)
+  known.value = known.value.filter(m => m !== model)
+  filter.value = ''
+}
 function toggle(model: string) {
   error.value = ''
   if (enabled.value.includes(model)) enabled.value = enabled.value.filter(m => m !== model)
-  else enabled.value.push(model)
+  else if (connection()) enabled.value.push(model)
 }
 function include() {
   const id = modelId.value
-  if (!id || /[\r\n]/.test(id)) return
+  if (!id || /[\r\n]/.test(id)) {
+    error.value = '请输入有效的模型 ID'
+    return
+  }
+  error.value = ''
   if (!known.value.includes(id)) known.value.unshift(id)
   if (!enabled.value.includes(id)) toggle(id)
-  filter.value = modelId.value = error.value = ''
+  filter.value = modelId.value = ''
   manual.value = false
   status.value = ''
 }
@@ -270,7 +289,7 @@ function connection() {
   const p = draft.value
   const baseUrl = p.baseUrl.trim().replace(/\/+$/, '')
   const apiKey = p.provider === 'ollama' ? '' : p.apiKey.trim()
-  error.value = llmProfileError({ ...p, baseUrl, apiKey, model: 'probe' })
+  error.value = llmProfileError({ ...p, baseUrl, apiKey, model: 'probe', models: undefined })
   if (!baseUrl) error.value = '请填写服务地址'
   if (/\/(chat\/completions|messages|api\/chat|models)$/i.test(baseUrl)) error.value = '请填写 Base URL，去掉末尾的请求路径'
   if (p.provider === 'anthropic' && /\/v1$/.test(baseUrl)) error.value = 'Anthropic 会自动补全 /v1，请去掉地址末尾的 /v1'
@@ -298,7 +317,7 @@ async function discover(checkOnly = false) {
       status.value = result.message.startsWith('API Key 无效') ? 'API Key 无效或无权限' : '未获取到模型，请检查连接或手动添加'
       return
     }
-    known.value = [...new Set([...enabled.value, ...result.models])]
+    known.value = [...new Set([...enabled.value, ...known.value, ...result.models])]
     filter.value = ''
     if (!enabled.value.length && result.models.length === 1) toggle(result.models[0])
     status.value = result.message

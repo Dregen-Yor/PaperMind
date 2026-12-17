@@ -46,7 +46,7 @@
         <button type="button" class="new-conversation" aria-label="新建对话" title="新建对话" @click="startNewConv"><UiIcon name="pen" :size="19" /></button>
         <button type="button" aria-label="对话设置" :aria-expanded="showParams" title="对话设置" @click="showParams = !showParams"><UiIcon name="sliders" /></button>
       </header>
-      <ChatPanel :conversation="activeConv" @create="startNewConv" @open-source="onOpenSource" />
+      <ChatPanel :conversation="activeConv" :create-on-send="startNewConv" @create="startNewConv" @open-source="onOpenSource" />
     </section>
 
     <el-drawer
@@ -72,11 +72,15 @@ import ChatPanel from '../components/ChatPanel.vue'
 import ParamPanel from '../components/ParamPanel.vue'
 import ChatSources from '../components/ChatSources.vue'
 import { useDocumentStore } from '../stores/document'
+import { useChatDraftStore } from '../stores/chatDrafts'
 import { useChatStore, type Conversation } from '../stores/chat'
 import { sourceRouteQuery, type SourceRef } from '../utils/sourceRef'
 
 const documentStore = useDocumentStore()
 const chatStore = useChatStore()
+const drafts = useChatDraftStore()
+let creating = false
+let mounted = true
 const router = useRouter()
 
 const activeKbId = ref(documentStore.knowledgeBases[0]?.id ?? 'default')
@@ -95,6 +99,7 @@ function updateSourceLayout(event: MediaQueryListEvent) {
 }
 sourceMedia.addEventListener('change', updateSourceLayout)
 onBeforeUnmount(() => {
+  mounted = false
   sourceMedia.removeEventListener('change', updateSourceLayout)
   if (activeConvId.value) void chatStore.discardEmptyConversation(activeConvId.value)
 })
@@ -103,9 +108,6 @@ const activeConv = computed(() => chatStore.conversations.find(c => c.id === act
 
 onMounted(async () => {
   await chatStore.init()
-  for (const conversation of chatStore.conversations) {
-    void chatStore.autoTitleConversation(conversation.id)
-  }
 })
 
 async function doIndex(documentId: string) {
@@ -116,19 +118,43 @@ async function doIndex(documentId: string) {
   }
 }
 
-function toggleSelect(id: string) {
+let selectionRevision = 0
+async function toggleSelect(id: string) {
+  if (creating) return
   const idx = selectedDocumentIds.value.indexOf(id)
   if (idx === -1) selectedDocumentIds.value.push(id)
   else selectedDocumentIds.value.splice(idx, 1)
-  // sync context into active conversation
-  if (activeConv.value) chatStore.syncDocumentIds(activeConv.value.id, selectedDocumentIds.value)
+  const conv = activeConv.value
+  const revision = ++selectionRevision
+  if (!conv) return
+  try {
+    await chatStore.syncDocumentIds(conv.id, selectedDocumentIds.value)
+  } catch {
+    if (revision === selectionRevision && activeConv.value === conv) {
+      selectedDocumentIds.value = [...conv.documentIds]
+      ElMessage.error('未能保存参考文献，已恢复上次选择')
+    }
+  }
 }
 
 async function startNewConv() {
-  if (activeConvId.value) void chatStore.discardEmptyConversation(activeConvId.value)
-  const conv = await chatStore.newConversation('新对话', [...selectedDocumentIds.value])
-  activeConvId.value = conv.id
-  closeDrawer()
+  if (creating) return
+  creating = true
+  const previous = activeConvId.value
+  try {
+    const conv = await chatStore.newConversation('新对话', selectedDocumentIds.value)
+    if (!mounted || previous !== activeConvId.value) {
+      await chatStore.discardEmptyConversation(conv.id)
+      return
+    }
+    if (previous) void chatStore.discardEmptyConversation(previous)
+    else drafts.attachInitialDraft(conv.id)
+    activeConvId.value = conv.id
+    closeDrawer()
+    return conv
+  } catch {
+    ElMessage.error('无法创建对话，问题已保留，请重试')
+  } finally { creating = false }
 }
 
 function selectConv(c: Conversation) {

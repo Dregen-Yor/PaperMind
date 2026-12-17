@@ -8,6 +8,7 @@ import { DOCUMENT_SCHEMA, LEGACY_PAPER_SCHEMA } from './schema'
 import { migrateLocalDocuments, recoverDocumentMigration } from './documentMigration'
 import { createDocumentFiles, documentSourcePath, documentResourcePath, checkedManagedPath, assertSafeTree, sourceHash, fileStat, type DocumentFileChange } from '../documentFiles'
 import { createDoclingRepository } from './docling'
+import { createDocumentStructureRepository } from './documentStructure'
 import { createDocumentSummaryRepository } from './documentSummary'
 import { createPaperAbstractRepository, PAPER_ABSTRACT_PIPELINE_VERSION } from './paperAbstract'
 import { createWebQaRepository } from './webQa'
@@ -135,9 +136,26 @@ export function initDb() {
 }
 
 // ---------- Knowledge Bases ----------
+function checkedKbName(name: string, exceptId?: string) {
+  if (typeof name !== 'string' || !name.trim()) throw new Error('请输入知识库名称')
+  const key = (value: string) => value.normalize('NFKC').trim().toLowerCase()
+  if (kbApi.list().some(kb => kb.id !== exceptId && key(kb.name) === key(name))) {
+    throw new Error('已有同名知识库，请更换名称')
+  }
+  return name.trim()
+}
+
 export const kbApi = {
+  rename: (id: string, name: string): KnowledgeBase => {
+    const kb = kbApi.list().find(item => item.id === id)
+    if (!kb) throw new Error('知识库不存在')
+    const next = checkedKbName(name, id)
+    db.prepare('UPDATE knowledge_bases SET name=? WHERE id=?').run(next, id)
+    return { ...kb, name: next }
+  },
   list: () => db.prepare('SELECT id, name, description, color, created_at AS createdAt FROM knowledge_bases ORDER BY created_at ASC').all() as KnowledgeBase[],
   create: (kb: { id: string; name: string; description: string; color: string; createdAt: number }) => {
+    kb = { ...kb, name: checkedKbName(kb.name) }
     db.prepare('INSERT INTO knowledge_bases (id, name, description, color, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(kb.id, kb.name, kb.description, kb.color, kb.createdAt)
     return kb
@@ -281,6 +299,7 @@ export const getDocumentFiles = () => documentFiles
 export const getDocumentsRoot = () => documentsRoot
 
 export const getDoclingRepository = () => createDoclingRepository(db)
+export const getDocumentStructureRepository = () => createDocumentStructureRepository(db)
 export const getDocumentSummaryRepository = () => createDocumentSummaryRepository(db)
 export const getPaperAbstractRepository = () => createPaperAbstractRepository(db)
 export const getWebQaRepository = () => createWebQaRepository(db)
@@ -346,6 +365,17 @@ export function exportAll(opts: { includeApiKey?: boolean } = {}): DocumentBacku
   return { ...backup, settings }
 }
 
+export function dataCounts() {
+  return db.prepare(`SELECT
+    (SELECT count(*) FROM documents) AS documents,
+    (SELECT count(*) FROM knowledge_bases) AS knowledgeBases,
+    (SELECT count(*) FROM conversations) + (SELECT count(*) FROM web_qa_sessions) AS conversations,
+    (SELECT count(*) FROM highlights) AS highlights,
+    (SELECT count(*) FROM web_pages) AS webPages,
+    (SELECT count(*) FROM document_abstracts) + (SELECT count(*) FROM web_summaries) AS summaries`).get() as
+    import('../../src/types/ipcContract').IpcResult<'data:counts'>
+}
+
 export function clearAll() {
   documentFiles.recover()
   const documents = db.prepare('SELECT id, type FROM documents').all() as Array<{ id: string; type: LocalDocument['type'] }>
@@ -354,6 +384,13 @@ export function clearAll() {
     db.prepare('INSERT INTO knowledge_bases (id, name, description, color, created_at) VALUES (?, ?, ?, ?, ?)')
       .run('default', '默认知识库', '未分类论文', '#3db8a0', Date.now())
   })
+  // Cleanup is outside the file/SQLite commit. A busy reader or full disk
+  // must not turn a committed clear into a retryable deletion failure.
+  try {
+    db.exec('VACUUM')
+    const result = db.pragma('wal_checkpoint(TRUNCATE)') as Array<{ busy: number }>
+    return result[0]?.busy === 0
+  } catch { return false }
 }
 
 export function importAll(input: unknown) {
@@ -386,7 +423,7 @@ export function importAll(input: unknown) {
   }
 
   documentFiles.run([...fileChanges.values()], () => {
-    db.exec('DELETE FROM web_summary_assets; DELETE FROM web_summaries; DELETE FROM web_qa_messages; DELETE FROM web_qa_sessions; DELETE FROM web_pages; DELETE FROM messages; DELETE FROM conversations; DELETE FROM highlights; DELETE FROM document_indexes; DELETE FROM document_trees; DELETE FROM document_parses; DELETE FROM document_assets; DELETE FROM abstract_checkpoints; DELETE FROM document_abstracts; DELETE FROM documents; DELETE FROM knowledge_bases; DELETE FROM settings;')
+    db.exec('DELETE FROM web_summary_assets; DELETE FROM web_summaries; DELETE FROM web_qa_messages; DELETE FROM web_qa_sessions; DELETE FROM web_pages; DELETE FROM messages; DELETE FROM conversations; DELETE FROM highlights; DELETE FROM document_structures; DELETE FROM document_indexes; DELETE FROM document_trees; DELETE FROM document_parses; DELETE FROM document_assets; DELETE FROM abstract_checkpoints; DELETE FROM document_abstracts; DELETE FROM documents; DELETE FROM knowledge_bases; DELETE FROM settings;')
 
     for (const kb of kbs) {
       db.prepare('INSERT INTO knowledge_bases (id, name, description, color, created_at) VALUES (?, ?, ?, ?, ?)')

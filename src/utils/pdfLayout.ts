@@ -1,10 +1,11 @@
 import type { OPS, PDFPageProxy, PageViewport } from 'pdfjs-dist/legacy/build/pdf.mjs'
 import type { ParsedPdfDocument } from '../types/documentAnalysis'
 import type { PdfBox, PdfGraphicElement, PdfLayoutPage } from '../types/pdfAnalysis'
+import { PDF_EXTRACTION_VERSION } from '../types/pdfAnalysisCache'
 
 export function pdfLayoutDocument(source: Pick<ParsedPdfDocument, 'documentId' | 'sourceHash' | 'hashInput'>,
   pages: PdfLayoutPage[]): ParsedPdfDocument {
-  return { ...source, format: 'pdf', extractionVersion: 'pdfjs-layout-v1', pages }
+  return { ...source, format: 'pdf', extractionVersion: PDF_EXTRACTION_VERSION, pages }
 }
 
 type TextContent = Awaited<ReturnType<PDFPageProxy['getTextContent']>>
@@ -199,10 +200,10 @@ async function nativeStructure(page: PDFPageProxy, warnings: Set<string>): Promi
   return result
 }
 
-/** Call after a print render with recordImages and recordOperations. No browser globals. */
+/** Call after a print render with recordImages and recordOperations, or text-only when graphics recording is skipped. No browser globals. */
 export async function extractPdfLayout(
   page: PDFPageProxy, pageIndex: number, text: TextContent, viewport: PageViewport, ops: typeof OPS, signal?: AbortSignal,
-  render?: RenderTask,
+  render?: RenderTask, options?: { recordGraphics?: boolean; graphicsWarning?: string },
 ): Promise<PdfLayoutPage> {
   signal?.throwIfAborted()
   const layout: PdfLayoutPage = {
@@ -211,12 +212,16 @@ export async function extractPdfLayout(
   }
   const warnings = new Set<string>()
   addText(layout, text, warnings)
-  if (page.imageCoordinates) addImages(layout, page.imageCoordinates, warnings)
-  else warnings.add('graphics-incomplete')
-  try {
-    await addPaint(layout, page, ops, warnings, render)
-  } catch {
-    warnings.add('graphics-incomplete')
+  if (options?.recordGraphics === false) {
+    warnings.add(options.graphicsWarning ?? 'graphics-budget-exceeded')
+  } else {
+    if (page.imageCoordinates) addImages(layout, page.imageCoordinates, warnings)
+    else warnings.add('graphics-incomplete')
+    try {
+      await addPaint(layout, page, ops, warnings, render)
+    } catch {
+      warnings.add('graphics-incomplete')
+    }
   }
   signal?.throwIfAborted()
   try {

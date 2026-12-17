@@ -10,7 +10,7 @@ import { isParsedDocument } from '../utils/doclingDocument'
 import { snapshotLlmProfile } from '../utils/llmProfile'
 import { MULTIMODAL_PDF_PARSER_KEY, prepareMultimodalPdfSummary } from '../utils/multimodalPdfSummary'
 import {
-  parsedSummaryFingerprint, parsedSummaryProfileError, PARSED_SUMMARY_PROMPT_VERSION, requestParsedSummary,
+  pdfReportKey, parsedSummaryFingerprint, parsedSummaryProfileError, PARSED_SUMMARY_PROMPT_VERSION, requestParsedSummary,
   requireParsedSummaryProfile, type ParsedSummaryInput,
 } from '../utils/parsedSummary'
 import { replaceSummaryAssets, type VisualReport, type VisualSummaryResult } from '../utils/visualSummary'
@@ -30,6 +30,7 @@ export interface VisualSummaryState {
 interface ParsedReport extends VisualReport {
   mode?: PaperSummaryMode
   fingerprint?: string
+  reuseKey?: string
   parserKey?: string
   catalogHash?: string
   modelContent?: string
@@ -64,8 +65,11 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
     if (states.value[key]?.publishing) return
     revisions.set(key, (revisions.get(key) ?? 0) + 1)
     controllers.get(key)?.abort()
-    preparationControllers.get(key)?.abort(new Error('任务已取消或来源版本已变更'))
-    preparations.delete(key)
+    for (const prepKey of [key, `${key}:quick`, `${key}:full`]) {
+      preparationControllers.get(prepKey)?.abort(new Error('任务已取消或来源版本已变更'))
+      preparationControllers.delete(prepKey)
+      preparations.delete(prepKey)
+    }
     const state = stateFor(key)
     state.preparing = false
     state.generating = false
@@ -117,8 +121,9 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
     await requirePdfDocument(input.sourceId)
     return input
   }
-  async function preparePaper(sourceId: string, profile?: LLMProfile) {
+  async function preparePaper(sourceId: string, profile?: LLMProfile, mode: PaperSummaryMode = 'full') {
     const key = keyOf('paper', sourceId)
+    const prepKey = `${key}:${mode}`
     const revision = revisions.get(key) ?? 0
     const state = stateFor(key)
     // 每个调用方先检查自己的配置，再复用同一文档的准备任务。
@@ -129,10 +134,10 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
       if (!state.preparing && !state.generating) state.error = error
       throw new Error(error)
     }
-    const existing = preparations.get(key)
+    const existing = preparations.get(prepKey)
     if (existing) return existing
     const controller = new AbortController()
-    preparationControllers.set(key, controller)
+    preparationControllers.set(prepKey, controller)
     state.preparing = true
     state.error = ''
     state.progress = '正在读取本地 PDF…'
@@ -147,7 +152,7 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
         const input = await prepareMultimodalPdfSummary(source, file, label => {
           check(key, revision)
           state.progress = label
-        }, controller.signal)
+        }, controller.signal, mode)
         check(key, revision)
         return input
       } catch (cause) {
@@ -155,11 +160,11 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
         throw cause
       } finally {
         if ((revisions.get(key) ?? 0) === revision) state.preparing = false
-        if (preparations.get(key) === task) preparations.delete(key)
-        if (preparationControllers.get(key) === controller) preparationControllers.delete(key)
+        if (preparations.get(prepKey) === task) preparations.delete(prepKey)
+        if (preparationControllers.get(prepKey) === controller) preparationControllers.delete(prepKey)
       }
     })
-    preparations.set(key, task)
+    preparations.set(prepKey, task)
     return task
   }
   async function generate(input: ParsedSummaryInput, requestedProfile: LLMProfile, force = false, previous = '',
@@ -268,10 +273,12 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
           ...result, content, fingerprint, parserKey: input.parserKey, sourceHash: input.sourceHash, model: profile.model,
           mode, promptVersion, createdAt: Date.now(),
           ...(input.pdf && resolved ? {
+            reuseKey: input.pdf.fileHash ? await pdfReportKey(input.pdf.fileHash, input.title, profile, mode) : undefined,
             catalogHash: input.pdf.catalogHash, objectAssets: resolved.objectAssets,
             ...(result.truncated ? { modelContent: combined } : {}),
           } : {}),
         }
+        check(key, revision)
         const native = { sourceHash: input.sourceHash, payload: JSON.stringify(next) }
         // Publish both views of a structured report together. No transient partial report on disk.
         if (input.pdf) {
@@ -316,7 +323,27 @@ export const useVisualSummaryStore = defineStore('visualSummary', () => {
     sources?: SourceRef[], mode: PaperSummaryMode = 'full') {
     const profile = snapshotLlmProfile(requestedProfile)
     const key = keyOf('paper', documentId), revision = revisions.get(key) ?? 0, state = stateFor(key)
-    const input = await preparePaper(documentId, profile)
+    if (!force && !previous && !state.generating && !state.preparing && !parsedSummaryProfileError(profile)) {
+      const row = await window.db.documentSummary.get('paper', documentId, 'report')
+      check(key, revision)
+      if (row) {
+        let report: ParsedReport | null = null
+        try { report = JSON.parse(row.payload) } catch { /* Rebuild damaged reports. */ }
+        const version = mode === 'quick' ? QUICK_PROMPT_VERSION : PARSED_SUMMARY_PROMPT_VERSION
+        if (report?.reuseKey && !report.truncated && report.promptVersion === version && report.sourceHash === row.sourceHash) {
+          const source = await requirePdfDocument(documentId)
+          const reuseKey = await pdfReportKey(source.sourceHash, source.title, profile, mode)
+          const paper = await window.db.paperAbstract.get(documentId)
+          check(key, revision)
+          if (report.reuseKey === reuseKey && paper && !paper.truncated && paper.content === report.content
+            && !state.generating && !state.preparing) {
+            Object.assign(state, { report, content: report.content, truncated: false, error: '', progress: '摘要已完成' })
+            return { ...report, paper }
+          }
+        }
+      }
+    }
+    const input = await preparePaper(documentId, profile, mode)
     check(key, revision)
     state.generating = true
     try {

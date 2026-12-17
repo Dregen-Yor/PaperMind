@@ -76,7 +76,21 @@ async function exerciseNavigation() {
   document.querySelector<HTMLElement>('.paper-source')!.click()
   await navigation
   const figure = await waitForCenter('.pdf-evidence-outline')
-  return { hiddenBeforeNote, hiddenBeforeCitation, hiddenBeforeFigure, note, plain, citation, figure }
+  document.querySelector<HTMLButtonElement>('[data-action="search"]')!.click()
+  await nextTick()
+  const input = document.querySelector<HTMLInputElement>('input[type="search"]')!
+  input.value = 'page'
+  input.dispatchEvent(new Event('input'))
+  await nextTick()
+  input.form!.requestSubmit()
+  const deadline = Date.now() + 2000
+  while (!document.querySelector('[data-search-result]') && Date.now() < deadline) await settled()
+  const hits = document.querySelectorAll<HTMLButtonElement>('[data-search-result]')
+  hits[5]?.click()
+  await settled()
+  const secondMatch = await waitForCenter('.pdf-evidence-outline')
+  const selected = document.querySelector('[data-search-result][aria-current="true"]')?.textContent
+  return { matches: hits.length, secondMatch, selected, hiddenBeforeNote, hiddenBeforeCitation, hiddenBeforeFigure, note, plain, citation, figure }
 }
 const result = new Promise((resolve, reject) => {
   const timeout = setTimeout(() => reject(new Error('Mobile PDF navigation fixture timed out')), 15000)

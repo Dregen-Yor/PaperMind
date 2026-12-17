@@ -1,15 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useChatStore } from '../stores/chat'
-import { extractPdfDocument } from '../utils/pdfDocument'
+import { extractPdfAnalysis } from '../utils/pdfAnalysisExtractor'
 import { createTransformersEmbedder } from '../utils/transformersEmbedder'
 import { ek5Doc, ek5Embedder } from './fixtures/ek5'
+import { analysisFromExtractedPdf } from './fixtures/pdfAnalysis'
 import { buildEk5Index } from '../utils/ek5/index'
-import { buildSag2Index } from '../utils/sag2'
+import { buildSag2Document } from '../utils/sag2'
 import { createSag2Store } from '../utils/sag2/store'
 
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({ GlobalWorkerOptions: {} }))
-vi.mock('../utils/pdfDocument', () => ({ extractPdfDocument: vi.fn() }))
+vi.mock('../utils/pdfAnalysisExtractor', () => ({ extractPdfAnalysis: vi.fn() }))
 vi.mock('../utils/transformersEmbedder', () => ({ createTransformersEmbedder: vi.fn() }))
 const records = new Map<string, { indexJson: string; pagesJson: string }>()
 function mockCompletion(answer: string | string[], selectedIds = ['p1-0']) {
@@ -30,9 +31,10 @@ function mockCompletion(answer: string | string[], selectedIds = ['p1-0']) {
 }
 beforeEach(() => {
   setActivePinia(createPinia())
+  useChatStore().chatProfile.apiKey = 'test'
   vi.clearAllMocks()
   records.clear()
-  vi.mocked(extractPdfDocument).mockResolvedValue(ek5Doc)
+  vi.mocked(extractPdfAnalysis).mockImplementation(async source => analysisFromExtractedPdf(source, ek5Doc))
   vi.mocked(window.db.document.list).mockResolvedValue(['p', 'q'].map((id, index) => ({
     id, title: index ? 'Paper B' : 'Paper A', type: 'pdf', knowledgeBaseId: 'default', creators: [], description: '',
     year: 0, tags: [], status: 'unread', sourceName: `${id}.pdf`, sourceHash: 'a'.repeat(64), sourceSize: 3, addedAt: 0, updatedAt: 0,
@@ -55,21 +57,21 @@ describe('SAG2 product index lifecycle', () => {
     expect(a.papers[0].sag2).toBe(b.papers[0].sag2)
     expect(a.papers[0].passageIndex).toBeUndefined()
     expect(a.papers[0].semantic).toBeUndefined()
-    expect(extractPdfDocument).toHaveBeenCalledTimes(1)
-    expect(JSON.parse(records.get('p')!.indexJson).version).toBe('sag2-v1')
+    expect(extractPdfAnalysis).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(records.get('p')!.indexJson).version).toBe('sag2-v3')
   })
   it('deduplicates concurrent import and question builds', async () => {
     const store = useChatStore()
     const conv = await store.newConversation('t', ['p'])
     await Promise.all([store.indexPaper('p'), store.collectIndexedPapers(conv), store.indexPaper('p')])
-    expect(extractPdfDocument).toHaveBeenCalledTimes(1)
+    expect(extractPdfAnalysis).toHaveBeenCalledTimes(1)
     expect(window.db.index.set).toHaveBeenCalledTimes(1)
     expect(store.indexingPapers.size).toBe(0)
   })
   it('does not overwrite legacy data or generate an answer when rebuilding fails', async () => {
     const old = { indexJson: '{"version":2}', pagesJson: '["old"]' }
     records.set('p', old)
-    vi.mocked(extractPdfDocument).mockRejectedValue(new Error('bad PDF'))
+    vi.mocked(extractPdfAnalysis).mockRejectedValue(new Error('bad PDF'))
     const store = useChatStore()
     const conv = await store.newConversation('t', ['p'])
     await expect(store.sendMessage(conv.id, 'question')).rejects.toThrow('bad PDF')
@@ -81,25 +83,26 @@ describe('SAG2 product index lifecycle', () => {
     const store = useChatStore()
     await store.indexPaper('p')
     await expect(store.rebuildAllIndexes()).resolves.toEqual({ rebuilt: 2, errors: [] })
-    expect(extractPdfDocument).toHaveBeenCalledTimes(3)
+    expect(extractPdfAnalysis).toHaveBeenCalledTimes(3)
     expect([...store.indexedPapers]).toEqual(['p', 'q'])
     expect(createTransformersEmbedder).not.toHaveBeenCalled()
   })
 
   it('permits retry after text extraction fails', async () => {
-    vi.mocked(extractPdfDocument).mockRejectedValueOnce(new Error('bad PDF'))
+    vi.mocked(extractPdfAnalysis).mockRejectedValueOnce(new Error('bad PDF'))
     const store = useChatStore()
     await expect(store.indexPaper('p')).rejects.toThrow('bad PDF')
     await store.indexPaper('p')
     expect(store.indexedPapers.has('p')).toBe(true)
   })
   it('reuses persisted indexes across store instances without PDF parsing', async () => {
-    const index = buildSag2Index('p', ek5Doc)
-    records.set('p', { indexJson: JSON.stringify(index), pagesJson: JSON.stringify(ek5Doc.pages) })
+    const { index, pages } = buildSag2Document(analysisFromExtractedPdf({ documentId: 'p', sourceHash: 'a'.repeat(64) }, ek5Doc))
+    records.set('p', { indexJson: JSON.stringify(index), pagesJson: JSON.stringify(pages) })
     await useChatStore().indexPaper('p')
     setActivePinia(createPinia())
+    useChatStore().chatProfile.apiKey = 'test'
     await useChatStore().indexPaper('p')
-    expect(extractPdfDocument).not.toHaveBeenCalled()
+    expect(extractPdfAnalysis).not.toHaveBeenCalled()
   })
   it('rebuilds damaged records and never revives deleted cache entries', async () => {
     const store = useChatStore()
@@ -108,7 +111,7 @@ describe('SAG2 product index lifecycle', () => {
     await store.indexPaper('p')
     records.set('p', { indexJson: 'broken', pagesJson: 'broken' })
     await store.indexPaper('p')
-    expect(extractPdfDocument).toHaveBeenCalledTimes(3)
+    expect(extractPdfAnalysis).toHaveBeenCalledTimes(3)
   })
   it('sends distinct paper labels and preserves source paper/page identities', async () => {
     const store = useChatStore()
@@ -120,7 +123,7 @@ describe('SAG2 product index lifecycle', () => {
     const sources = conv.messages.at(-1)!.sources!
     expect(new Set(sources.map(s => s.documentId))).toEqual(new Set(['p', 'q']))
     expect(sources.map(s => [s.startPage, s.endPage])).toEqual([[1, 1], [1, 1]])
-    expect(fetch).toHaveBeenCalledTimes(5)
+    expect(fetch).toHaveBeenCalledTimes(3)
   })
   it('keeps the submitted scope even if the selection changes before the assistant is created', async () => {
     const store = useChatStore()
@@ -152,6 +155,7 @@ describe('SAG2 product index lifecycle', () => {
     expect(JSON.parse(messages[1].context!)).toMatchObject({ documentIds: ['p'] })
     vi.mocked(window.db.chat.listConversations).mockResolvedValueOnce([{ ...conv, messages }])
     setActivePinia(createPinia())
+    useChatStore().chatProfile.apiKey = 'test'
     const restored = useChatStore()
     await restored.init()
     const conversation = restored.conversations[0]
@@ -208,7 +212,7 @@ describe('SAG2 product index lifecycle', () => {
     await store.retryMessage(conv.id, conv.messages[1].id)
     await store.continueMessage(conv.id, conv.messages[1].id)
     expect(window.db.document.get).not.toHaveBeenCalled()
-    expect(extractPdfDocument).not.toHaveBeenCalled()
+    expect(extractPdfAnalysis).not.toHaveBeenCalled()
     const body = JSON.parse(vi.mocked(fetch).mock.calls.at(-1)![1]!.body as string)
     if (context) expect(body.messages[0].content).toContain(context)
   })
@@ -321,36 +325,56 @@ describe('SAG2 product index lifecycle', () => {
     expect(window.db.document.get).not.toHaveBeenCalledWith('q')
     const body = JSON.parse(vi.mocked(fetch).mock.calls.at(-1)![1]!.body as string)
     expect(body.messages[0].content).toContain('Selected evidence')
-    expect(extractPdfDocument).not.toHaveBeenCalled()
+    expect(extractPdfAnalysis).not.toHaveBeenCalled()
     expect(conv.messages.at(-1)!.content).toBe('Answer')
   })
 })
 
 it('waits for the in-flight SAG2 build before forcing a fresh index', async () => {
-  let release!: (doc: typeof ek5Doc) => void
-  vi.mocked(extractPdfDocument).mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+  let release!: () => void
+  vi.mocked(extractPdfAnalysis).mockImplementationOnce(source => new Promise(resolve => {
+    release = () => resolve(analysisFromExtractedPdf(source, ek5Doc))
+  }))
   const service = createSag2Store()
   const initial = service.load('p')
-  await vi.waitFor(() => expect(extractPdfDocument).toHaveBeenCalledTimes(1))
+  await vi.waitFor(() => expect(extractPdfAnalysis).toHaveBeenCalledTimes(1))
   const forced = service.load('p', true)
   expect(window.db.document.readPdfSource).toHaveBeenCalledTimes(1)
-  release(ek5Doc)
+  release()
   const [first, rebuilt] = await Promise.all([initial, forced])
   expect(rebuilt.index).not.toBe(first.index)
-  expect(extractPdfDocument).toHaveBeenCalledTimes(2)
+  expect(extractPdfAnalysis).toHaveBeenCalledTimes(2)
   expect(window.db.index.set).toHaveBeenCalledTimes(2)
 })
 
 it('keeps sources bound to the submitted paper selection while indexing is pending', async () => {
-  let release!: (doc: typeof ek5Doc) => void
-  vi.mocked(extractPdfDocument).mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+  let release!: () => void
+  vi.mocked(extractPdfAnalysis).mockImplementationOnce(source => new Promise(resolve => {
+    release = () => resolve(analysisFromExtractedPdf(source, ek5Doc))
+  }))
   const store = useChatStore()
   const conv = await store.newConversation('t', ['p'])
   const collecting = store.collectIndexedPapers(conv)
-  await vi.waitFor(() => expect(extractPdfDocument).toHaveBeenCalledTimes(1))
+  await vi.waitFor(() => expect(extractPdfAnalysis).toHaveBeenCalledTimes(1))
   await store.syncDocumentIds(conv.id, ['q'])
-  release(ek5Doc)
+  release()
   const result = await collecting
   expect(result.documentIds).toEqual(['p'])
   expect(result.papers[0].sag2!.paperId).toBe('p')
+})
+
+it('reports per-paper progress for the current run and clears it on completion', async () => {
+  const pending = Promise.withResolvers<void>()
+  vi.mocked(extractPdfAnalysis).mockImplementationOnce(async source => {
+    await pending.promise
+    return analysisFromExtractedPdf(source, ek5Doc)
+  })
+  mockCompletion('Answer')
+  const store = useChatStore()
+  const conv = await store.newConversation('t', ['p', 'q'])
+  const answer = store.sendMessage(conv.id, 'lasers')
+  await vi.waitFor(() => expect(store.runProgress.get(conv.id)?.label).toContain('1/2'))
+  pending.resolve()
+  await answer
+  expect(store.runProgress.has(conv.id)).toBe(false)
 })

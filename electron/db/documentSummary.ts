@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import type { DocumentSummaryRecord, DocumentSummaryWrite, NativeSummaryWrite, SummaryRecordSlot, SummarySourceKind } from '../../src/types/documentSummary'
 import type { PaperAbstractReport } from '../../src/utils/paperAbstract'
 import { findSummaryImages } from '../../src/utils/markdownAssets'
-import { catalogIdentity, MAX_CROPPED_SUMMARY_BYTES, MAX_CROPPED_SUMMARY_IMAGES, validMaterials } from '../../src/utils/pdfSummaryCatalog'
+import { catalogIdentity, MAX_CROPPED_SUMMARY_BYTES, MAX_CROPPED_SUMMARY_IMAGES, compactCatalog, publicationCatalog } from '../../src/utils/pdfSummaryCatalog'
 import { createPaperAbstractRepository } from './paperAbstract'
 
 const MAX_PAYLOAD_BYTES = 96 * 1024 * 1024
@@ -171,14 +171,14 @@ export function createDocumentSummaryRepository(db: Database.Database) {
     if (parsed.sourceHash !== sourceHash || parsed.content !== report.content || parsed.truncated !== report.truncated) {
       throw new Error('论文摘要与解析报告不一致')
     }
-    const materials: unknown = JSON.parse(row.payload)
-    if (!validMaterials(materials) || parsed.parserKey !== materials.parserKey
+    const materials = publicationCatalog(JSON.parse(row.payload))
+    if (!materials || parsed.parserKey !== materials.parserKey
       || createHash('sha256').update(catalogIdentity(sourceHash, materials)).digest('hex') !== parsed.catalogHash) {
       throw new Error('论文摘要图表目录不一致')
     }
     const assets = parsed.objectAssets
     if (!Array.isArray(assets) || assets.length > MAX_CROPPED_SUMMARY_IMAGES) throw new Error('论文摘要素材列表无效')
-    const pageIds = new Set(materials.pages.map(page => page.assetId))
+    const pageIds = new Set(materials.pages.flatMap(page => page.assetId ? [page.assetId] : []))
     const allowed = new Set(materials.objects.filter(entry => entry.availability === 'inline').map(entry => entry.id))
     const referenced = reportAssets(report.content, true)
     const verified = new Set<string>()
@@ -195,6 +195,11 @@ export function createDocumentSummaryRepository(db: Database.Database) {
       verified.add(item.assetId)
     }
     if (verified.size !== referenced.size) throw new Error('论文摘要素材引用不一致')
+    // The single published report now owns exactly the verified crops.
+    // Roll back both cleanup and publication if any write fails.
+    save({ kind: 'paper', sourceId, slot: 'materials', sourceHash, payload: JSON.stringify(compactCatalog(materials)) })
+    db.prepare(`DELETE FROM document_summary_assets WHERE document_id=?
+      AND id NOT IN (SELECT value FROM json_each(?))`).run(sourceId, JSON.stringify([...verified]))
     save({ kind: 'paper', sourceId, slot: 'task', sourceHash, payload: JSON.stringify({
       phase: 'completed', model: typeof parsed.model === 'string' ? parsed.model : undefined,
     }) })

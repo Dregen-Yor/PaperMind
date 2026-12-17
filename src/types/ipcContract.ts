@@ -8,6 +8,7 @@ import type { Conversation } from './chat'
 import type { LiveWebPageSummary, LiveWebQaSavedSession, LiveWebQaSessionSummary, WebPageUpsertInput, WebQaMessagePatch, WebQaTurnInput } from './webQa'
 import type { WebSummaryCompleteInput, WebSummaryPreparation, WebSummaryRecord, WebSummaryStartInput } from './webSummary'
 import type { DocumentSummaryApi, NativeSummaryWrite } from './documentSummary'
+import type { DocumentStructureApi } from './pdfAnalysisCache'
 
 export type ChatConversationWrite = Omit<Conversation, 'messages'>
 
@@ -16,7 +17,9 @@ export interface DbApi {
   document: {
     list: () => Promise<LocalDocument[]>
     get: (id: string) => Promise<LocalDocument | null>
-    update: (id: string, patch: DocumentMetadataPatch) => Promise<LocalDocument>
+    update: (id: string, patch: DocumentMetadataPatch, expected?: DocumentMetadataPatch) => Promise<LocalDocument>
+    inspectMetadata: (id: string) => Promise<{ title: string; creators: string[]; year: number; pageCount: number }>
+    fillPdfMetadata: (id: string) => Promise<LocalDocument | null>
     selectAndImport: (knowledgeBaseId: string) => Promise<DocumentImportResult[]>
     remove: (id: string) => Promise<void>
     sourceUrl: (id: string) => Promise<string | null>
@@ -27,6 +30,7 @@ export interface DbApi {
     openSource: (id: string) => Promise<void>
     openExternalUrl: (url: string) => Promise<void>
   }
+  documentStructure: DocumentStructureApi
   documentSummary: DocumentSummaryApi
   webQa: {
     upsertPage: (input: WebPageUpsertInput) => Promise<LiveWebPageSummary>
@@ -58,6 +62,7 @@ export interface DbApi {
     save: (report: Omit<PaperAbstractReport, 'updatedAt'>, native?: NativeSummaryWrite) => Promise<PaperAbstractReport>
   }
   kb: {
+    rename: (id: string, name: string) => Promise<KnowledgeBase>
     list: () => Promise<KnowledgeBase[]>
     create: (kb: KnowledgeBase) => Promise<KnowledgeBase>
     remove: (id: string) => Promise<void>
@@ -88,7 +93,8 @@ export interface DbApi {
     export: () => Promise<unknown>
     /** 主进程弹系统保存对话框写盘；默认不含明文 API Key（#5）。 */
     exportFile: (options: { includeApiKey?: boolean }) => Promise<{ canceled: boolean; filePath?: string }>
-    clear: () => Promise<void>
+    counts: () => Promise<{ documents: number; knowledgeBases: number; conversations: number; highlights: number; webPages: number; summaries: number }>
+    clear: () => Promise<{ compacted: boolean; previewCleared: boolean }>
     import: (data: unknown) => Promise<void>
   }
   index: {

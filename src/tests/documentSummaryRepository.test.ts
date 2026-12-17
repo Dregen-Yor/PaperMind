@@ -129,6 +129,23 @@ describe('structured PDF publication', () => {
     } finally { db.close() }
   })
 
+  it('reclaims obsolete pages only after successful publication and keeps the new report asset', () => {
+    const db = setup()
+    try {
+      const repo = createDocumentSummaryRepository(db)
+      const pageId = saveMaterials(repo)
+      const assetId = repo.saveAsset('paper', 'p', 'data:image/jpeg;base64,/9j/')
+      const content = '![Figure](asset:' + assetId + ')'
+      expect(() => repo.publish(report, native('text', { catalogHash: 'bad' }))).toThrow()
+      expect(repo.readAsset(pageId)).toBe(png)
+      repo.publish({ ...report, content }, native(content, { objectAssets: [{ id: 'F1', assetId }] }))
+      expect(repo.readAsset(pageId)).toBeNull()
+      expect(repo.exportBackup().assets.map(asset => asset.id)).toEqual([assetId])
+      validateDocumentSummaryBackup(repo.exportBackup())
+      expect(repo.get('paper', 'p', 'materials')!.payload).not.toContain('full text')
+    } finally { db.close() }
+  })
+
   it('checks catalog identity and excludes full pages and location-only entries from inline reports', () => {
     const db = setup()
     try {

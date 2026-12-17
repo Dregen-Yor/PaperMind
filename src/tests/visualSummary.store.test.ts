@@ -5,12 +5,20 @@ vi.mock('../utils/parsedSummary', async original => {
   const actual = await original<typeof import('../utils/parsedSummary')>()
   return { ...actual, parsedSummaryFingerprint: vi.fn(actual.parsedSummaryFingerprint), requestParsedSummary: vi.fn() }
 })
-vi.mock('../utils/visualSummaryPdf', async original => ({
-  ...await original<typeof import('../utils/visualSummaryPdf')>(), renderSummaryPdf: vi.fn(), renderPdfRegions: vi.fn(),
+vi.mock('../utils/pdfAnalysisExtractor', () => ({
+  extractPdfAnalysis: vi.fn(),
 }))
-import { renderSummaryPdf, renderPdfRegions } from '../utils/visualSummaryPdf'
+vi.mock('../utils/visualSummaryPdf', async original => ({
+  ...await original<typeof import('../utils/visualSummaryPdf')>(), renderFullPdfImages: vi.fn(), renderPdfRegions: vi.fn(),
+}))
+import { extractPdfAnalysis } from '../utils/pdfAnalysisExtractor'
+import { renderFullPdfImages, renderPdfRegions } from '../utils/visualSummaryPdf'
 import { parsedSummaryFingerprint, requestParsedSummary } from '../utils/parsedSummary'
 import { useVisualSummaryStore } from '../stores/visualSummary'
+import { pdfLayoutDocument } from '../utils/pdfLayout'
+import { analyzePdfDocument } from '../utils/pdfStructure'
+import { PDF_STRUCTURE_VERSION } from '../types/pdfAnalysisCache'
+import { analysisFromExtractedPdf } from './fixtures/pdfAnalysis'
 const input = { kind: 'paper' as const, sourceId: 'p', title: 'paper', sourceHash: 'hash', parserKey: 'parser',
   document: { version: 1 as const, warnings: [], items: [{ id: 'text-1', kind: 'text' as const, text: 'Full source', caption: '', pages: [0], regions: [], images: [] }] } }
 const profile = { id: 'p', name: '', provider: 'openai' as const, model: 'model', apiKey: 'key', baseUrl: 'https://test', temperature: 1, maxTokens: 0, topK: 0, systemPrompt: '' }
@@ -22,8 +30,12 @@ beforeEach(() => {
   vi.mocked(db.documentSummary.get).mockReset().mockResolvedValue(null)
   vi.mocked(db.documentSummary.save).mockReset().mockImplementation(async row => ({ ...row, updatedAt: 1 }))
   vi.mocked(db.documentSummary.saveAsset).mockReset().mockResolvedValue('a'.repeat(64))
-  vi.mocked(renderSummaryPdf).mockReset().mockResolvedValue([
-    { page: 0, width: 640, height: 1280, text: 'Full source', data: 'data:image/jpeg;base64,/9j/' },
+  vi.mocked(db.documentStructure.get).mockReset().mockResolvedValue(null)
+  vi.mocked(db.documentStructure.put).mockReset().mockResolvedValue(undefined)
+  vi.mocked(extractPdfAnalysis).mockReset().mockImplementation(async source =>
+    analysisFromExtractedPdf(source, { pages: ['Full source'], layoutLines: [], outline: [] }))
+  vi.mocked(renderFullPdfImages).mockReset().mockResolvedValue([
+    { page: 0, width: 640, height: 1280, data: 'data:image/jpeg;base64,/9j/' },
   ])
 })
 afterEach(() => {
@@ -44,8 +56,8 @@ describe('parsed material summaries', () => {
     const store = useVisualSummaryStore()
     await Promise.all([store.preparePaper('p', profile), store.preparePaper('p', profile)])
     expect(window.db.document.readPdfSource).toHaveBeenCalledOnce()
-    expect(renderSummaryPdf).toHaveBeenCalledOnce()
-    expect(window.db.documentSummary.saveAsset).toHaveBeenCalledOnce()
+    expect(renderFullPdfImages).toHaveBeenCalledOnce()
+    expect(window.db.documentSummary.saveAsset).not.toHaveBeenCalled()
     expect(requestParsedSummary).not.toHaveBeenCalled()
     expect(store.states['paper:p'].preparing).toBe(false)
   })
@@ -68,7 +80,7 @@ describe('parsed material summaries', () => {
     await expect(store.generatePaper('p', selected)).rejects.toThrow(reason)
     expect(store.states['paper:p']).toMatchObject({ preparing: false, generating: false, error: expect.stringMatching(reason) })
     expect(window.db.document.readPdfSource).not.toHaveBeenCalled()
-    expect(renderSummaryPdf).not.toHaveBeenCalled()
+    expect(renderFullPdfImages).not.toHaveBeenCalled()
     expect(window.db.documentSummary.saveAsset).not.toHaveBeenCalled()
     expect(window.db.documentSummary.save).not.toHaveBeenCalled()
     expect(requestParsedSummary).not.toHaveBeenCalled()
@@ -77,9 +89,9 @@ describe('parsed material summaries', () => {
   it('uses the profile checked at the start even if it is edited during PDF preparation', async () => {
     const store = useVisualSummaryStore()
     const selected = { ...profile }
-    vi.mocked(renderSummaryPdf).mockImplementationOnce(async () => {
+    vi.mocked(renderFullPdfImages).mockImplementationOnce(async () => {
       Object.assign(selected, { baseUrl: 'https://next.example', model: 'next', apiKey: 'next-key' })
-      return [{ page: 0, width: 640, height: 1280, text: 'Page', data: 'data:image/jpeg;base64,/9j/' }]
+      return [{ page: 0, width: 640, height: 1280, data: 'data:image/jpeg;base64,/9j/' }]
     })
     await store.generatePaper('p', selected)
     expect(vi.mocked(requestParsedSummary).mock.calls[0][1]).toEqual(profile)
@@ -87,15 +99,15 @@ describe('parsed material summaries', () => {
 
   it('rejects an incompatible caller without joining or interrupting another preparation', async () => {
     const store = useVisualSummaryStore()
-    const pages = Promise.withResolvers<Awaited<ReturnType<typeof renderSummaryPdf>>>()
-    vi.mocked(renderSummaryPdf).mockReturnValueOnce(pages.promise)
+    const pages = Promise.withResolvers<Awaited<ReturnType<typeof renderFullPdfImages>>>()
+    vi.mocked(renderFullPdfImages).mockReturnValueOnce(pages.promise)
     const pending = store.generatePaper('p', profile)
     await flushPromises()
     await expect(store.generatePaper('p', { ...profile, provider: 'ollama' })).rejects.toThrow('OpenAI')
     expect(store.states['paper:p']).toMatchObject({ preparing: true, error: '' })
-    pages.resolve([{ page: 0, width: 640, height: 1280, text: 'Page', data: 'data:image/jpeg;base64,/9j/' }])
+    pages.resolve([{ page: 0, width: 640, height: 1280, data: 'data:image/jpeg;base64,/9j/' }])
     await expect(pending).resolves.toMatchObject({ content: '# Result' })
-    expect(renderSummaryPdf).toHaveBeenCalledOnce()
+    expect(renderFullPdfImages).toHaveBeenCalledOnce()
     expect(requestParsedSummary).toHaveBeenCalledOnce()
   })
 
@@ -104,21 +116,25 @@ describe('parsed material summaries', () => {
     const image = 'b'.repeat(64)
     const modelResult = { usage: null, elapsedMs: 50 }
     const jpeg = 'data:image/jpeg;base64,/9j/'
-    vi.mocked(renderSummaryPdf).mockResolvedValue([{
-      page: 0, width: 640, height: 1280, text: 'Evidence', data: jpeg, layout: {
+    vi.mocked(extractPdfAnalysis).mockImplementation(async source => {
+      const parsed = pdfLayoutDocument({ ...source, hashInput: 'bytes' }, [{
         page: 0, width: 640, height: 1280, rotation: 0, warnings: [], elements: [
           { id: 'a', kind: 'image', box: { x: 0.1, y: 0.1, width: 0.4, height: 0.2 } },
           { id: 'c', kind: 'text', text: 'Figure 2: Comparison.', fontSize: 12, box: { x: 0.1, y: 0.32, width: 0.4, height: 0.012 } },
         ],
-      },
-    }])
+      }])
+      return {
+        ...source, extractionVersion: parsed.extractionVersion, structureVersion: PDF_STRUCTURE_VERSION,
+        pageCount: 1, outline: [], structure: analyzePdfDocument(parsed),
+      }
+    })
+    vi.mocked(renderFullPdfImages).mockResolvedValue([{ page: 0, width: 640, height: 1280, data: jpeg }])
     vi.mocked(renderPdfRegions).mockReset().mockImplementation(async (_, regions, onImage) => {
       for (const { id } of regions) await onImage(id, jpeg)
     })
     const api = window.db.documentSummary
     const publish = vi.mocked(window.db.paperAbstract.save).mockClear()
-    vi.mocked(api.saveAsset).mockResolvedValueOnce(whole).mockResolvedValueOnce(image)
-      .mockResolvedValueOnce(whole)
+    vi.mocked(api.saveAsset).mockResolvedValueOnce(image)
     vi.mocked(api.readAsset).mockReset().mockResolvedValueOnce(jpeg)
     const raw = '![图](figure:F1)\n\n![外图](asset:' + whole + ')\n\n![第二次](figu'
     vi.mocked(requestParsedSummary).mockResolvedValueOnce({ ...modelResult, content: raw, truncated: true })
@@ -242,8 +258,8 @@ describe('parsed material summaries', () => {
     expect(requestParsedSummary).not.toHaveBeenCalled()
   })
   it('cancels parsing without starting a late LLM request', async () => {
-    let resolve!: (value: Awaited<ReturnType<typeof renderSummaryPdf>>) => void
-    vi.mocked(renderSummaryPdf).mockImplementation(() => new Promise(r => { resolve = r }))
+    let resolve!: (value: Awaited<ReturnType<typeof renderFullPdfImages>>) => void
+    vi.mocked(renderFullPdfImages).mockImplementation(() => new Promise(r => { resolve = r }))
     const store = useVisualSummaryStore()
     const run = store.generatePaper('p', profile)
     const failed = expect(run).rejects.toThrow(/取消/)

@@ -42,7 +42,7 @@ describe('ruled PDF table boundaries', () => {
     expect(objects[0].memberIds.sort()).toEqual(table.map(e => e.id).sort())
     expect(objects[0].box.y).toBeLessThanOrEqual(0.1)
     expect(objects[0].box.y + objects[0].box.height).toBeLessThan(0.324)
-    expect(blocks.find(b => b.kind === 'table')?.text).toContain('Dataset\nTask\nCount')
+    expect(blocks.find(b => b.kind === 'table')?.text).toContain('Dataset\tTask\tCount')
   })
 
   it('uses the span of paired rules even for short tables with captions narrower than a row', () => {

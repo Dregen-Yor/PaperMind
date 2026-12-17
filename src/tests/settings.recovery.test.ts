@@ -126,3 +126,15 @@ describe('backup recovery consent and unsaved settings', () => {
     expect(store.chatProfileId).toBe('second')
   })
 })
+
+it('refuses backup replacement during indexing and permits retry when idle', async () => {
+  const { store } = await setup()
+  await choose()
+  store.indexingPapers.add('busy')
+  await wrapper!.get('[data-test="restore-confirm"]').trigger('click')
+  expect(window.db.data.import).not.toHaveBeenCalled()
+  expect(wrapper!.get('[role=alert]').text()).toContain('任务')
+  store.indexingPapers.clear()
+  await wrapper!.get('[data-test="restore-confirm"]').trigger('click')
+  expect(window.db.data.import).toHaveBeenCalledOnce()
+})

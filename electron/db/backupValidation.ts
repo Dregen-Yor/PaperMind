@@ -102,7 +102,7 @@ function validateSetting(key: string, raw: unknown) {
       catch { invalid(detail) }
       return
     case 'llm_profiles': {
-      // null and an empty list use the existing default/llm_config fallback.
+      // An explicit empty list disables legacy llm_config migration.
       if (value === null) return
       if (!Array.isArray(value)) invalid(detail)
       const ids = new Set<string>()

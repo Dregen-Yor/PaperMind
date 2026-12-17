@@ -14,6 +14,7 @@ const finish = () => new TextEncoder().encode('data: {"choices":[{"delta":{},"fi
 
 async function runScenario(action: 'fail' | 'stop') {
   setActivePinia(createPinia())
+  useChatStore().chatProfile.apiKey = 'test'
   db().chat.listConversations.mockResolvedValue([])
   db().chat.addMessage.mockClear()
   db().chat.updateMessage.mockClear()

@@ -56,9 +56,8 @@ it('extracts and renders a PDF figure, publishes both reports and reuses the sav
     expect(JSON.stringify(parts)).not.toContain(pdf)
     const { objects } = JSON.parse(parts[0].text.split('\n')[1])
     expect(objects).toMatchObject([{ id: 'F1', kind: 'figure', page: 1, availability: 'inline', mentionPages: [1] }])
-    const pages = repository.exportBackup().assets
-    expect(pages).toHaveLength(2)
-    for (const { data } of pages) expect(parts).toContainEqual({ type: 'image_url', image_url: { url: data } })
+    expect(parts.filter((part: { type: string }) => part.type === 'image_url')).toHaveLength(2)
+    expect(repository.exportBackup().assets).toHaveLength(0)
     const content = '两组对比。\n\n> \\[x^2\\]\n\n`\\(literal\\)`\n\n![图 1](figure:F1)'
     return new Response(JSON.stringify({ choices: [{ message: { content }, finish_reason: 'stop' }] }),
       { headers: { 'Content-Type': 'application/json' } })
@@ -81,7 +80,9 @@ it('extracts and renders a PDF figure, publishes both reports and reuses the sav
     expect(result.content).toContain('> \\[x^2\\]')
     expect(result.content).toContain('`\\(literal\\)`')
     const backup = repository.exportBackup()
-    expect(backup.assets).toHaveLength(3)
+    expect(backup.assets.map(asset => asset.id)).toEqual([assetId])
+    expect(materials.payload).not.toContain('This page contains no illustrations.')
+    expect(pages).toHaveLength(2)
     validateDocumentSummaryBackup(backup)
     const data = repository.readAsset(assetId, 'source')!
     const { data: pixels, info: { width, height } } = await sharp(Buffer.from(data.split(',')[1], 'base64'))

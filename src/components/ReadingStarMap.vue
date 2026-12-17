@@ -1,14 +1,21 @@
 <template>
   <div ref="mapRoot" class="star-map" tabindex="-1" @keydown.esc.stop.prevent="dismissDetail()" @focusout="onFocusOut">
-    <div class="sky-toolbar"><button type="button" :aria-pressed="listMode" @click="listMode = !listMode">{{ listMode ? '星空视图' : '资料列表' }}</button></div>
+    <div class="sky-toolbar"><button type="button" :aria-pressed="listMode" @click="listMode = !listMode">{{ listMode ? '星空视图' : '资料列表' }}</button>
+      <template v-if="!listMode">
+        <button type="button" aria-label="缩小星图" :disabled="zoom <= 100" @click="zoom -= 25">−</button>
+        <button type="button" aria-label="重置星图" @click="zoom = 100">{{ zoom }}%</button>
+        <button type="button" aria-label="放大星图" :disabled="zoom >= 250" @click="zoom += 25">+</button>
+      </template>
+    </div>
     <div v-if="!listMode" class="sky-scroll" aria-label="可滚动星空">
-      <div class="sky-field" :style="fieldStyle">
+      <div ref="field" class="sky-field" :style="fieldStyle">
         <div class="nebula" aria-hidden="true" />
         <i v-for="(dust, index) in dusts" :key="index" class="dust" :style="dust" aria-hidden="true" />
         <button v-for="star in stars" :key="star.id" type="button" class="document-star" :class="[star.source, { selected: focused?.id === star.id }]"
           :style="{ left: star.position.x + '%', top: star.position.y + '%' }" data-reading-star :disabled="disabled"
           :aria-label="`${star.source === 'pdf' ? 'PDF' : '网页'}：${star.title}，打开阅读历史`"
           @mouseenter="showDetail(star.id, $event, false)" @mouseleave="leaveStar" @focus="showDetail(star.id, $event, true)" @click="$emit('open', star)">
+          <span v-if="labels.has(star.id)" class="star-label" aria-hidden="true" :style="labels.get(star.id)">{{ star.title }}</span>
           <span class="star-halo" aria-hidden="true"><span class="star-core" /></span>
         </button>
       </div>
@@ -52,7 +59,40 @@ let hoveringStar = false
 let hoveringPreview = false
 const focusWithin = ref(false)
 const listMode = ref(false)
-const fieldStyle = computed(() => props.total <= 120 ? {} : ({ minWidth: `${Math.sqrt(props.total) * 90}px`, minHeight: `${Math.sqrt(props.total) * 70}px` }))
+const zoom = ref(100)
+const field = ref<HTMLElement>()
+const size = ref({ width: 800, height: 500 })
+watch(field, (element, _, cleanup) => {
+  if (!element || typeof ResizeObserver === 'undefined') return
+  const observer = new ResizeObserver(([entry]) => { size.value = entry.contentRect })
+  observer.observe(element)
+  cleanup(() => observer.disconnect())
+})
+const fieldStyle = computed(() => ({
+  width: zoom.value + '%', height: zoom.value + '%',
+  ...(props.total > 120 ? { minWidth: Math.sqrt(props.total) * .9 * zoom.value + 'px',
+    minHeight: Math.sqrt(props.total) * .7 * zoom.value + 'px' } : {}),
+}))
+const labels = computed(() => {
+  const { width, height } = size.value
+  const points = props.stars.map(star => ({ star, x: width * star.position.x / 100, y: height * star.position.y / 100 }))
+  const placed: { left: number; top: number }[] = []
+  const styles = new Map<string, { left: string; top: string }>()
+  const limit = Math.floor((points.length > 30 ? 6 : 10) * zoom.value / 100)
+  const priority = points.slice().sort((a, b) => b.star.activityAt - a.star.activityAt || b.star.conversationCount - a.star.conversationCount)
+  for (const { star, x, y } of priority.slice(0, limit)) {
+    const left = Math.max(0, Math.min(width - 120, x - 60))
+    for (const top of [y + 15, y - 35]) {
+      if (top < 0 || top + 20 > height) continue
+      if (placed.some(box => Math.abs(left - box.left) < 124 && Math.abs(top - box.top) < 24)) continue
+      if (points.some(p => Math.abs(p.x - left - 60) < 68 && Math.abs(p.y - top - 10) < 20)) continue
+      placed.push({ left, top })
+      styles.set(star.id, { left: left - x + 21 + 'px', top: top - y + 21 + 'px' })
+      break
+    }
+  }
+  return styles
+})
 const dusts = Array.from({ length: 360 }, (_, index) => {
   const position = starPosition(`decorative-dust-${index}`)
   return { left: position.x + '%', top: position.y + '%', opacity: .12 + (index % 7) * .065, width: index % 19 === 0 ? '2px' : '1px', height: index % 19 === 0 ? '2px' : '1px' }
@@ -111,7 +151,8 @@ onBeforeUnmount(cancelHide)
 .dust { position: absolute; background: #b9d7ff; border-radius: 50%; pointer-events: none; box-shadow: 0 0 3px #7ba7dd40; }
 .document-star { position: absolute; transform: translate(-50%, -50%); width: 42px; height: 42px; display: grid; place-items: center; border: 0; border-radius: 50%; background: transparent; color: #b7d5f6; cursor: pointer; z-index: 1; }
 .star-halo { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: radial-gradient(circle, #a7d4ff40, #7ab9ff08 47%, transparent 70%); }
-.star-core { width: 5px; height: 5px; background: #e4f4ff; border-radius: 50%; box-shadow: 0 0 5px #e1f3ff, 0 0 13px #7cb9ff, 0 0 27px #4f96e5b0; }
+.star-label { position: absolute; width: 120px; line-height: 20px; font-size: 12px; pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #e0eafe; text-shadow: 0 1px 4px #040a18; }
+.star-core { width: 8px; height: 8px; background: #e4f4ff; border-radius: 50%; box-shadow: 0 0 5px #e1f3ff, 0 0 13px #7cb9ff, 0 0 27px #4f96e5b0; }
 .pdf .star-core { background: #ffe4bc; box-shadow: 0 0 6px #ffe7be, 0 0 15px #d2b28d, 0 0 24px #e2b66b60; }
 .document-star:hover, .document-star:focus-visible, .document-star.selected { z-index: 3; }
 .document-star:hover .star-halo, .document-star:focus-visible .star-halo { background: #a7d4ff21; outline: 1px solid #9abce35e; }

@@ -7,7 +7,7 @@
       <div v-for="(msg, index) in displayMessages" :key="msg.id" class="message" :class="msg.role">
         <ChatAvatar :role="msg.role" />
         <div class="msg-body">
-          <MarkdownContent v-if="msg.content" class="msg-content" :class="{ 'is-streaming': msg.streaming }" :content="msg.content" @open-source="emit('open-source', $event)" />
+          <MarkdownContent v-if="msg.content" class="msg-content" :class="{ 'is-streaming': msg.streaming }" :content="msg.content" :paper-titles="msg.role === 'assistant' ? paperTitles(msg) : undefined" @open-source="emit('open-source', $event)" />
           <template v-if="msg.runStatus === 'preparing' || (msg.runStatus === 'streaming' && !msg.content)">
             <div class="typing" role="status" :aria-label="preparationLabel"><span /><span /><span /></div>
             <p v-if="preparationLabel !== '正在生成回答'" class="preparation-status">{{ preparationLabel }}</p>
@@ -57,7 +57,7 @@
           resize="none"
           name="chat-message"
           autocomplete="off"
-          :disabled="!conversation"
+          :disabled="(!conversation && !createOnSend) || creating"
           placeholder="向论文提问…"
           aria-label="输入问题"
           aria-description="Enter 发送，Shift + Enter 换行"
@@ -74,7 +74,7 @@
             <button v-if="isRunActive" type="button" class="stop-button" aria-label="停止生成" @click="stopRun">停止</button>
             <button
               v-else type="button" class="send-btn send-button" :class="{ 'is-loading': loading }"
-              :disabled="loading || !input.trim() || !conversation" :aria-busy="loading"
+              :disabled="loading || !input.trim() || (!conversation && !createOnSend)" :aria-busy="loading"
               aria-label="发送消息" title="Enter 发送，Shift + Enter 换行" @click="send"
             >
               <Loading v-if="loading" class="is-loading" aria-hidden="true" />
@@ -93,6 +93,7 @@ import { useChatScroll } from '../utils/chatScroll'
 import { openSettings } from '../composables/useSettingsWindow'
 import { ElMessage } from 'element-plus'
 import { Document, Close, Loading } from '@element-plus/icons-vue'
+import { useDocumentStore } from '../stores/document'
 import { useChatStore, type Conversation, type Message } from '../stores/chat'
 import MarkdownContent from './MarkdownContent.vue'
 import ChatAvatar from './ChatAvatar.vue'
@@ -106,9 +107,21 @@ import { isLegacyAbstractContext, LEGACY_ABSTRACT_NOTICE } from '../utils/chatCo
 import { dedupeSentenceCitations } from '../utils/sag2/citations'
 import type { SourceRef } from '../utils/sourceRef'
 
-const props = defineProps<{ conversation: Conversation | null }>()
+const props = defineProps<{ conversation: Conversation | null; createOnSend?: () => Promise<Conversation | undefined> }>()
 const emit = defineEmits<{ (e: 'create'): void; (e: 'open-source', ref: SourceRef): void }>()
 const chatStore = useChatStore()
+const documents = useDocumentStore()
+
+function paperTitles(message: Message) {
+  if (!message.content.includes('paper-source:')) return
+  let ids = [...new Set(message.sources?.flatMap(s => s.documentId ? [s.documentId] : []))]
+  try {
+    const scope = JSON.parse(message.context || 'null')
+    if (scope?.kind === 'paper-qa' && Array.isArray(scope.documentIds)) ids = scope.documentIds
+  } catch { /* Older messages have no scope. */ }
+  if (ids.length < 2) return
+  return new Map(ids.map((id, index) => [id, documents.getDocument(id)?.title || `论文 ${index + 1}`]))
+}
 
 const retrying = ref('')
 const continuing = ref('')
@@ -130,9 +143,10 @@ function canCopy(message: Message, index: number) {
 }
 
 const draftStore = useChatDraftStore()
+const creating = ref(false)
 const input = computed({
-  get: () => props.conversation ? draftStore.read(props.conversation.id)?.input ?? '' : '',
-  set: value => { if (props.conversation) draftStore.setInput(props.conversation.id, value) },
+  get: () => draftStore.read(props.conversation?.id ?? '')?.input ?? '',
+  set: value => { if (props.conversation || props.createOnSend) draftStore.setInput(props.conversation?.id ?? '', value) },
 })
 const inputRef = ref<{ focus: () => void }>()
 const starterQuestions = [
@@ -145,12 +159,22 @@ function choosePrompt(question: string) {
   input.value = input.value ? input.value + '\n' + question : question
   inputRef.value?.focus()
 }
-const loading = computed(() => !!props.conversation && draftStore.sending.has(props.conversation.id))
+const loading = computed(() => creating.value || (!!props.conversation && draftStore.sending.has(props.conversation.id)))
 const messagesRef = ref<HTMLElement>()
 const { following, onScroll, scrollToBottom } = useChatScroll(messagesRef)
 const pendingContext = computed(() => props.conversation
   ? draftStore.read(props.conversation.id)?.contexts.map(context => context.text) ?? [] : [])
+const progress = computed(() => props.conversation && chatStore.runProgress.get(props.conversation.id))
+const now = ref(Date.now())
+watch(progress, (stage, _, cleanup) => {
+  if (!stage) return
+  now.value = Date.now()
+  const timer = setInterval(() => { now.value = Date.now() }, 1000)
+  cleanup(() => clearInterval(timer))
+}, { immediate: true })
 const preparationLabel = computed(() => {
+  const stage = progress.value
+  if (stage) return `${stage.label} · ${Math.max(0, Math.floor((now.value - stage.started) / 1000))} 秒`
   const preparing = props.conversation?.documentIds.some(id => chatStore.indexingPapers.has(id))
   if (!preparing) return '正在生成回答'
   return '正在准备论文索引…'
@@ -222,12 +246,21 @@ async function continueMsg(msg: { id: string }) {
 
 async function send() {
   if (loading.value || isRunActive.value) return
-  if (!input.value.trim() || !props.conversation) {
-    if (!props.conversation) ElMessage.warning('请先选择或创建对话')
-    return
+  if (!input.value.trim()) return
+  const submitted = draftStore.read(props.conversation?.id ?? '')!
+  let conversation = props.conversation
+  if (!conversation && props.createOnSend) {
+    if (chatStore.profileError) {
+      ElMessage.warning(chatStore.profileError)
+      openSettings()
+      return
+    }
+    creating.value = true
+    try { conversation = await props.createOnSend() ?? null }
+    finally { creating.value = false }
   }
-  const conversation = props.conversation
-  const submitted = draftStore.read(conversation.id)!
+  if (!conversation) return
+  const conversationId = conversation.id
   const context = submitted.contexts.map(item => item.text).join('\n---\n')
   const message = submitted.input.trim()
   const previousMessages = new Set(conversation.messages.map(item => item.id))
@@ -236,7 +269,7 @@ async function send() {
 
   try {
     await chatStore.sendMessage(conversation.id, message, context || undefined, () => {
-      draftStore.consume(conversation.id, submitted)
+      draftStore.consume(conversationId, submitted)
     })
   } catch (error) {
     // A failure card for this request is the feedback; persistence failures need a toast.

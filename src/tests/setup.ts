@@ -18,11 +18,17 @@ const mockDb = {
     selectAndImport: vi.fn().mockResolvedValue([]),
     remove: vi.fn().mockResolvedValue(undefined),
     sourceUrl: vi.fn().mockResolvedValue(null),
+    inspectMetadata: vi.fn(),
+    fillPdfMetadata: vi.fn().mockResolvedValue(null),
     readPdfSource: vi.fn().mockResolvedValue(null),
     resources: vi.fn().mockResolvedValue([]),
     repair: vi.fn().mockResolvedValue(null),
     openSource: vi.fn().mockResolvedValue(undefined),
     openExternalUrl: vi.fn().mockResolvedValue(undefined),
+  },
+  documentStructure: {
+    get: vi.fn().mockResolvedValue(null),
+    put: vi.fn().mockResolvedValue(undefined),
   },
   documentSummary: {
     get: vi.fn().mockResolvedValue(null),
@@ -60,6 +66,7 @@ const mockDb = {
     save: vi.fn<DbApi['paperAbstract']['save']>().mockImplementation(async report => ({ ...report, updatedAt: Date.now() })),
   },
   kb: {
+    rename: vi.fn(),
     list: vi.fn().mockResolvedValue([{ id: 'default', name: '默认知识库', description: '', color: '#409EFF', createdAt: 0 }]),
     create: vi.fn().mockImplementation(kb => Promise.resolve(kb)),
     remove: vi.fn().mockResolvedValue(undefined),
@@ -91,7 +98,8 @@ const mockDb = {
   data: {
     export: vi.fn().mockResolvedValue({}),
     exportFile: vi.fn().mockResolvedValue({ canceled: false, filePath: '/tmp/papermind-backup-test.json' }),
-    clear: vi.fn().mockResolvedValue(undefined),
+    counts: vi.fn().mockResolvedValue({ documents: 2, knowledgeBases: 1, conversations: 0, highlights: 0, webPages: 0, summaries: 0 }),
+    clear: vi.fn().mockResolvedValue({ compacted: true, previewCleared: true }),
     import: vi.fn().mockResolvedValue(undefined),
   },
 } satisfies DbApi

@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createLiveWebQaRepository } from '../../electron/db/webQa'
 import Database from 'better-sqlite3'
 import { createHash } from 'node:crypto'
 import sharp from 'sharp'
@@ -172,4 +173,14 @@ describe('historical webpage summary repository', () => {
     expect(repo.get('running')).toMatchObject({ status: 'completed', updatedAt: 21 })
     expect(repo.readAsset(id, 'running')).toBe(`data:image/png;base64,${bytes.toString('base64')}`)
   })
+})
+
+it('displays a matching historical title only for placeholders without changing the stored page', async () => {
+  const pages = createLiveWebQaRepository(db)
+  await createWebSummaryRepository(db).saveCompleted({ summary: { ...summary(), sourceTitle: '历史标题' }, assets: [] })
+  expect(pages.getPage('page-1')?.title).toBe('Article')
+  db.exec('UPDATE web_pages SET title=entry_url')
+  expect(pages.listPages()[0].title).toBe('历史标题')
+  db.exec("UPDATE web_pages SET last_final_url='https://example.org/other'")
+  expect(pages.getPage('page-1')?.title).toBe(summary().sourceUrl)
 })

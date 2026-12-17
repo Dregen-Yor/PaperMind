@@ -6,10 +6,13 @@ import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({ GlobalWorkerOptions: { workerSrc: '' } }))
 vi.mock('../utils/transformersEmbedder', () => ({ createTransformersEmbedder: vi.fn().mockRejectedValue(new Error('offline test')) }))
+vi.mock('../utils/pdfAnalysisExtractor', () => ({
+  extractPdfAnalysis: vi.fn(),
+}))
 vi.mock('../utils/visualSummaryPdf', async original => ({
   ...await original<typeof import('../utils/visualSummaryPdf')>(),
-  renderSummaryPdf: vi.fn().mockResolvedValue([
-    { page: 0, width: 640, height: 1280, text: 'Original evidence', data: 'data:image/jpeg;base64,/9j/' },
+  renderFullPdfImages: vi.fn().mockResolvedValue([
+    { page: 0, width: 640, height: 1280, data: 'data:image/jpeg;base64,/9j/' },
   ]),
 }))
 vi.mock('../utils/visualSummary', async original => ({ ...await original<object>(), hashVisualSource: vi.fn().mockResolvedValue('visual-test-hash') }))
@@ -17,7 +20,9 @@ vi.mock('../utils/visualSummary', async original => ({ ...await original<object>
 
 import PaperAbstractPanel from '../components/PaperAbstractPanel.vue'
 import { useChatStore } from '../stores/chat'
+import { extractPdfAnalysis } from '../utils/pdfAnalysisExtractor'
 import type { PaperAbstractReport } from '../utils/paperAbstract'
+import { analysisFromExtractedPdf } from './fixtures/pdfAnalysis'
 
 const db = () => (globalThis as any).mockDb
 const response = (content: string) => ({ ok: true, json: async () => ({ choices: [{ message: { content }, finish_reason: 'stop' }] }) })
@@ -32,6 +37,10 @@ beforeEach(() => {
   requests.length = 0
   tasks.length = 0
   reports = new Map()
+  vi.mocked(extractPdfAnalysis).mockReset().mockImplementation(async source =>
+    analysisFromExtractedPdf(source, { pages: ['Original evidence'], layoutLines: [], outline: [] }))
+  db().documentStructure.get.mockReset().mockResolvedValue(null)
+  db().documentStructure.put.mockReset().mockResolvedValue(undefined)
   db().document.readPdfSource.mockResolvedValue('YQ==')
   db().documentSummary.get.mockReset().mockResolvedValue(null)
   db().documentSummary.save.mockReset().mockResolvedValue({})

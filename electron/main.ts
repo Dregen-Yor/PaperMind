@@ -1,6 +1,8 @@
-import { app, BrowserWindow, nativeImage, protocol, shell } from 'electron'
+import { createDesktopOpenQueue } from './desktopOpen'
+import { desktopMenu } from './desktopMenu'
+import { app, dialog, Menu, BrowserWindow, nativeImage, protocol, screen, shell } from 'electron'
 import { join } from 'path'
-import { initDb, getDocumentRepository, getDocumentsRoot } from './db'
+import { kbApi, initDb, getDocumentRepository, getDocumentsRoot } from './db'
 import { registerIpc } from './ipc'
 import { configureIdentity, getIconPath } from './branding'
 import { registerPreviewWindow, unregisterPreviewWindow } from './webPreview'
@@ -22,9 +24,13 @@ const getRuntimeIconPath = () => getIconPath({
 let mainWindow: BrowserWindow | null = null
 
 const createWindow = () => {
+  const { width, height } = screen.getPrimaryDisplay().workAreaSize
   const win = new BrowserWindow({
-    width: 1200,
-    height: 800,
+    resizable: true,
+    minWidth: Math.min(320, width),
+    minHeight: Math.min(300, height),
+    width: Math.min(Math.floor(width * 0.92), process.platform === 'linux' ? 1080 : 1200),
+    height: Math.min(Math.floor(height * 0.92), process.platform === 'linux' ? 720 : 800),
     icon: process.platform === 'darwin' ? undefined : getRuntimeIconPath(),
     webPreferences: {
       preload: join(__dirname, 'preload.js'),
@@ -76,7 +82,11 @@ if (!app.requestSingleInstanceLock()) {
     scheme: 'papermind-document',
     privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true },
   }])
-  app.on('second-instance', () => {
+  const desktopFiles = createDesktopOpenQueue()
+  const handlesFiles = app.isPackaged && (process.platform === 'linux' || process.platform === 'win32')
+  if (handlesFiles) desktopFiles.enqueue(process.argv)
+  app.on('second-instance', (_event, argv) => {
+    if (handlesFiles) desktopFiles.enqueue(argv ?? [])
     if (!mainWindow) return
     if (mainWindow.isMinimized()) mainWindow.restore()
     mainWindow.focus()
@@ -93,10 +103,48 @@ if (!app.requestSingleInstanceLock()) {
       }
     }
 
+    if (process.platform !== 'darwin') Menu.setApplicationMenu(Menu.buildFromTemplate(desktopMenu))
     initDb()
     protocol.handle('papermind-document', request => serveDocumentRequest(request, getDocumentRepository(), getDocumentsRoot()))
-    registerIpc()
+    const importSelected = registerIpc()
     createWindow()
+    const win = mainWindow
+    if (handlesFiles && win) {
+      win.webContents.once('did-finish-load', () => {
+        desktopFiles.connect(async path => {
+          const bases = kbApi.list()
+          if (!bases.length) {
+            dialog.showErrorBox('无法导入', '请先创建知识库。')
+            return null
+          }
+          let offset = 0
+          while (!win.isDestroyed()) {
+            const page = bases.slice(offset, offset + 3)
+            const buttons = page.map(base => base.name.replaceAll('&', '&&'))
+            if (bases.length > 3) buttons.push(offset + 3 < bases.length ? '下一组 ›' : '回到第一组')
+            buttons.push('取消')
+            const { response } = await dialog.showMessageBox(win, {
+              type: 'question', message: '选择知识库，导入并打开文档',
+              detail: path, buttons, defaultId: 0, cancelId: buttons.length - 1,
+            })
+            if (win.isDestroyed() || response < 0 || response >= buttons.length - 1) return null
+            if (page[response]) return page[response].id
+            offset = offset + 3 < bases.length ? offset + 3 : 0
+          }
+          return null
+        }, async (path, kb) => {
+          try {
+            const [result] = await importSelected([path], kb)
+            if (win.isDestroyed()) return
+            if (!result.success) {
+              dialog.showErrorBox('无法打开文档', result.error.message)
+              return
+            }
+            win.webContents.send('document:opened', result.document.id)
+          } catch { dialog.showErrorBox('无法打开文档', '请检查文件和目标知识库后重试。') }
+        })
+      })
+    }
   })
 
   app.on('window-all-closed', () => {

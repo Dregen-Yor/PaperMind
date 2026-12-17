@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useChatStore } from '../stores/chat'
 const readProviderStream = (response: Response, provider: 'openai' | 'anthropic' | 'ollama', onToken: (text: string) => void, signal?: AbortSignal) => {
   setActivePinia(createPinia())
+  useChatStore().chatProfile.apiKey = 'test'
   global.fetch = (async () => response) as typeof fetch
   const store = useChatStore()
   return store.requestCompletion([], { ...store.chatProfile, provider }, { onToken, signal })
@@ -45,6 +46,7 @@ describe.each(cases)('$provider stream contract', ({ provider, token, terminal, 
 
 it.each([[-10, 0], [10, 2], [Number.NaN, 0.7], [0, 0], [0.4, 0.4]])('sends normalized Ollama temperature %s without imposing a token limit', async (temperature, expected) => {
   setActivePinia(createPinia())
+  useChatStore().chatProfile.apiKey = 'test'
   const store = useChatStore()
   const request = vi.fn().mockResolvedValue(new Response('{"message":{"content":"ok"}}'))
   global.fetch = request

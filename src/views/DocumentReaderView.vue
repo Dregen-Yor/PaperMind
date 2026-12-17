@@ -1,5 +1,5 @@
 <template>
-  <DocumentReaderShell ref="reader" :document="source" :registry="registry" @recovery="recover" @select="onSelection">
+  <DocumentReaderShell ref="reader" :document="source" :registry="registry" @page-count="documentStore.rememberPages" @recovery="recover" @select="onSelection">
     <template #heading>
       <h1 class="reader-title font-display" :title="entry?.title || entry?.sourceName">{{ entry?.title || entry?.sourceName || '文档阅读' }}</h1>
       <p v-if="entry && (entry.creators.length || entry.year)" class="reader-meta">

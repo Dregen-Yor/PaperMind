@@ -50,7 +50,7 @@ async function navigate(location: DocumentLocation) {
     await viewer.value?.scrollToHighlight(location.position.page, location.highlightId)
   } else if (location.region || location.quote) {
     await viewer.value?.scrollToEvidence({ label: `p${location.position.page}`, documentId: props.source.id,
-      startPage: location.position.page - 1, quote: location.quote, region: location.region })
+      startPage: location.position.page - 1, quote: location.quote, searchOffset: location.searchOffset, region: location.region })
   } else await viewer.value?.scrollToPage(location.position.page, location.position.y ?? 0)
 }
 function getPosition(): DocumentPosition { return viewer.value?.getPosition() ?? { mode: 'page', page: 1 } }
@@ -69,9 +69,9 @@ const adapter: DocumentRendererExpose = {
     const items = await viewer.value!.getOutline()
     return current() ? items : []
   },
-  async search(query, onIncomplete) {
+  async search(query, onIncomplete, isCurrent) {
     if (!current() || !ready) return []
-    const results = await viewer.value!.search(query, onIncomplete)
+    const results = await viewer.value!.search(query, onIncomplete, isCurrent)
     return current() ? results : []
   },
   async restorePosition(position) {

@@ -55,6 +55,15 @@ export const useChatDraftStore = defineStore('chatDrafts', () => {
     })
   }
 
+  // Empty id is the composer before a conversation exists. Preserve its
+  // revision so successful persistence consumes only the submitted text.
+  function attachInitialDraft(id: string) {
+    const draft = read('')
+    if (!draft) return
+    drafts.value.set(id, draft)
+    drafts.value.delete('')
+  }
+
   function remove(id: string) {
     drafts.value.delete(id)
   }
@@ -64,5 +73,5 @@ export const useChatDraftStore = defineStore('chatDrafts', () => {
     else sending.value.delete(id)
   }
 
-  return { read, setInput, addContext, removeContext, hasDraft, consume, remove, sending, setSending }
+  return { read, attachInitialDraft, setInput, addContext, removeContext, hasDraft, consume, remove, sending, setSending }
 })

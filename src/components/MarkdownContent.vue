@@ -1,5 +1,5 @@
 <template>
-  <div :class="{ 'paper-report': hasPaperEvidence }">
+  <div :class="{ 'paper-report': hasPaperEvidence, 'web-report': props.assetSource === 'web-summary' }">
     <div :key="props.documentId" ref="root" class="markdown-body" v-html="html" @click="activate" @keydown="onKeydown" />
     <el-dialog v-model="sourcesVisible" :title="sourceTitle" width="min(520px, 92vw)" append-to-body>
       <button v-for="(item, index) in choices" :key="index" class="quote-choice" @click="chooseSource(item)">
@@ -24,9 +24,27 @@ import type { SourceRef } from '../utils/sourceRef'
 import { validEvidenceRegion } from '../utils/sourceRef'
 import { hashVisualSource } from '../utils/visualSummary'
 
-const props = defineProps<{ content: string; documentId?: string; summaryId?: string; assetSource?: 'document' | 'web-summary'; webNavigation?: boolean }>()
+const props = defineProps<{ content: string; paperTitles?: Map<string, string>; documentId?: string; summaryId?: string; assetSource?: 'document' | 'web-summary'; webNavigation?: boolean }>()
 const emit = defineEmits<{ 'open-source': [source: SourceRef], 'locate-web': [target: WebCitationTarget] }>()
-const html = computed(() => renderMarkdown(props.content))
+const html = computed(() => {
+  const rendered = renderMarkdown(props.content)
+  if (!props.paperTitles) return rendered
+  const container = document.createElement('template')
+  container.innerHTML = rendered
+  const short = (title: string) => Array.from(title).length > 16 ? Array.from(title).slice(0, 15).join('') + '…' : title
+  const labels = [...props.paperTitles.values()].map(short)
+  for (const link of Array.from(container.content.querySelectorAll<HTMLAnchorElement>('a.paper-source'))) {
+    const id = link.dataset.documentId!
+    const title = props.paperTitles.get(id)
+    if (!title) continue
+    const name = short(title)
+    const label = labels.indexOf(name) === labels.lastIndexOf(name) ? name
+      : `论文 ${[...props.paperTitles.keys()].indexOf(id) + 1}`
+    link.textContent = `${label} · ${link.textContent}`
+    link.title = [title, link.dataset.quote].filter(Boolean).join('\n')
+  }
+  return container.innerHTML
+})
 const hasPaperEvidence = computed(() => props.content.includes('paper-source:'))
 const root = ref<HTMLElement>()
 const previewVisible = ref(false)
@@ -122,7 +140,7 @@ function activate(event: Event) {
       if (source.dataset.quotes) {
         const quotes: string[] = JSON.parse(source.dataset.quotes)
         choices.value = quotes.map(quote => ({ ...item, quote }))
-        sourceTitle.value = `第 ${page + 1} 页 · 选择要定位的原文`
+        sourceTitle.value = [props.paperTitles?.get(item.documentId!), `第 ${page + 1} 页 · 选择要定位的原文`].filter(Boolean).join(' · ')
         sourcesVisible.value = true
       } else emit('open-source', item)
     }
@@ -143,6 +161,7 @@ function onKeydown(event: KeyboardEvent) {
 
 <style scoped>
 :deep(img[data-asset-id]) { display: block; max-width: 100%; height: auto; margin: 1rem auto; border-radius: 5px; cursor: zoom-in; }
+.web-report :deep(img[data-asset-id]) { max-height: min(360px, 45vh); width: auto; object-fit: contain; }
 :deep(img[data-asset-id]:focus-visible), :deep(.paper-source:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
 :deep(.web-reference) { display: inline-block; margin-inline: 2px; padding-inline: 4px; border-radius: 4px; background: var(--bg-question); color: var(--pine); font-size: .73em; font-weight: 600; line-height: 1.35; vertical-align: .25em; cursor: pointer; text-decoration: none; }
 :deep(.web-reference:hover), :deep(.web-reference:focus-visible) { outline: 1px solid var(--pine); }

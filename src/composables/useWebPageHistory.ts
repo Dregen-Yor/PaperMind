@@ -1,4 +1,4 @@
-import { ref, shallowRef } from 'vue'
+import { ref, shallowRef, watch } from 'vue'
 import type { DbApi } from '../types/ipcContract'
 import type { LiveWebNavigation, PreviewApi, PreviewBounds, WebSourceMetadata } from '../types/webPreview'
 import type { LiveWebPageSummary } from '../types/webQa'
@@ -9,7 +9,9 @@ type QaController = ReturnType<typeof createWebQaController>
 type WebRepository = Pick<DbApi['webQa'], 'upsertPage' | 'listPages' | 'getPage' | 'removePage'>
 
 function messageOf(cause: unknown, fallback: string) {
-  return cause instanceof Error && cause.message ? cause.message : fallback
+  if (!(cause instanceof Error)) return fallback
+  if (cause.message.includes('网页已变化')) return '网页已变化，请重试'
+  return cause.message.startsWith('Error invoking remote method') ? fallback : cause.message || fallback
 }
 
 export function useWebPageHistory(
@@ -26,6 +28,22 @@ export function useWebPageHistory(
   let selectionVersion = 0
   let navigationVersion = 0
   let comparisonVersion = 0
+
+  // Live reads and summary preparation publish metadata only after navigation checks.
+  watch(currentSource, async source => {
+    const page = selectedPage.value
+    const title = source?.sourceTitle.trim()
+    if (!page || !source || !title || source.sourceUrl !== page.lastFinalUrl
+      || title === page.entryUrl || title === page.lastFinalUrl
+      || (page.title && page.title !== page.entryUrl && page.title !== page.lastFinalUrl)) return
+    const version = selectionVersion
+    const updated = await repository.upsertPage({
+      entryUrl: page.entryUrl, lastFinalUrl: source.sourceUrl, title, openedAt: page.lastOpenedAt,
+    }).catch(() => null)
+    if (!updated || updated.id !== page.id || version !== selectionVersion || currentSource.value !== source) return
+    selectedPage.value = updated
+    pages.value = pages.value.map(row => row.id === updated.id ? updated : row)
+  })
 
   function selectedForUrl(url: string) {
     const page = selectedPage.value
@@ -55,7 +73,7 @@ export function useWebPageHistory(
     return version === selectionVersion
   }
 
-  async function compareCurrent(page: LiveWebPageSummary, navigation: LiveWebNavigation, version = selectionVersion) {
+  async function compareCurrent(page: LiveWebPageSummary, navigation: LiveWebNavigation, version = selectionVersion, retry = true): Promise<WebSourceMetadata | null> {
     if (version !== selectionVersion) return null
     const comparison = ++comparisonVersion
     const previous = currentSource.value
@@ -70,8 +88,14 @@ export function useWebPageHistory(
     } catch (cause) {
       if (comparison === comparisonVersion && version === selectionVersion
         && selectedPage.value?.id === page.id && currentSource.value === previous) {
+        const message = messageOf(cause, '当前网页读取失败')
+        if (retry && message === '网页已变化，请重试') {
+          await new Promise(resolve => setTimeout(resolve, 250))
+          if (comparison !== comparisonVersion || selectedPage.value?.id !== page.id || currentSource.value !== previous) return null
+          return compareCurrent(page, navigation, version, false)
+        }
         currentSource.value = null
-        comparisonError.value = messageOf(cause, '当前网页读取失败')
+        comparisonError.value = message
       }
       return null
     }
@@ -109,7 +133,8 @@ export function useWebPageHistory(
     const refreshed = await repository.upsertPage({
       entryUrl: page.entryUrl,
       lastFinalUrl: opened.finalUrl,
-      title: opened.title || page.title || opened.finalUrl,
+      title: opened.title && opened.title !== opened.finalUrl && opened.title !== page.entryUrl
+        ? opened.title : page.title || opened.finalUrl,
       openedAt: now(),
     })
     if (version !== selectionVersion) return false

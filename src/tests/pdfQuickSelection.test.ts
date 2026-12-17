@@ -104,3 +104,9 @@ describe('quick visual and formula selection', () => {
     expect(pairs.flat().filter(id => id === 'E1')).toHaveLength(1)
   })
 })
+
+it('keeps main results ahead of appendix examples even with strong keywords', () => {
+  expect(choose([item('F2', 0, 'Model architecture'), item('F6', 1, 'Experimental results'),
+    item('F9', 3, 'Framework examples')], ['See Appendix A for details.', '', 'Appendix A\nExamples', '']))
+    .toEqual([['F2'], ['F6']])
+})

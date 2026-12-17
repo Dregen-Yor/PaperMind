@@ -3,6 +3,9 @@
     <header class="view-header">
       <h1>文献库</h1>
       <div class="header-actions">
+        <el-button v-if="metadataCandidates.length || filling" text :loading="filling" @click="fillMetadata">
+          补全 PDF 信息
+        </el-button>
         <el-button text @click="showNewKbDialog = true">
           <UiIcon name="plus" :size="17" /> 新建知识库
         </el-button>
@@ -26,6 +29,8 @@
             <span class="kb-name" :title="kb.name">{{ kb.name }}</span>
             <span class="kb-count tabular-nums">{{ allPapers.filter(paper => paper.knowledgeBaseId === kb.id).length }}</span>
           </button>
+          <button v-if="kb.id === activeKbId" type="button" class="kb-rename"
+            :aria-label="'重命名知识库 ' + kb.name" @click="renameKb(kb.id, kb.name)">重命名</button>
           <button v-if="kb.id !== 'default'" type="button" class="kb-remove" :aria-label="'删除知识库 ' + kb.name" @click="removeKb(kb.id)">
             <UiIcon name="close" :size="14" />
           </button>
@@ -56,17 +61,33 @@
           </el-select>
           <el-select v-model="sortOrder" aria-label="文档排序" class="paper-sort">
             <el-option label="最近添加" value="recent" />
+            <el-option label="年份从新到旧" value="year" />
+            <el-option label="第一作者" value="author" />
+            <el-option label="文件从大到小" value="size" />
             <el-option label="标题排序" value="title" />
           </el-select>
         </div>
       </div>
 
+      <div v-if="metadataProgress" class="metadata-progress" role="status">
+        <span>{{ metadataProgress }}</span>
+        <button type="button" data-stop-fill :disabled="stopFill" @click="stopFill = true">{{ stopFill ? '正在停止…' : '停止补全' }}</button>
+      </div>
+      <div v-if="metadataResult" class="metadata-result" role="status">
+        <span>{{ metadataResult }}</span>
+        <button type="button" aria-label="关闭补全结果" @click="metadataResult = ''">关闭</button>
+      </div>
       <div class="paper-area">
+        <p class="format-hint">PDF 支持问答、摘要、索引、标注和笔记。DOCX 和 Markdown 仅支持阅读、目录和搜索。</p>
         <p v-if="loadError" role="alert" class="danger-text">{{ loadError }}</p>
-        <div v-else-if="activePapers.length === 0" class="empty-state" role="status">
+        <div v-else-if="!store.loaded || (activePapers.length === 0 && !hasFilters)" class="empty-state" role="status">
           <UiIcon name="book" :size="32" />
           <h2>{{ store.loaded ? '暂无文献' : '正在加载文献…' }}</h2>
-          <p v-if="store.loaded">PDF、DOCX、Markdown</p>
+          <div v-if="store.loaded" class="first-actions">
+            <button type="button" @click="triggerUpload">导入文档</button>
+            <button type="button" @click="openSettings()">配置模型</button>
+            <button type="button" @click="router.push('/web-preview')">打开网页</button>
+          </div>
         </div>
         <div v-else-if="filteredPapers.length === 0" class="empty-state search-empty" role="status">
           <UiIcon name="search" :size="30" />
@@ -79,10 +100,17 @@
             <router-link :to="'/library/' + paper.id" class="card-link">
               <div class="paper-cover" :data-cover="coverVariant(paper.sourceHash)" aria-hidden="true"><span /></div>
               <div class="card-content">
-                <h2 class="card-title font-display">{{ paper.title || paper.sourceName }}</h2>
+                <h2 class="card-title font-display" :title="paper.title || paper.sourceName">{{ paper.title || paper.sourceName }}</h2>
                 <div class="card-meta">
                   <span class="paper-format">{{ formatLabel[paper.type] }}</span>
                   <span v-if="paper.creators.some(Boolean)" class="card-authors" :title="paper.creators.join(', ')">{{ formatAuthors(paper.creators) }}</span>
+                </div>
+                <div class="card-meta card-facts">
+                  <span>{{ fileSize(paper.sourceSize) }}</span>
+                  <span v-if="store.pageCounts.get(paper.id)">{{ store.pageCounts.get(paper.id) }} 页</span>
+                  <span v-if="chat.indexingPapers.has(paper.id)">索引中</span>
+                  <span v-else-if="chat.indexedPapers.has(paper.id)">已索引</span>
+                  <span v-if="summaryLabel(paper.id)">{{ summaryLabel(paper.id) }}</span>
                 </div>
                 <p v-if="paper.description" class="card-abstract" :title="paper.description">{{ paper.description }}</p>
                 <div v-if="paper.tags.length" class="card-tags">
@@ -95,22 +123,22 @@
                 <span class="status-pill" :data-status="paper.status">{{ statusLabel[paper.status] }}</span>
               </div>
             </router-link>
-            <el-dropdown trigger="click">
+            <el-dropdown trigger="click" :persistent="false" @command="handleDocumentCommand(paper.id, $event)">
               <button type="button" class="card-menu-btn" :aria-label="'文档操作：' + (paper.title || paper.sourceName)">
                 <UiIcon name="more" :size="18" />
               </button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <el-dropdown-item @click="editingPaper = paper">编辑文档信息</el-dropdown-item>
-                  <el-dropdown-item @click="movePaper(paper)">移动到知识库</el-dropdown-item>
-                  <el-dropdown-item @click="store.updateDocument(paper.id, { status: 'done' })">标记已读</el-dropdown-item>
-                  <el-dropdown-item divided @click="deletePaper(paper)"><span class="danger-text">删除</span></el-dropdown-item>
+                  <el-dropdown-item command="edit">编辑文档信息</el-dropdown-item>
+                  <el-dropdown-item command="move">移动到知识库</el-dropdown-item>
+                  <el-dropdown-item command="read">标记已读</el-dropdown-item>
+                  <el-dropdown-item divided command="delete"><span class="danger-text">删除</span></el-dropdown-item>
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
           </article>
         </div>
-        <p v-if="filteredPapers.length && (searchQuery || statusFilter !== 'all' || typeFilter !== 'all')" class="library-footer tabular-nums" role="status">
+        <p v-if="filteredPapers.length && hasFilters" class="library-footer tabular-nums" role="status">
           筛选结果 {{ filteredPapers.length }} 份
         </p>
       </div>
@@ -165,18 +193,7 @@
       </div>
     </transition>
 
-    <div class="undo-stack" aria-live="polite">
-      <div v-for="task in deletions" :key="task.paper.id" class="undo-bar" :role="task.state === 'error' ? 'alert' : 'status'">
-        <span v-if="task.state === 'waiting'">已移除《{{ task.paper.title || task.paper.sourceName }}》，5 秒内可撤销</span>
-        <span v-else-if="task.state === 'deleting'">正在删除《{{ task.paper.title || task.paper.sourceName }}》…</span>
-        <span v-else>删除《{{ task.paper.title || task.paper.sourceName }}》失败，文档已恢复：{{ task.error }}</span>
-        <button v-if="task.state === 'waiting'" type="button" class="undo-btn" :aria-label="'撤销删除 ' + task.paper.title" @click="workspace.undoDelete(task.paper.id)">撤销</button>
-        <template v-if="task.state === 'error'">
-          <button type="button" class="undo-btn" @click="workspace.commitDelete(task.paper.id)">重试删除</button>
-          <button type="button" class="undo-btn" @click="workspace.dismissDeleteError(task.paper.id)">关闭</button>
-        </template>
-      </div>
-    </div>
+    <DeletionNotices />
 
     <el-dialog :model-value="!!movingPaper" title="移动到知识库" width="min(420px, calc(100vw - 32px))" :close-on-click-modal="!moveSaving" :close-on-press-escape="!moveSaving" :show-close="!moveSaving" @update:model-value="!moveSaving && (movingPaper = null)">
       <p>选择《{{ movingPaper?.title || movingPaper?.sourceName }}》的目标知识库。</p>
@@ -220,7 +237,7 @@
       </el-form>
       <template #footer>
         <el-button @click="showNewKbDialog = false">取消</el-button>
-        <el-button type="primary" :disabled="!newKbForm.name" @click="createKb">创建</el-button>
+        <el-button type="primary" :disabled="!newKbForm.name.trim()" :loading="creatingKb" @click="createKb">创建</el-button>
       </template>
     </el-dialog>
   </div>
@@ -232,14 +249,30 @@ import { storeToRefs } from 'pinia'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import UiIcon from '../components/UiIcon.vue'
+import { openSettings } from '../composables/useSettingsWindow'
+import { useChatStore } from '../stores/chat'
+import { useVisualSummaryStore } from '../stores/visualSummary'
 import { useDocumentStore } from '../stores/document'
 import type { LocalDocument } from '../types/document'
 import { useLibraryImportStore, type ImportStatus } from '../stores/libraryImport'
+import DeletionNotices from '../components/DeletionNotices.vue'
 import PaperMetadataEditor from '../components/PaperMetadataEditor.vue'
 import { useLibraryWorkspaceStore } from '../stores/libraryWorkspace'
 import { filterLibraryDocuments, formatAuthors } from '../utils/libraryFilters'
 
 const store = useDocumentStore()
+const chat = useChatStore()
+const summaries = useVisualSummaryStore()
+function summaryLabel(id: string) {
+  const state = summaries.states['paper:' + id]
+  if (state?.generating || state?.preparing) return '摘要生成中'
+  if (state?.report) return '已有摘要'
+  return state?.error ? '摘要失败' : ''
+}
+function fileSize(bytes: number) {
+  if (bytes < 1024) return bytes + ' B'
+  return bytes < 1048576 ? Math.ceil(bytes / 1024) + ' KB' : (bytes / 1048576).toFixed(1) + ' MB'
+}
 const importStore = useLibraryImportStore()
 const router = useRouter()
 const workspace = useLibraryWorkspaceStore()
@@ -270,6 +303,7 @@ const statusFilters = [
   { value: 'reading', label: statusLabel.reading },
   { value: 'done', label: statusLabel.done },
 ] as const
+const hasFilters = computed(() => !!searchQuery.value.trim() || statusFilter.value !== 'all' || typeFilter.value !== 'all')
 const filteredPapers = computed(() => filterLibraryDocuments(activePapers.value, {
   type: typeFilter.value,
   query: searchQuery.value,
@@ -297,41 +331,110 @@ const {
   hasError: importHasError, percent: importPercent,
 } = storeToRefs(importStore)
 
-let importPanelTimer: number | undefined
-watch([allDone, importHasError], ([done, hasError]) => {
-  if (importPanelTimer) { clearTimeout(importPanelTimer); importPanelTimer = undefined }
-  if (done && !hasError) {
-    importPanelTimer = window.setTimeout(() => {
-      if (allDone.value && !importStore.running) showImportPanel.value = false
-    }, 2500)
-  }
-}, { immediate: true })
-
 let viewActive = true
 onBeforeUnmount(() => {
   viewActive = false
-  if (importPanelTimer) clearTimeout(importPanelTimer)
 })
 
+const { metadataBusy: filling, metadataResult, metadataProgress, stopFill } = storeToRefs(workspace)
+const metadataCandidates = computed(() => activePapers.value.filter(p => p.type === 'pdf'
+  && (!p.year || !p.creators.length || !p.title.trim() || p.title === p.sourceName || p.title === p.sourceName.replace(/\.pdf$/i, ''))))
+
+async function fillMetadata() {
+  if (filling.value) return
+  const candidates = metadataCandidates.value
+  const kb = activeKbId.value
+  const label = store.knowledgeBases.find(item => item.id === kb)?.name ?? '原知识库'
+  filling.value = true
+  try {
+    const confirmed = await ElMessageBox.confirm(`检查当前知识库中的 ${candidates.length} 份 PDF，仅补全缺失作者、年份和空白或文件名标题。是否继续？`, '补全 PDF 信息')
+      .catch(() => false)
+    if (!confirmed) return
+    metadataResult.value = ''
+    stopFill.value = false
+    let skipped = 0
+    let unchanged = 0
+    let updated = 0
+    let failed = 0
+    for (const [index, paper] of candidates.entries()) {
+      if (stopFill.value) break
+      metadataProgress.value = `《${label}》检查 PDF ${index + 1}/${candidates.length} · ${paper.sourceName}`
+      if (store.getDocument(paper.id)?.knowledgeBaseId !== kb || deletions.value.some(task => task.paper.id === paper.id)) {
+        skipped++
+        continue
+      }
+      try {
+        if (await window.db.document.fillPdfMetadata(paper.id)) {
+          await store.reconcileDocument(paper.id)
+          updated++
+        } else unchanged++
+      } catch { failed++ }
+    }
+    metadataResult.value = `《${label}》PDF 信息检查${stopFill.value ? '已停止' : '完成'}。已补全 ${updated} 份，无需或无法补全 ${unchanged} 份，读取失败 ${failed} 份，跳过 ${skipped} 份`
+  } finally {
+    filling.value = false
+    metadataProgress.value = ''
+  }
+}
+
 async function triggerUpload() {
-  if (importPanelTimer) { clearTimeout(importPanelTimer); importPanelTimer = undefined }
   const openDocumentId = await importStore.enqueueNative(activeKbId.value)
   if (openDocumentId && viewActive && router.currentRoute.value.path === '/library') {
     void router.push('/library/' + openDocumentId)
   }
 }
 
-function createKb() {
-  store.addKnowledgeBase(newKbForm.value.name, newKbForm.value.description, newKbForm.value.color)
-  showNewKbDialog.value = false
-  newKbForm.value = { name: '', description: '', color: DEFAULT_KB_COLOR }
+const creatingKb = ref(false)
+async function createKb() {
+  if (creatingKb.value) return
+  creatingKb.value = true
+  try {
+    const kb = await store.addKnowledgeBase(newKbForm.value.name, newKbForm.value.description, newKbForm.value.color)
+    activeKbId.value = kb.id
+    clearFilters()
+    showNewKbDialog.value = false
+    newKbForm.value = { name: '', description: '', color: DEFAULT_KB_COLOR }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '创建知识库失败')
+  } finally { creatingKb.value = false }
+}
+
+async function renameKb(id: string, current: string) {
+  const result = await ElMessageBox.prompt('知识库名称', '重命名知识库', {
+    inputValue: current, confirmButtonText: '保存', cancelButtonText: '取消',
+    inputValidator: (value: string) => {
+      if (!value?.trim()) return '请输入知识库名称'
+      const key = (name: string) => name.normalize('NFKC').trim().toLowerCase()
+      return store.knowledgeBases.some(kb => kb.id !== id && key(kb.name) === key(value))
+        ? '已有同名知识库，请更换名称' : true
+    },
+  }).catch(() => null)
+  if (!result || result.value.trim() === current) return
+  try { await store.renameKnowledgeBase(id, result.value) }
+  catch { ElMessage.error('重命名失败，请检查名称或刷新后重试') }
 }
 
 async function removeKb(id: string) {
   const kb = store.knowledgeBases.find(k => k.id === id)
-  await ElMessageBox.confirm(`删除知识库《${kb?.name ?? '未命名'}》会同时删除其中所有文档，确认继续？`, '删除知识库', { type: 'warning' })
-  await store.removeKnowledgeBase(id)
-  if (activeKbId.value === id) activeKbId.value = 'default'
+  if (!kb || id === 'default') return
+  const members = () => store.documents.filter(doc => doc.knowledgeBaseId === id).map(doc => doc.id).sort()
+  const before = members()
+  const impact = before.length
+    ? `其中的 ${before.length} 份文档、对应的本地副本、笔记和摘要将一并删除，无法撤销。如需保留，请先将文档移动到其他知识库。`
+    : '这是一个空知识库。'
+  try {
+    await ElMessageBox.confirm(`确认删除知识库《${kb.name}》？${impact}`, '删除知识库', {
+      type: 'warning', confirmButtonText: before.length ? '永久删除知识库和文档' : '删除空知识库', cancelButtonText: '取消',
+    })
+    if (JSON.stringify(before) !== JSON.stringify(members())) {
+      ElMessage.error('知识库内容已变化，请重新确认')
+      return
+    }
+    await store.removeKnowledgeBase(id)
+    if (activeKbId.value === id) activeKbId.value = 'default'
+  } catch (error) {
+    if (error !== 'cancel' && error !== 'close') ElMessage.error('删除知识库失败，请刷新后重试')
+  }
 }
 
 async function deletePaper(paper: LocalDocument) {
@@ -349,6 +452,15 @@ const moveTargetId = ref('')
 const moveSaving = ref(false)
 const moveError = ref('')
 const moveTargets = computed(() => store.knowledgeBases.filter(kb => kb.id !== movingPaper.value?.knowledgeBaseId))
+
+function handleDocumentCommand(id: string, command: string) {
+  const paper = filteredPapers.value.find(item => item.id === id)
+  if (!paper) return
+  if (command === 'edit') editingPaper.value = paper
+  if (command === 'move') movePaper(paper)
+  if (command === 'read') void store.updateDocument(id, { status: 'done' })
+  if (command === 'delete') void deletePaper(paper)
+}
 
 function movePaper(paper: LocalDocument) {
   movingPaper.value = paper
@@ -377,6 +489,13 @@ async function confirmMove() {
 </script>
 
 <style scoped>
+.first-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+.first-actions button { padding: 8px 12px; color: var(--accent); background: var(--bg-base); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
+.first-actions button:hover { border-color: currentColor; }
+.metadata-progress span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.metadata-progress, .metadata-result { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 4px var(--gutter); padding: 8px 12px; background: var(--bg-hover); border-radius: 8px; font-size: 13px; }
+.metadata-progress button, .metadata-result button { flex: none; color: var(--accent); background: transparent; border: none; cursor: pointer; }
+.format-hint { margin: 8px 0; font-size: 13px; color: var(--text-secondary); }
 .library-view {
   --gutter: max(clamp(26px, 5.4vw, 96px), (100% - 1110px) / 2);
   display: flex;
@@ -388,13 +507,14 @@ async function confirmMove() {
 .view-header, .library-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; flex-shrink: 0; gap: 8px; }
 .view-header { padding: clamp(24px, 4vw, 68px) var(--gutter) 30px; }
 .view-header h1 { font-size: 26px; font-weight: 600; line-height: 1.5; }
-.header-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
-.header-actions .el-button { height: 37px; padding: 0 15px; font-size: 13px; border-radius: 9px; }
+.header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+.header-actions .el-button { margin-left: 0; height: 37px; padding: 0 15px; font-size: 13px; border-radius: 9px; }
 .library-body { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 
 .kb-tabs { display: flex; gap: 28px; margin: 0 var(--gutter); border-bottom: 1px solid var(--border); flex-shrink: 0; overflow-x: auto; }
 .kb-tab-wrap { display: flex; align-items: center; flex-shrink: 0; }
-.kb-tab, .kb-remove, .status-filter, .card-menu-btn {
+.kb-rename { font-size: 12px; margin: 0 0 4px 6px; }
+.kb-tab, .kb-rename, .kb-remove, .status-filter, .card-menu-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -477,7 +597,8 @@ async function confirmMove() {
 .paper-cover[data-cover='4'] { background: #9c7b66; --mark-width: 33px; --mark-height: 33px; --mark-top: 15px; }
 
 .card-content { min-width: 0; overflow-wrap: anywhere; }
-.card-title { font-size: 19px; line-height: 1.35; font-weight: 600; letter-spacing: -.2px; text-wrap: pretty; }
+.card-facts { flex-wrap: wrap; }
+.card-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; font-size: 19px; line-height: 1.35; font-weight: 600; letter-spacing: -.2px; text-wrap: pretty; }
 .card-link:hover .card-title { color: var(--accent); }
 .card-meta, .card-details, .card-tags { display: flex; align-items: center; gap: 10px; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
 .card-meta { margin-top: 7px; }
@@ -544,7 +665,7 @@ async function confirmMove() {
   .card-link { grid-template-columns: minmax(0, 1fr); }
   .paper-cover { display: none; }
 }
-@media (max-height: 460px) {
+@media (max-height: 460px), (max-width: 580px) and (max-height: 640px) {
   .library-view { display: block; overflow-y: auto; }
   .paper-area { overflow: visible; }
 }
@@ -690,8 +811,4 @@ async function confirmMove() {
 }
 
 /* ── 删除撤销条 ───────────────────────────────────────── */
-.undo-stack { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; max-height: 40vh; overflow-y: auto; width: min(620px, calc(100vw - 32px)); z-index: 1001; }
-.undo-bar { display: flex; align-items: center; gap: 14px; padding: 10px 16px; background: var(--text-primary); color: var(--bg-surface); border-radius: 8px; font-size: 13px; z-index: 1000; box-shadow: var(--shadow-card); }
-.undo-bar > span { min-width: 0; overflow-wrap: anywhere; }
-.undo-btn { flex-shrink: 0; border: 0; background: transparent; color: #f4d09a; font-size: 13px; font-weight: 600; cursor: pointer; }
 </style>

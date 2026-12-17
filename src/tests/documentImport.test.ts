@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { pdfFixture } from './pdfFixture'
 import Database from 'better-sqlite3'
 import fs from 'fs'
 import { join } from 'path'
@@ -16,7 +17,7 @@ let root: string
 let repo: ReturnType<typeof createDocumentRepository>
 let importer: ReturnType<typeof createDocumentImporter>
 let selected: string[]
-const pdf = Buffer.from('%PDF-1.7\nfirst\n%%EOF')
+const pdf = pdfFixture()
 const png = Buffer.from('89504e470d0a1a0a0000000049454e44ae426082', 'hex')
 const openPath = vi.fn(async () => '')
 const openExternal = vi.fn(async () => {})
@@ -187,7 +188,7 @@ it('rejects replacement of the Markdown source leaf after acquisition even when 
   expect(fs.readdirSync(root)).toEqual([])
 })
 it('isolates mixed-batch failures and retains same-name different-byte PDFs', async () => {
-  const other = Buffer.from('%PDF-1.7\nother\n%%EOF')
+  const other = pdfFixture('other')
   selected = [fixture('a/same.pdf', pdf), fixture('legacy.doc', pdf), fixture('b/same.pdf', other)]
   const results = await importer.selectAndImport('kb')
   expect(results.map(result => result.success)).toEqual([true, false, true])
@@ -234,7 +235,7 @@ it('checks for duplicates after async DOCX preflight across concurrent import re
   const [row] = repo.list()
   expect(results).toEqual(expect.arrayContaining([
     { success: true, outcome: 'created', document: row },
-    { success: true, outcome: 'existing', document: row },
+    { success: true, outcome: 'existing', document: row, sourceName: 'note.docx' },
   ]))
 })
 it('restores only the Markdown source while keeping its registered image and metadata', async () => {
@@ -258,7 +259,7 @@ it('refuses a corrupt or unsafe managed source without overwriting it or adding 
   await importer.selectAndImport('kb')
   const row = repo.list()[0]
   const path = documentSourcePath(root, row)
-  const changed = Buffer.from('%PDF-1.7\nother\n%%EOF')
+  const changed = pdfFixture('other')
   fs.writeFileSync(path, changed)
   expect(await importer.selectAndImport('kb')).toMatchObject([{ success: false, error: { code: 'CORRUPT_DOCUMENT' } }])
   expect(fs.readFileSync(path)).toEqual(changed)
@@ -446,4 +447,54 @@ it('rejects high-bit PDF signature corruption when validating staged bytes', asy
     expect(repo.list()).toEqual([])
     expect(fs.readdirSync(root)).toEqual([])
   } finally { spy.mockRestore() }
+})
+
+it('rejects header-only and zero-page PDFs before publication', async () => {
+  selected = [fixture('bad.pdf', Buffer.from('%PDF-1.7\n%%EOF')), fixture('empty.pdf', pdfFixture('empty', 0))]
+  expect(await importer.selectAndImport('kb')).toMatchObject([
+    { success: false, error: { code: 'CORRUPT_DOCUMENT' } },
+    { success: false, error: { code: 'PDF_EMPTY' } },
+  ])
+  expect(repo.list()).toEqual([])
+})
+it('uses PDF bibliographic fields only on initial creation', async () => {
+  selected = [fixture('file.pdf', pdfFixture('meta', 1, '/Title (Study of Trees) /Author (Ada; Lee) /CreationDate (D:20210304)'))]
+  expect(await importer.selectAndImport('kb')).toMatchObject([{ document: {
+    title: 'Study of Trees', creators: ['Ada', 'Lee'], year: 2021,
+  } }])
+  repo.update(repo.list()[0].id, { title: 'Edited' })
+  expect(await importer.selectAndImport('kb')).toMatchObject([{ document: { title: 'Edited' } }])
+})
+
+it.each([['2512.13564v2.pdf', 2025], ['2513.13564.pdf', 0], ['notes2512.13564.pdf', 0]])(
+  'only infers missing years from valid arXiv filenames %s', async (name, year) => {
+    selected = [fixture(name, pdf)]
+    expect(await importer.selectAndImport('kb')).toMatchObject([{ success: true, document: { year } }])
+  },
+)
+
+it('joins title lines and a split subtitle above the authors', async () => {
+  selected = [fixture('report.pdf', pdfFixture('split', 1, '', [
+    'BT /F1 18 Tf 80 730 Td (Large Models for) Tj',
+    '0 -22 Td (Document Reading) Tj 0 -22 Td (: A Survey) Tj',
+    '/F1 12 Tf 0 -28 Td (Ada Smith, John Doe) Tj ET',
+  ].join('\n')))]
+  expect(await importer.selectAndImport('kb')).toMatchObject([{ document: { title: 'Large Models for Document Reading: A Survey' } }])
+})
+
+it('extracts bylines with affiliation markers without treating institutions as authors', async () => {
+  selected = [fixture('article.pdf', pdfFixture('authors', 1, '', [
+    'BT /F1 18 Tf 80 730 Td (Reading Complex Documents) Tj',
+    '/F1 12 Tf 0 -26 Td (Ada Smith1* John Doe2, Lina Chen3) Tj',
+    '0 -16 Td (Example University, Open Research Institute) Tj ET',
+  ].join('\n')))]
+  expect(await importer.selectAndImport('kb')).toMatchObject([{ document: { creators: ['Ada Smith', 'John Doe', 'Lina Chen'] } }])
+})
+
+it('separates an author list even at the same font size as the title', async () => {
+  const stream = 'BT /F1 18 Tf 80 730 Td (Research on Documents) Tj 0 -26 Td (Ada Smith, Bob Lee) Tj ET'
+  selected = [fixture('article.pdf', pdfFixture('byline', 1, '', stream))]
+  expect(await importer.selectAndImport('kb')).toMatchObject([{ document: {
+    title: 'Research on Documents', creators: ['Ada Smith', 'Bob Lee'],
+  } }])
 })

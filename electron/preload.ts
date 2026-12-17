@@ -9,15 +9,21 @@ const db: DbApi = {
   document: {
     list: () => invoke('document:list'),
     get: id => invoke('document:get', id),
-    update: (id, patch) => invoke('document:update', id, patch),
+    update: (id, patch, expected) => invoke('document:update', id, patch, expected),
     selectAndImport: knowledgeBaseId => invoke('document:selectAndImport', knowledgeBaseId),
     remove: id => invoke('document:remove', id),
     sourceUrl: id => invoke('document:sourceUrl', id),
+    inspectMetadata: id => invoke('document:inspectMetadata', id),
+    fillPdfMetadata: id => invoke('document:fillPdfMetadata', id),
     readPdfSource: id => invoke('document:readPdfSource', id),
     resources: id => invoke('document:resources', id),
     repair: id => invoke('document:repair', id),
     openSource: id => invoke('document:openSource', id),
     openExternalUrl: url => invoke('document:openExternalUrl', url),
+  },
+  documentStructure: {
+    get: documentId => invoke('documentStructure:get', documentId),
+    put: analysis => invoke('documentStructure:put', analysis),
   },
   documentSummary: {
     get: (kind, sourceId, slot) => invoke('documentSummary:get', kind, sourceId, slot),
@@ -56,6 +62,7 @@ const db: DbApi = {
   },
   kb: {
     list: () => invoke('kb:list'),
+    rename: (id, name) => invoke('kb:rename', id, name),
     create: kb => invoke('kb:create', kb),
     remove: (id: string) => invoke('kb:remove', id),
   },
@@ -84,6 +91,7 @@ const db: DbApi = {
   data: {
     export: () => invoke('data:export'),
     exportFile: options => invoke('data:export-file', options),
+    counts: () => invoke('data:counts'),
     clear: () => invoke('data:clear'),
     import: (data: unknown) => invoke('data:import', data),
   },
@@ -95,6 +103,11 @@ const db: DbApi = {
 }
 
 contextBridge.exposeInMainWorld('db', db)
+contextBridge.exposeInMainWorld('onDocumentOpened', (callback: (id: string) => void) => {
+  const listener = (_event: Electron.IpcRendererEvent, id: string) => callback(id)
+  ipcRenderer.on('document:opened', listener)
+  return () => ipcRenderer.removeListener('document:opened', listener)
+})
 
 const preview: PreviewInvokeApi & { onState: (callback: (state: PreviewState) => void) => () => void } = {
   open: (url: string, bounds: PreviewBounds) => invoke('preview:open', url, bounds),

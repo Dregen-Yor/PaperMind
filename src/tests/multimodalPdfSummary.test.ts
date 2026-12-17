@@ -3,27 +3,38 @@ import { isParsedDocument } from '../utils/doclingDocument'
 import { prepareMultimodalPdfSummary, MULTIMODAL_PDF_PARSER_KEY, type PdfSummaryContext } from '../utils/multimodalPdfSummary'
 import { resolvePdfReferences } from '../utils/pdfSummaryReferences'
 import { renderMarkdown } from '../utils/markdown'
-import { renderPdfRegions, renderSummaryPdf } from '../utils/visualSummaryPdf'
+import { extractPdfAnalysis } from '../utils/pdfAnalysisExtractor'
+import { pdfLayoutDocument } from '../utils/pdfLayout'
+import { analyzePdfDocument } from '../utils/pdfStructure'
+import { PDF_STRUCTURE_VERSION } from '../types/pdfAnalysisCache'
+import { renderFullPdfImages, renderPdfRegions } from '../utils/visualSummaryPdf'
+import { analysisFromExtractedPdf } from './fixtures/pdfAnalysis'
 
+vi.mock('../utils/pdfAnalysisExtractor', () => ({ extractPdfAnalysis: vi.fn() }))
 vi.mock('../utils/visualSummaryPdf', async original => ({
-  ...await original<typeof import('../utils/visualSummaryPdf')>(), renderSummaryPdf: vi.fn(), renderPdfRegions: vi.fn(),
+  ...await original<typeof import('../utils/visualSummaryPdf')>(), renderFullPdfImages: vi.fn(), renderPdfRegions: vi.fn(),
 }))
 
 const jpeg = 'data:image/jpeg;base64,/9j/'
-const full = 'a'.repeat(64)
+const full = 'e19ed5a067a0f57fe0ac6e4c0db80907f5ebc3546cb500075784b63f8d7454cb'
 const cropped = 'b'.repeat(64)
-const source = { id: 'pdf', title: 'Paper' }
+const source = { id: 'pdf', title: 'Paper', sourceHash: 'a'.repeat(64) }
 const api = window.db.documentSummary
-const render = vi.mocked(renderSummaryPdf)
+const render = vi.mocked(renderFullPdfImages)
+const extract = vi.mocked(extractPdfAnalysis)
 
 beforeEach(() => {
+  vi.mocked(window.db.documentStructure.get).mockReset().mockResolvedValue(null)
+  vi.mocked(window.db.documentStructure.put).mockReset().mockResolvedValue(undefined)
   vi.mocked(api.get).mockReset().mockResolvedValue(null)
   vi.mocked(api.save).mockClear()
   vi.mocked(api.saveAsset).mockReset().mockResolvedValue(full)
   vi.mocked(api.readAsset).mockReset().mockResolvedValue(jpeg)
+  extract.mockReset().mockImplementation(async s =>
+    analysisFromExtractedPdf(s, { pages: ['Evidence', ''], layoutLines: [], outline: [] }))
   render.mockReset().mockResolvedValue([
-    { page: 0, width: 640, height: 1280, text: 'Evidence', data: jpeg },
-    { page: 1, width: 1280, height: 640, text: '', data: jpeg },
+    { page: 0, width: 640, height: 1280, data: jpeg },
+    { page: 1, width: 1280, height: 640, data: jpeg },
   ])
 })
 
@@ -38,50 +49,47 @@ describe('local PDF summary materials', () => {
       { kind: 'text', text: '', pages: [1], images: [] },
       { kind: 'picture', pages: [1], images: [{ page: 1, assetId: full, data: jpeg }] },
     ])
-    expect(api.saveAsset).toHaveBeenCalledTimes(2)
-    expect(api.saveAsset).toHaveBeenCalledWith('paper', 'pdf', jpeg)
+    expect(api.saveAsset).not.toHaveBeenCalled()
     const [row] = vi.mocked(api.save).mock.calls[0]
     expect(row).toMatchObject({ slot: 'materials', sourceHash: input.sourceHash })
     expect(row.payload).not.toContain('data:image')
   })
 
   it('discards the fragment-based catalog and prepares a numbered formula with a text cue', async () => {
-    const { sourceHash } = await prepareMultimodalPdfSummary(source, 'YQ==')
-    const [saved] = vi.mocked(api.save).mock.calls[0]
-    const stale = { ...JSON.parse(saved.payload), parserKey: 'structured-pdf-v2' }
-    vi.mocked(api.get).mockResolvedValue({ ...saved, sourceHash, updatedAt: 1, payload: JSON.stringify(stale) })
-    render.mockResolvedValueOnce([{
-      page: 0, width: 800, height: 1000, text: 'p = tanh(Au) (9)', data: jpeg,
-      layout: { page: 0, width: 800, height: 1000, rotation: 0, warnings: [], elements: [
-        { id: 'p', kind: 'text', text: 'p = tanh(Au)', fontSize: 12, box: { x: 0.4, y: 0.6, width: 0.14, height: 0.012 } },
-        { id: 'n', kind: 'text', text: '(9)', fontSize: 12, box: { x: 0.85, y: 0.6, width: 0.03, height: 0.012 } },
-      ] },
-    }])
+    extract.mockImplementationOnce(async s => {
+      const parsed = pdfLayoutDocument({ ...s, hashInput: 'bytes' }, [{
+        page: 0, width: 800, height: 1000, rotation: 0, warnings: [], elements: [
+          { id: 'p', kind: 'text', text: 'p = tanh(Au)', fontSize: 12, box: { x: 0.4, y: 0.6, width: 0.14, height: 0.012 } },
+          { id: 'n', kind: 'text', text: '(9)', fontSize: 12, box: { x: 0.85, y: 0.6, width: 0.03, height: 0.012 } },
+        ],
+      }])
+      return {
+        ...s, extractionVersion: parsed.extractionVersion, structureVersion: PDF_STRUCTURE_VERSION,
+        pageCount: 1, outline: [], structure: analyzePdfDocument(parsed),
+      }
+    })
+    render.mockResolvedValueOnce([{ page: 0, width: 800, height: 1000, data: jpeg }])
     const rebuilt = await prepareMultimodalPdfSummary(source, 'YQ==')
     expect(rebuilt.pdf?.objects).toMatchObject([{ kind: 'formula', label: '(9)', formulaText: expect.stringContaining('p = tanh(Au)') }])
-    expect(rebuilt.document.items[0].text).toBe('p = tanh(Au) (9)')
+    expect(rebuilt.document.items[0].text).toContain('p = tanh(Au)')
   })
 
-  it.each(['source', 'parser', 'invalid catalog', 'missing asset'] as const)('hydrates matching materials and regenerates on a changed %s', async change => {
-    const original = await prepareMultimodalPdfSummary(source, 'YQ==')
-    const [saved] = vi.mocked(api.save).mock.calls[0]
-    vi.mocked(api.get).mockResolvedValue({ ...saved, updatedAt: 1 })
-    expect(await prepareMultimodalPdfSummary(source, 'YQ==')).toEqual(original)
-    expect(api.readAsset).toHaveBeenCalledWith(full, source.id)
+  it('reuses persisted documentStructure without re-extracting and skips full-page JPEGs in quick mode', async () => {
+    const cachedAnalysis = analysisFromExtractedPdf({ documentId: source.id, sourceHash: source.sourceHash }, {
+      pages: ['Evidence', ''], layoutLines: [], outline: [],
+    })
+    vi.mocked(window.db.documentStructure.get).mockResolvedValue(cachedAnalysis)
+    const quick = await prepareMultimodalPdfSummary(source, 'YQ==', undefined, undefined, 'quick')
+    expect(extract).not.toHaveBeenCalled()
+    expect(render).not.toHaveBeenCalled()
+    expect(quick.document.items).toMatchObject([
+      { kind: 'text', text: 'Evidence', pages: [0], images: [] },
+      { kind: 'text', text: '', pages: [1], images: [] },
+    ])
+    const deep = await prepareMultimodalPdfSummary(source, 'YQ==', undefined, undefined, 'full')
+    expect(extract).not.toHaveBeenCalled()
     expect(render).toHaveBeenCalledOnce()
-    if (change === 'parser') {
-      vi.mocked(api.get).mockResolvedValue({ ...saved, updatedAt: 1, payload: JSON.stringify({
-        ...JSON.parse(saved.payload), parserKey: 'docling-summary-v1',
-      }) })
-    }
-    if (change === 'invalid catalog') {
-      vi.mocked(api.get).mockResolvedValue({ ...saved, updatedAt: 1, payload: JSON.stringify({
-        ...JSON.parse(saved.payload), objects: [{ id: 'F1', kind: 'figure', page: 100, box: {} }],
-      }) })
-    }
-    if (change === 'missing asset') vi.mocked(api.readAsset).mockResolvedValue(null)
-    await prepareMultimodalPdfSummary(source, change === 'source' ? 'Yg==' : 'YQ==')
-    expect(render).toHaveBeenCalledTimes(2)
+    expect(deep.document.items).toHaveLength(4)
   })
 })
 

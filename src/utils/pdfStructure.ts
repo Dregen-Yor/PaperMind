@@ -4,6 +4,8 @@ import type {
 } from '../types/pdfAnalysis'
 import { buildLines, classifyLines, marginKey, mentionKeys, paragraphs } from './pdfBlocks'
 import { pageCandidates } from './pdfFigures'
+import { serializeTableRows } from './pdfTables'
+import { estimateDocumentTypography } from './pdfTypography'
 import { validEvidenceRegion } from './sourceRef'
 
 function inspect(page: PdfLayoutPage) {
@@ -57,9 +59,11 @@ export function analyzePdfDocument(document: ParsedPdfDocument): StructuredDocum
     }
   }
   const repeated = new Set([...frequency].filter(([, n]) => n >= 3 && n >= pages.length / 2).map(([key]) => key))
+  const typography = estimateDocumentTypography(pages.map(({ lines }) => ({ lines, repeated })))
 
-  for (const { page, warnings, lines: raw, typical, graphics, headingIds } of pages) {
-    const lines = classifyLines(raw, repeated, typical, headingIds)
+  for (const [pageIdx, { page, warnings, lines: raw, typical, graphics, headingIds }] of pages.entries()) {
+    const bodyHeight = typography.pageBodyHeights[pageIdx] ?? typical
+    const lines = classifyLines(raw, repeated, typical, headingIds, bodyHeight)
     const candidates = pageCandidates(lines, graphics, typical, warnings)
     const content: PdfContentBlock[] = []
     const captions = new Map<string, PdfObject>()
@@ -75,7 +79,10 @@ export function analyzePdfDocument(document: ParsedPdfDocument): StructuredDocum
       result.objects.push(object)
       if (caption) captions.set(caption.memberIds[0], object)
       if (memberIds.length) content.push({ id: '', page, box, kind, memberIds,
-        objectId: id, text: candidate.lines.map(line => line.text).join('\n'),
+        objectId: id,
+        text: kind === 'table'
+          ? serializeTableRows(candidate.lines, typical)
+          : candidate.lines.map(line => line.text).join('\n'),
       })
     }
     for (const line of lines) {

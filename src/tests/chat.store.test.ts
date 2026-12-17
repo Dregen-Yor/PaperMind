@@ -1,4 +1,6 @@
-vi.mock('../utils/pdfDocument', () => ({ extractPdfDocument: vi.fn(async () => (await import('./fixtures/ek5')).ek5Doc) }))
+vi.mock('../utils/pdfAnalysisExtractor', () => ({
+  extractPdfAnalysis: vi.fn(async source => (await import('./fixtures/pdfAnalysis')).analysisFromExtractedPdf(source, (await import('./fixtures/ek5')).ek5Doc)),
+}))
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { isProxy } from 'vue'
@@ -114,11 +116,12 @@ describe('useChatStore', () => {
       json: () => Promise.resolve({ choices: [{ message: { content: 'DeepSeek-R1 推理能力分析' } }] }),
     }) as any
     const store = useChatStore()
+    store.chatProfile.apiKey = 'test'
     await store.init()
     const conv = await store.newConversation('新对话', [])
     await store.addMessage(conv.id, 'user', 'DeepSeek R1 的推理能力有什么特点？')
     const link = `[p2](${evidenceHref('paper-1', 1, undefined, '论文证据'.repeat(200))})`
-    await store.addMessage(conv.id, 'assistant', `它通过强化学习${link}提升了复杂推理表现。`)
+    await store.addMessage(conv.id, 'assistant', `它通过强化学习${link}提升了复杂推理表现。`, undefined, { runStatus: 'completed' })
 
     await store.autoTitleConversation(conv.id)
 
@@ -255,7 +258,9 @@ describe('useChatStore', () => {
     const requests = vi.fn(async (url: string, init: RequestInit) => {
       const body = JSON.parse(init.body as string)
       if (!url.endsWith('/systemone')) {
-        expect(body.stream).toBe(true)
+        if (!body.stream) {
+          return { ok: true, json: async () => ({ choices: [{ message: { content: '{"standaloneQuery":"lasers","lexicalVariants":[]}' } }] }) }
+        }
         return sse(['Answer'], 'length')
       }
       if (runs++ === 0) await store.setSag2DecisionConfig({ ...jevConfig, model: 'next-model' })
@@ -272,7 +277,7 @@ describe('useChatStore', () => {
     expect(models).toEqual([
       jevConfig.model, jevConfig.model, 'next-model', 'next-model', 'next-model', 'next-model',
     ])
-    expect(requests).toHaveBeenCalledTimes(9)
+    expect(requests).toHaveBeenCalledTimes(10)
   })
 
   it('aborts pending System One I/O with the conversation run', async () => {
@@ -284,6 +289,7 @@ describe('useChatStore', () => {
     })
     global.fetch = requests as unknown as typeof fetch
     const store = useChatStore()
+    store.chatProfile.apiKey = 'test'
     await store.init()
     await store.setSag2DecisionConfig(jevConfig)
     const conv = await store.newConversation('test', ['paper-1'])
@@ -301,11 +307,9 @@ describe('useChatStore', () => {
       const body = JSON.parse(init.body as string)
       if (body.stream) return sse(['Answer'])
       const prompt: string = body.messages.at(-1).content
-      const content = prompt.startsWith('Based on the following conversation')
-        ? 'How did the lasers perform?'
-        : prompt.startsWith('Expand the question')
-          ? '["lasers","method","激光"]'
-          : '{"selectedIds":["p1-0"],"sufficient":true,"bridgeTerms":[]}'
+      const content = prompt.startsWith('Prepare a retrieval plan')
+        ? '{"standaloneQuery":"How did the lasers perform?","lexicalVariants":["lasers","method","激光"]}'
+        : '{"selectedIds":["p1-0"],"sufficient":true,"bridgeTerms":[]}'
       return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) }
     })
     global.fetch = requests as unknown as typeof fetch
@@ -322,13 +326,14 @@ describe('useChatStore', () => {
 
     requests.mockClear()
     expect(await store.sendMessage(conv.id, '结果如何？')).toBe('Answer')
-    expect(requests).toHaveBeenCalledTimes(4)
+    expect(requests).toHaveBeenCalledTimes(3)
     expect(createTransformersEmbedder).not.toHaveBeenCalled()
   })
 
   it('persists checked sentence citations and merges new sources on continuation', async () => {
-    const firstLink = `[p2](${evidenceHref('paper-1', 1, undefined, 'Lasers succeed.')})`
-    const nextLink = `[p1](${evidenceHref('paper-1', 0, undefined, 'Our method uses lasers.')})`
+    const region = { x: 0.08, y: 0.08, width: 0.84, height: 0.84 }
+    const firstLink = `[p2](${evidenceHref('paper-1', 1, region, 'Lasers succeed.')})`
+    const nextLink = `[p1](${evidenceHref('paper-1', 0, region, 'Our method uses lasers.')})`
     let continuing = false
     const requests = vi.fn(async (_url: string, init: RequestInit) => {
       const body = JSON.parse(init.body as string)
@@ -371,6 +376,7 @@ describe('useChatStore', () => {
       : { ok: true, json: async () => ({ choices: [{ message: { content: 'rewritten' } }] }) })
     global.fetch = requests as unknown as typeof fetch
     const store = useChatStore()
+    store.chatProfile.apiKey = 'test'
     const conv = await store.newConversation('test', [])
     const link = `[p3](${evidenceHref('paper-1', 2, undefined, '带有(括号)的原句'.repeat(160))})`
     const question = '请解释 [用户示例](paper-source:user:0)'

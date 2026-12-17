@@ -12,12 +12,15 @@ const startup = vi.hoisted(() => {
     on(event: string, listener: () => void) { this.listeners.set(event, listener) }
     loadURL = vi.fn()
     loadFile = vi.fn()
+    isDestroyed = vi.fn(() => false)
     webContents = {
+      once: vi.fn(),
+      send: vi.fn(),
       setWindowOpenHandler: vi.fn(),
       on: vi.fn(),
       getURL: vi.fn(() => ''),
     }
-    constructor() { windows.push(this) }
+    constructor(readonly options: { width: number; height: number }) { windows.push(this) }
   }
   const windows: Window[] = []
   return {
@@ -30,6 +33,8 @@ const startup = vi.hoisted(() => {
     whenReady: vi.fn<() => Promise<void>>(),
     initDb: vi.fn(),
     registerIpc: vi.fn(),
+    confirm: vi.fn(),
+    bases: vi.fn(() => [{ id: 'default', name: '我的资料' }]),
     handleProtocol: vi.fn(),
     registerSchemes: vi.fn(),
   }
@@ -45,13 +50,16 @@ vi.mock('electron', () => ({
     isPackaged: true,
     getAppPath: () => '/app',
   },
+  dialog: { showMessageBox: startup.confirm, showErrorBox: vi.fn() },
+  Menu: { setApplicationMenu: vi.fn(), buildFromTemplate: vi.fn() },
+  screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1160, height: 732 } }) },
   BrowserWindow: startup.Window,
   protocol: { registerSchemesAsPrivileged: startup.registerSchemes, handle: startup.handleProtocol },
   nativeImage: { createFromPath: vi.fn() },
   net: { fetch: vi.fn() },
   shell: { openExternal: vi.fn() },
 }))
-vi.mock('../../electron/db', () => ({ initDb: startup.initDb, getDocumentRepository: vi.fn(), getDocumentsRoot: vi.fn() }))
+vi.mock('../../electron/db', () => ({ kbApi: { list: startup.bases }, initDb: startup.initDb, getDocumentRepository: vi.fn(), getDocumentsRoot: vi.fn() }))
 vi.mock('../../electron/ipc', () => ({ registerIpc: startup.registerIpc }))
 vi.mock('../../electron/branding', () => ({ configureIdentity: vi.fn(), getIconPath: () => '/icon.png' }))
 vi.mock('../../electron/webPreview', () => ({ registerPreviewWindow: vi.fn(), unregisterPreviewWindow: vi.fn() }))
@@ -73,6 +81,40 @@ async function ready() {
 }
 
 describe('single instance main process startup', () => {
+  it.each(['linux', 'win32'])('opens confirmed %s files on startup and subsequent launches without leaking paths', async platform => {
+    const importFiles = vi.fn().mockResolvedValue([{ success: true, document: { id: 'local-id' } }])
+    startup.registerIpc.mockReturnValueOnce(importFiles)
+    startup.bases.mockReturnValueOnce([{ id: 'default', name: '我的资料' }, { id: 'other', name: '课程' }])
+    startup.confirm.mockResolvedValueOnce({ response: 1 }).mockResolvedValue({ response: 0 })
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')!
+    const args = process.argv
+    try {
+      Object.defineProperty(process, 'platform', { value: platform })
+      const first = platform === 'win32' ? 'C:/tmp/first.pdf' : '/tmp/first.pdf'
+      const next = platform === 'win32' ? 'C:/tmp/second.md' : '/tmp/second.md'
+      process.argv = ['app', '--papermind-open', first]
+      await import('../../electron/main')
+      await ready()
+      const win = startup.windows[0]
+      expect(importFiles).not.toHaveBeenCalled()
+      win.webContents.once.mock.calls.find(([name]) => name === 'did-finish-load')![1]()
+      const second = startup.listeners.get('second-instance') as unknown as (event: object, args: string[]) => void
+      second({}, ['app', '--papermind-open', next])
+      await vi.waitFor(() => expect(win.webContents.send).toHaveBeenCalledTimes(2))
+      expect(importFiles.mock.calls).toEqual([[[first], 'other'], [[next], 'default']])
+      expect(startup.confirm.mock.calls[0][1].buttons).toContain('课程')
+      expect(win.webContents.send).toHaveBeenLastCalledWith('document:opened', 'local-id')
+    } finally {
+      Object.defineProperty(process, 'platform', original)
+      process.argv = args
+    }
+  })
+
+  it('fits the initial window within a small desktop work area', async () => {
+    await import('../../electron/main')
+    await ready()
+    expect(startup.windows[0].options).toMatchObject({ width: 1067, height: 673, minWidth: 320, minHeight: 300, resizable: true })
+  })
   it('keeps preview registration if beforeunload cancels close and releases it only on closed', async () => {
     await import('../../electron/main')
     await ready()
@@ -163,4 +205,12 @@ describe('single instance main process startup', () => {
     expect(startup.windows[0]).not.toBe(closedWindow)
     expect(startup.initDb).toHaveBeenCalledOnce()
   })
+})
+
+it('keeps standard roles on the Chinese Windows and Linux menu', async () => {
+  const { desktopMenu } = await import('../../electron/desktopMenu')
+  const labels = desktopMenu.map(menu => menu.label)
+  expect(labels).toEqual(['文件', '编辑', '视图', '窗口'])
+  expect(desktopMenu.flatMap(menu => menu.submenu.map(item => item.role)))
+    .toEqual(expect.arrayContaining(['quit', 'undo', 'paste', 'copy', 'reload', 'togglefullscreen', 'minimize']))
 })

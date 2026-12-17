@@ -41,10 +41,17 @@ describe('作者展示（#9）', () => {
     expect(formatAuthors(['A', 'B'])).toBe('A, B')
   })
   it('超过 4 位截断为「等 N 位作者」', () => {
-    expect(formatAuthors(['A', 'B', 'C', 'D', 'E', 'F'])).toBe('A, B, C, D 等 2 位作者')
+    expect(formatAuthors(['A', 'B', 'C', 'D', 'E', 'F'])).toBe('A, B, C, D 等 6 位作者')
   })
   it('空/缺省回退占位文案', () => {
     expect(formatAuthors([])).toBe('作者信息待补充')
     expect(formatAuthors(undefined)).toBe('作者信息待补充')
   })
+})
+
+it('orders existing fields without mutating the library', () => {
+  const rows = papers.map((p, i) => ({ ...p, sourceSize: [2, 5, 1][i] }))
+  expect(filterLibraryDocuments(rows, { sort: 'year' }).map(p => p.year)).toEqual([2020, 2018, 2017])
+  expect(filterLibraryDocuments(rows, { sort: 'size' }).map(p => p.sourceSize)).toEqual([5, 2, 1])
+  expect(filterLibraryDocuments(rows, { sort: 'author' }).map(p => p.id)).toEqual(['attention', 'bert', 'retrieval'])
 })

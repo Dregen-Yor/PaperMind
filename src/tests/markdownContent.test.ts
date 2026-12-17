@@ -118,3 +118,15 @@ it('preserves an honest page range through rendered citation activation', async 
   expect(wrapper.emitted('open-source')?.[0]?.[0]).toEqual({ label: '文2（p2–3）', documentId: 'p', startPage: 1, endPage: 2 })
   wrapper.unmount()
 })
+
+it('bounds inline web figures while opening the original asset on click', async () => {
+  vi.mocked(window.db.webSummary.readAsset).mockResolvedValue(data)
+  const wrapper = mount(MarkdownContent, {
+    props: { content: `![长图](asset:${id})`, assetSource: 'web-summary', summaryId: 'report' },
+    global: { stubs: { ElDialog: { template: '<div v-if="modelValue"><slot /></div>', props: ['modelValue'] } } },
+  })
+  await flushPromises()
+  await wrapper.get('.web-report img[data-asset-id]').trigger('click')
+  expect(wrapper.get('.asset-preview').attributes('src')).toBe(data)
+  wrapper.unmount()
+})

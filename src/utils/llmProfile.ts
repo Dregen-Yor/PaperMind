@@ -5,8 +5,9 @@ import { validateServiceUrl } from './serviceSecurity'
 export function llmProfileError(profile: LLMProfile): string {
   if (!['openai', 'anthropic', 'ollama'].includes(profile.provider)) return '请选择模型服务商'
   if (!profile.model?.trim() || !profile.baseUrl?.trim()) return '请先配置模型名称与 API 地址'
+  if (profile.models && !profile.models.includes(profile.model)) return '请先启用所选模型'
   if (profile.provider !== 'ollama') {
-    if (!profile.apiKey?.trim()) return '请先为该模型配置 API Key'
+    if (!profile.apiKey?.trim()) return '请先为该服务配置 API Key'
     if (/[^\x21-\x7e]/.test(profile.apiKey)) return 'API Key 格式无效，请检查空格或特殊字符'
   }
   try {
