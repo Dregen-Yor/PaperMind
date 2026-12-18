@@ -3,6 +3,7 @@ import { marginKey, type Line } from './pdfBlocks'
 export interface PageTypographyInput {
   lines: readonly Line[]
   repeated: ReadonlySet<string>
+  confirmedMargins?: WeakSet<Line>
 }
 
 export interface DocumentTypography {
@@ -19,14 +20,16 @@ function clampBodyHeight(value: number): number {
   return Math.max(MIN_BODY_HEIGHT, Math.min(MAX_BODY_HEIGHT, value))
 }
 
-function isProseHeightCandidate(line: Line, repeated: ReadonlySet<string>): boolean {
+function isProseHeightCandidate(line: Line, repeated: ReadonlySet<string>, confirmedMargins?: WeakSet<Line>): boolean {
   const { box, text } = line
+  const lineH = line.medianBoxHeight ?? box.height
   if (line.caption) return false
+  if (confirmedMargins?.has(line)) return false
   const key = marginKey(line)
   if (key && (repeated.has(key) || key === '#')) return false
-  if (box.height < 0.004 || box.height > 0.05) return false
+  if (lineH < 0.004 || lineH > 0.05) return false
   // Exclude rotated/vertical margin text (e.g. arXiv sidebar stamps) and tiny cells.
-  if (box.width < 0.08 || box.width < box.height * 2) return false
+  if (box.width < 0.08 || box.width < lineH * 2) return false
   const trimmed = text.trim()
   const nonWs = trimmed.replace(/\s+/g, '')
   if (nonWs.length < 16) return false
@@ -83,12 +86,12 @@ function weightedModeMedian(samples: WeightedSample[]): { height: number; totalW
  * superscripts, and table cells from skewing heading thresholds.
  */
 export function estimateDocumentTypography(pages: readonly PageTypographyInput[]): DocumentTypography {
-  const pageSamples: WeightedSample[][] = pages.map(({ lines, repeated }) => {
+  const pageSamples: WeightedSample[][] = pages.map(({ lines, repeated, confirmedMargins }) => {
     const samples: WeightedSample[] = []
     for (const line of lines) {
-      if (!isProseHeightCandidate(line, repeated)) continue
+      if (!isProseHeightCandidate(line, repeated, confirmedMargins)) continue
       const nonWs = line.text.replace(/\s+/g, '').length
-      samples.push({ height: line.box.height, weight: Math.min(nonWs, 80) })
+      samples.push({ height: line.medianBoxHeight ?? line.box.height, weight: Math.min(nonWs, 80) })
     }
     return samples
   })
@@ -100,8 +103,8 @@ export function estimateDocumentTypography(pages: readonly PageTypographyInput[]
   const fallbackHeight = (() => {
     const heights = pages
       .flatMap(p => p.lines)
-      .filter(l => l.box.width >= l.box.height)
-      .map(l => l.box.height)
+      .filter(l => l.box.width >= (l.medianBoxHeight ?? l.box.height))
+      .map(l => l.medianBoxHeight ?? l.box.height)
       .sort((a, b) => a - b)
     return clampBodyHeight(heights[Math.floor(heights.length / 2)] ?? FALLBACK_BODY_HEIGHT)
   })()

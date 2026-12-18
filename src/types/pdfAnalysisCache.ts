@@ -2,7 +2,7 @@ import type { PdfOutlineEntry } from '../utils/pdfOutline'
 import type { StructuredDocument } from './pdfAnalysis'
 
 export const PDF_EXTRACTION_VERSION = 'pdfjs-layout-v2'
-export const PDF_STRUCTURE_VERSION = 'pdf-structure-v2'
+export const PDF_STRUCTURE_VERSION = 'pdf-structure-v3'
 export const PDF_TEXT_PROJECTION_VERSION = 'pdf-text-v1'
 export const SAG2_INDEX_VERSION = 'sag2-v3'
 

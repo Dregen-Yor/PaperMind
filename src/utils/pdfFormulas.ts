@@ -1,4 +1,5 @@
 import { centerY, equationNumber, overlapX, right, union, type Line } from './pdfBlocks'
+import { crossesDetectedGutter, type PageGutter } from './pdfLayoutModel'
 
 const relation = /[=≈≤≥≠∝≜≡]/u
 const notation = /[∑∫∏∇∈∝≈≤≥≠→←=≜≡]|[A-Za-zα-ω][(\[]/u
@@ -29,7 +30,14 @@ interface FormulaRow {
   row: Line[]
 }
 
-function baseline(anchor: Line, pieces: Line[], labels: Map<Line, string>, used: Set<Line>, height: number) {
+function baseline(
+  anchor: Line,
+  pieces: Line[],
+  labels: Map<Line, string>,
+  used: Set<Line>,
+  height: number,
+  gutter: PageGutter | null,
+) {
   const y = centerY(anchor.box)
   const candidates: Line[] = []
   for (const line of pieces) {
@@ -51,11 +59,13 @@ function baseline(anchor: Line, pieces: Line[], labels: Map<Line, string>, used:
     // The gap to a right-aligned number can be much wider than the space
     // between terms. Never use this exception across a column gutter.
     if (labels.has(before) || after.box.x - right(before.box) > (toNumber ? 0.4 : 0.095)) break
+    if (crossesDetectedGutter(before.box, after.box, gutter)) break
     if (toNumber && right(before.box) < 0.5 && after.box.x > 0.5) break
     start--
   }
   if (!labels.has(anchor)) {
     while (end + 1 < candidates.length && !labels.has(candidates[end + 1])
+      && !crossesDetectedGutter(candidates[end].box, candidates[end + 1].box, gutter)
       && candidates[end + 1].box.x - right(candidates[end].box) <= 0.095) end++
   }
   return candidates.slice(start, detached ? end : end + 1)
@@ -63,7 +73,7 @@ function baseline(anchor: Line, pieces: Line[], labels: Map<Line, string>, used:
 
 /** Reserve every numbered baseline before collecting accents, fractions and
  * limits. A short gap must not let one equation claim the next one's terms. */
-export function groupFormulas(lines: Line[], typical: number, limit: number): Display[] {
+export function groupFormulas(lines: Line[], typical: number, limit: number, gutter: PageGutter | null = null): Display[] {
   const pieces = lines.filter(fragment).sort((a, b) => a.box.x - b.box.x)
   const labels = new Map<Line, string>()
   for (const line of pieces) {
@@ -75,7 +85,7 @@ export function groupFormulas(lines: Line[], typical: number, limit: number): Di
   let attempts = 0
   function reserve(anchor: Line): FormulaRow | undefined {
     const height = Math.max(typical, anchor.box.height)
-    const row = baseline(anchor, pieces, labels, used, height)
+    const row = baseline(anchor, pieces, labels, used, height, gutter)
     if (!row.some(l => notation.test(l.text)) || !row.some(l => /[\p{L}\d]/u.test(l.text))) return
     for (const line of row) used.add(line)
     used.add(anchor)
@@ -91,6 +101,7 @@ export function groupFormulas(lines: Line[], typical: number, limit: number): Di
     let bounds = row.map(l => l.box).reduce(union)
     for (const line of pieces) {
       if (used.has(line) || labels.has(line) || (label && right(line.box) > right(anchor.box))) continue
+      if (crossesDetectedGutter(bounds, line.box, gutter)) continue
       const distance = Math.abs(centerY(line.box) - y)
       if (distance > height * 1.85 || overlapX(bounds, line.box) < -height * 3) continue
       if (distance > height && line.box.height > height * 0.86 && relation.test(line.text)
