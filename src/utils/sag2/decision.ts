@@ -1,10 +1,11 @@
 import type { SectionCard } from './hierarchy'
+import type { RetrievalUnitKind } from './units'
 
 export interface DecisionBlockCandidate {
   id: string
   heading?: string
-  page: number
-  kind: string
+  kind: RetrievalUnitKind
+  label?: string
   text: string
 }
 
@@ -51,7 +52,7 @@ export interface SufficiencyDecision {
 }
 
 /**
- * Unified decision backend contract shared by JEV / System One and Chat LLM.
+ * Unified, page-free decision backend contract shared by JEV / System One and Chat LLM.
  * Orchestration owns candidate generation, graph expansion, hop eligibility and
  * budget packing; the decision backend owns provider-specific serialization and ranking.
  */

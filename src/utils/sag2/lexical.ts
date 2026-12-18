@@ -48,8 +48,11 @@ export function extractExactIdentifiers(text: string): string[] {
 }
 
 /**
- * Tokenize text for `sag2-v3` lexical indexing/querying.
- * Never used to mutate source text or citation offsets.
+ * Tokenize text for `sag2-v4` lexical indexing/querying.
+ * Never mutates source text or citation offsets.
+ * Emits both literal hyphenated compounds (`cross-entropy`, `model-based`) and
+ * joined de-hyphenated alternates (`minimal`, `intervention`) so verbatim hyphen
+ * preservation in `RetrievalUnit.text` never hurts lexical recall.
  */
 export function sag2Tokenize(text: string, opts: { dedupe?: boolean } = {}): string[] {
   const repaired = repairHyphenation(text).normalize('NFKC')
@@ -59,6 +62,16 @@ export function sag2Tokenize(text: string, opts: { dedupe?: boolean } = {}): str
   // Preserve technical identifiers (e.g. "gpt-4o", "f1-score", "lora", "95%") alongside word tokens.
   for (const ident of extractExactIdentifiers(repaired)) {
     tokens.push(ident)
+  }
+
+  // Emit joined alternate forms for single-hyphen Latin pairs (e.g. "mini-mal" -> "minimal", "inter-vention" -> "intervention").
+  for (const match of repaired.matchAll(/\b([A-Za-z]{2,})-([a-z]{2,})\b/g)) {
+    const joined = (match[1] + match[2]).toLowerCase()
+    if (joined && !STOP_WORDS.has(joined)) {
+      const stemmed = lightStem(joined)
+      if (stemmed && !STOP_WORDS.has(stemmed)) tokens.push(stemmed)
+      if (stemmed !== joined) tokens.push(joined)
+    }
   }
 
   // Emit overlapping CJK bigrams across contiguous Han runs (independent of segmenter word boundaries).

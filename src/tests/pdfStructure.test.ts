@@ -520,7 +520,7 @@ describe('typography-robust headings and borderless row-major tables', () => {
       documentId: headingDoc.documentId,
       sourceHash: headingDoc.sourceHash,
       extractionVersion: 'pdfjs-layout-v2',
-      structureVersion: 'pdf-structure-v3',
+      structureVersion: 'pdf-structure-v4',
       pageCount: 3,
       outline: [],
       structure: headingStruct,

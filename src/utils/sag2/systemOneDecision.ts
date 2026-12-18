@@ -5,6 +5,7 @@ import type {
   RankedSelection, SectionDecisionInput, SufficiencyDecision, SufficiencyDecisionInput,
 } from './decision'
 import type { Sag2Passage } from './index'
+import { formatHeadingPath } from './sectionRefs'
 
 const RELEVANCE_THRESHOLD = 0.60
 const SECTION_RELEVANCE_THRESHOLD = 0.40
@@ -13,6 +14,7 @@ const BLOCK_FALLBACK_THRESHOLD = 0.42
 const SUFFICIENCY_THRESHOLD = 0.85
 const HIERARCHICAL_SUFFICIENCY_THRESHOLD = 0.80
 const SAFE_BATCH_BYTES = MAX_JEV_REQUEST_BYTES - 1024
+const MAX_JEV_HEADING_CHARS = 180
 
 interface SystemOneOptions {
   onDecision?: () => void
@@ -71,20 +73,26 @@ function passageState(passage: Sag2Passage) {
   return { text: passage.text }
 }
 
-function blockState(block: DecisionBlockCandidate, maxTextChars?: number) {
-  return {
-    ...(block.heading ? { heading: block.heading } : {}),
-    page: block.page + 1,
-    kind: block.kind,
-    text: maxTextChars !== undefined ? block.text.slice(0, maxTextChars) : block.text,
-  }
-}
-
 function safeSliceText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text
   let end = maxChars
   if (end > 0 && /[\uD800-\uDBFF]/.test(text[end - 1])) end--
   return text.slice(0, Math.max(0, end))
+}
+
+function shortenHeading(heading: string | undefined, maxChars = MAX_JEV_HEADING_CHARS): string | undefined {
+  if (!heading) return undefined
+  return formatHeadingPath(heading.split(' > '), maxChars) || undefined
+}
+
+function blockState(block: DecisionBlockCandidate, maxTextChars?: number) {
+  const heading = shortenHeading(block.heading)
+  return {
+    ...(heading ? { heading } : {}),
+    kind: block.kind,
+    ...(block.label ? { label: block.label } : {}),
+    text: maxTextChars !== undefined ? safeSliceText(block.text, maxTextChars) : block.text,
+  }
 }
 
 function fitSingletonPayload(
@@ -93,23 +101,37 @@ function fitSingletonPayload(
 ): object {
   if (fits(payload)) return payload
   const trimmed: Record<string, unknown> = { ...payload }
-  // 1. Drop optional metadata fields first before trimming evidence text.
-  for (const field of ['snippets', 'keywords', 'objects', 'childHeadings', 'lead', 'heading']) {
+
+  // 1. Drop auxiliary card fields first — NEVER drop `heading` or `label` before shrinking `text`,
+  //    so section numbers/leaf titles and object labels remain visible to the decision model.
+  for (const field of ['snippets', 'keywords', 'objects', 'childHeadings', 'lead']) {
     if (field in trimmed) {
       delete trimmed[field]
       if (fits(trimmed)) return trimmed
     }
   }
-  // 2. Progressively shrink `text` or `path` with surrogate-pair-safe slicing.
-  for (const field of ['text', 'path']) {
-    if (typeof trimmed[field] !== 'string') continue
-    let cap = Math.min((trimmed[field] as string).length, 1000)
+
+  // 2. Progressively shrink `text` with surrogate-pair-safe slicing while preserving `heading`/`label`.
+  if (typeof trimmed.text === 'string') {
+    let text = trimmed.text
+    let cap = Math.min(text.length, 1600)
     while (cap >= 64) {
-      trimmed[field] = safeSliceText(trimmed[field] as string, cap)
+      text = safeSliceText(text, cap)
+      trimmed.text = text
       if (fits(trimmed)) return trimmed
       cap = Math.floor(cap / 2)
     }
   }
+
+  // 3. Only if still over budget, compact ancestor prefixes in `heading`/`path` preserving leaf title.
+  for (const field of ['heading', 'path']) {
+    if (typeof trimmed[field] !== 'string') continue
+    for (const cap of [120, 80, 48]) {
+      trimmed[field] = shortenHeading(trimmed[field] as string, cap) ?? safeSliceText(trimmed[field] as string, cap)
+      if (fits(trimmed)) return trimmed
+    }
+  }
+
   throw new Error('JEV 请求体超过 48 KiB。')
 }
 
@@ -123,9 +145,9 @@ function buildByteSafeBatches<T>(
   items: readonly T[],
   toPayload: (item: T) => object,
   makeQuestion: (alias: string) => NoulQuestion,
-): Array<Array<{ item: T; alias: string; payload: object }>> {
-  const batches: Array<Array<{ item: T; alias: string; payload: object }>> = []
-  let current: Array<{ item: T; alias: string; payload: object }> = []
+): Array<Array<{ item: T; originalIndex: number; alias: string; payload: object }>> {
+  const batches: Array<Array<{ item: T; originalIndex: number; alias: string; payload: object }>> = []
+  let current: Array<{ item: T; originalIndex: number; alias: string; payload: object }> = []
 
   const fits = (entries: Array<{ alias: string; payload: object }>) => {
     const state = {
@@ -136,7 +158,8 @@ function buildByteSafeBatches<T>(
     return utf8Bytes(JSON.stringify({ model, state, questions })) <= SAFE_BATCH_BYTES
   }
 
-  for (const item of items) {
+  for (let originalIndex = 0; originalIndex < items.length; originalIndex++) {
+    const item = items[originalIndex]
     const payload = toPayload(item)
     const nextAlias = `p_${current.length}`
     if (current.length > 0 && !fits([...current, { alias: nextAlias, payload }])) {
@@ -145,7 +168,7 @@ function buildByteSafeBatches<T>(
     }
     const alias = `p_${current.length}`
     const fitted = fitSingletonPayload(payload, candidate => fits([{ alias, payload: candidate }]))
-    current.push({ item, alias, payload: fitted })
+    current.push({ item, originalIndex, alias, payload: fitted })
   }
   if (current.length > 0) batches.push(current)
   return batches
@@ -186,8 +209,8 @@ export function createSystemOneDecision(config: Sag2DecisionConfig, options: Sys
 }
 
 /**
- * Hierarchical JEV / System One adapter implementing the unified `HierarchicalDecision`
- * contract with UTF-8 byte-safe batching, heading/page metadata, and task-specific thresholds.
+ * Page-free hierarchical JEV / System One adapter implementing the unified `HierarchicalDecision`
+ * contract with UTF-8 byte-safe batching, structural metadata, and task-specific thresholds.
  */
 export function createSystemOneHierarchicalDecision(
   config: Sag2DecisionConfig,
@@ -211,8 +234,8 @@ export function createSystemOneHierarchicalDecision(
         query,
         sections,
         card => ({
-          path: card.headingPath.join(' > '),
-          pages: `${card.pageRange[0] + 1}-${card.pageRange[1] + 1}`,
+          path: formatHeadingPath(card.headingPath, MAX_JEV_HEADING_CHARS),
+          ...(card.childHeadings.length ? { childHeadings: card.childHeadings } : {}),
           ...(card.leadSnippet ? { lead: card.leadSnippet } : {}),
           ...(card.representativeSnippets.length ? { snippets: card.representativeSnippets } : {}),
           ...(card.topKeywords.length ? { keywords: card.topKeywords } : {}),
@@ -221,7 +244,7 @@ export function createSystemOneHierarchicalDecision(
         makeQ,
       )
 
-      const scored: Array<{ id: string; score: number; batchRank: number }> = []
+      const scored: Array<{ id: string; score: number; originalIndex: number }> = []
       let transportCalls = 0
       for (const batch of batches) {
         options.onDecision?.()
@@ -230,15 +253,18 @@ export function createSystemOneHierarchicalDecision(
           { query, candidates: Object.fromEntries(batch.map(b => [b.alias, b.payload])) },
           Object.fromEntries(batch.map(b => [b.alias, makeQ(b.alias)])),
         )
-        const rankedBatch = batch
-          .map(b => ({ id: b.item.sectionId, score: scores.get(b.alias) ?? 0 }))
-          .sort((a, b) => b.score - a.score)
-        rankedBatch.forEach((entry, idx) => scored.push({ ...entry, batchRank: idx }))
+        for (const b of batch) {
+          scored.push({
+            id: b.item.sectionId,
+            score: scores.get(b.alias) ?? 0,
+            originalIndex: b.originalIndex,
+          })
+        }
       }
 
       const passing = scored
         .filter(item => item.score >= SECTION_RELEVANCE_THRESHOLD)
-        .sort((a, b) => b.score - a.score || a.batchRank - b.batchRank)
+        .sort((a, b) => b.score - a.score || a.originalIndex - b.originalIndex)
         .slice(0, limit)
 
       return {
@@ -262,7 +288,7 @@ export function createSystemOneHierarchicalDecision(
         makeQ,
       )
 
-      const scored: Array<{ id: string; score: number; batchRank: number }> = []
+      const scored: Array<{ id: string; score: number; originalIndex: number }> = []
       let transportCalls = 0
       for (const batch of batches) {
         options.onDecision?.()
@@ -271,16 +297,19 @@ export function createSystemOneHierarchicalDecision(
           { query, candidates: Object.fromEntries(batch.map(b => [b.alias, b.payload])) },
           Object.fromEntries(batch.map(b => [b.alias, makeQ(b.alias)])),
         )
-        const rankedBatch = batch
-          .map(b => ({ id: b.item.id, score: scores.get(b.alias) ?? 0 }))
-          .sort((a, b) => b.score - a.score)
-        rankedBatch.forEach((entry, idx) => scored.push({ ...entry, batchRank: idx }))
+        for (const b of batch) {
+          scored.push({
+            id: b.item.id,
+            score: scores.get(b.alias) ?? 0,
+            originalIndex: b.originalIndex,
+          })
+        }
       }
 
-      scored.sort((a, b) => b.score - a.score || a.batchRank - b.batchRank)
+      // Break ties by original candidate order (never batch-local index) so batching boundaries never alter rank.
+      scored.sort((a, b) => b.score - a.score || a.originalIndex - b.originalIndex)
       let chosen = scored.filter(item => item.score >= BLOCK_RELEVANCE_THRESHOLD).slice(0, limit)
       if (!chosen.length) {
-        // Low-confidence safeguard: retain up to 2 borderline candidates rather than hard-failing.
         chosen = scored.filter(item => item.score >= BLOCK_FALLBACK_THRESHOLD).slice(0, Math.min(2, limit))
       }
 
@@ -299,7 +328,6 @@ export function createSystemOneHierarchicalDecision(
           'Important parts of the answer still lack evidence.',
         ),
       }
-      // Verify minimum fixed envelope fits before attempting reduction.
       const measure = (items: object[]) => utf8Bytes(JSON.stringify({
         model: normalized.model,
         state: { query, evidence: items },
@@ -309,14 +337,23 @@ export function createSystemOneHierarchicalDecision(
         return { sufficient: false, transportCalls: 0 }
       }
 
-      // Fit the jointly visible evidence set into 48 KiB with strictly bounded termination.
       let payloadEvidence = evidence.map(e => blockState(e))
+      let materiallyReduced = false
       for (const cap of [800, 500, 300, 160]) {
         if (measure(payloadEvidence) <= SAFE_BATCH_BYTES) break
+        materiallyReduced = evidence.some(e => e.text.length > cap)
         payloadEvidence = evidence.map(e => blockState(e, cap))
       }
-      while (payloadEvidence.length > 1 && measure(payloadEvidence) > SAFE_BATCH_BYTES) {
-        payloadEvidence = payloadEvidence.slice(0, payloadEvidence.length - 1)
+      if (payloadEvidence.length > 1 && measure(payloadEvidence) > SAFE_BATCH_BYTES) {
+        materiallyReduced = true
+        let lo = 1
+        let hi = payloadEvidence.length
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1
+          if (measure(payloadEvidence.slice(0, mid)) <= SAFE_BATCH_BYTES) lo = mid
+          else hi = mid - 1
+        }
+        payloadEvidence = payloadEvidence.slice(0, lo)
       }
       if (measure(payloadEvidence) > SAFE_BATCH_BYTES) {
         return { sufficient: false, transportCalls: 0 }
@@ -324,8 +361,10 @@ export function createSystemOneHierarchicalDecision(
 
       options.onDecision?.()
       const { scores } = await request({ query, evidence: payloadEvidence }, sufficiencyQuestion)
+      const rawSufficient = (scores.get('sufficient') ?? 0) >= HIERARCHICAL_SUFFICIENCY_THRESHOLD
+      // Avoid claiming the full evidence set is sufficient when material evidence had to be dropped/truncated.
       return {
-        sufficient: (scores.get('sufficient') ?? 0) >= HIERARCHICAL_SUFFICIENCY_THRESHOLD,
+        sufficient: rawSufficient && !materiallyReduced,
         transportCalls: 1,
       }
     },

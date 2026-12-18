@@ -1,4 +1,5 @@
 import { ensurePdfAnalysis } from '../pdfAnalysisService'
+import { isValidPdfAnalysis } from '../pdfAnalysisValidation'
 import { buildSag2Document, parseSag2Index, type Sag2Index } from './index'
 
 interface LoadedIndex {
@@ -46,7 +47,7 @@ function waitWithSignal<T>(
   })
 }
 
-/** Reuse validated v2 indexes and rebuild from canonical two-stage `PdfAnalysis` on miss or version mismatch. */
+/** Reuse validated v4 indexes verified against canonical `PdfAnalysis`, and rebuild on miss, restore, or version mismatch. */
 export function createSag2Store() {
   const pending = new Map<string, PendingLoad>()
   const cache = new Map<string, CachedIndex>()
@@ -88,15 +89,18 @@ export function createSag2Store() {
       promise: (async () => {
         const doc = await window.db.document.get(paperId)
         controller.signal.throwIfAborted()
-        const expectedSourceHash = doc?.type === 'pdf' ? doc.sourceHash : undefined
+        const rawSourceHash = doc?.type === 'pdf' ? doc.sourceHash : undefined
+        const validManagedHash = typeof rawSourceHash === 'string' && /^[a-f0-9]{64}$/.test(rawSourceHash)
+          ? rawSourceHash
+          : undefined
 
-        if (!force) {
+        if (!force && validManagedHash) {
           const stored = await window.db.index.get(paperId)
           controller.signal.throwIfAborted()
           if (stored) {
             const cached = cache.get(paperId)
             if (cached?.raw === stored.indexJson && cached.pagesJson === stored.pagesJson
-              && (expectedSourceHash === undefined || cached.index.sourceHash === expectedSourceHash)) {
+              && cached.index.sourceHash === validManagedHash) {
               remember(paperId, cached)
               return { index: cached.index, pages: cached.pages }
             }
@@ -104,10 +108,23 @@ export function createSag2Store() {
             try {
               pages = JSON.parse(stored.pagesJson)
             } catch { /* Rebuild damaged records from the canonical analysis. */ }
-            const index = pages && parseSag2Index(stored.indexJson, pages, {
-              documentId: paperId,
-              ...(expectedSourceHash ? { sourceHash: expectedSourceHash } : {}),
-            })
+            let canonicalAnalysis: Awaited<ReturnType<typeof ensurePdfAnalysis>> | undefined
+            if (pages && window.db?.documentStructure?.get) {
+              const cachedAnalysis = await window.db.documentStructure.get(paperId)
+              controller.signal.throwIfAborted()
+              if (cachedAnalysis && isValidPdfAnalysis(cachedAnalysis, { documentId: paperId, sourceHash: validManagedHash })) {
+                canonicalAnalysis = cachedAnalysis
+              }
+            }
+            // Strictly require BOTH a valid managed sourceHash AND independent canonical PdfAnalysis
+            // before accepting any persisted production index (blocks empty-hash restored-backup bypasses).
+            const index = pages && canonicalAnalysis
+              ? parseSag2Index(stored.indexJson, pages, {
+                  documentId: paperId,
+                  sourceHash: validManagedHash,
+                  analysis: canonicalAnalysis,
+                })
+              : undefined
             if (index?.paperId === paperId && pages) {
               remember(paperId, { raw: stored.indexJson, pagesJson: stored.pagesJson, index, pages })
               return { index, pages }
@@ -119,7 +136,7 @@ export function createSag2Store() {
           documentId: paperId,
           force,
           signal: controller.signal,
-          ...(expectedSourceHash ? { sourceHash: expectedSourceHash } : {}),
+          ...(validManagedHash ? { sourceHash: validManagedHash } : {}),
         })
         controller.signal.throwIfAborted()
         const { index, pages } = buildSag2Document(analysis)

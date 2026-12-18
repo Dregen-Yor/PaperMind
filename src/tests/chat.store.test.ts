@@ -307,9 +307,14 @@ describe('useChatStore', () => {
       const body = JSON.parse(init.body as string)
       if (body.stream) return sse(['Answer'])
       const prompt: string = body.messages.at(-1).content
-      const content = prompt.startsWith('Prepare a retrieval plan')
-        ? '{"standaloneQuery":"How did the lasers perform?","lexicalVariants":["lasers","method","激光"]}'
-        : '{"selectedIds":["p1-0"],"sufficient":true,"bridgeTerms":[]}'
+      let content: string
+      if (prompt.startsWith('Prepare a retrieval plan')) {
+        content = '{"standaloneQuery":"How did the lasers perform?","lexicalVariants":["lasers","method","激光"]}'
+      } else {
+        const payload = JSON.parse(prompt.trim().split('\n').at(-1)!) as { candidates?: Array<{ id: string; text: string }> }
+        const target = payload.candidates?.find(c => c.text.includes('Lasers succeed.')) ?? payload.candidates?.[0]
+        content = JSON.stringify({ selectedIds: target ? [target.id] : [], sufficient: true, bridgeTerms: [] })
+      }
       return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) }
     })
     global.fetch = requests as unknown as typeof fetch
@@ -341,11 +346,22 @@ describe('useChatStore', () => {
         ? sse(['\n\nMethod [S4]', '[S900]. [fake](paper-source:other:1)'])
         : sse(['Result [S', '2].'], 'length')
       const prompt: string = body.messages.at(-1).content
-      const content = prompt.startsWith('Based on the following conversation')
-        ? 'How did the lasers perform?'
-        : prompt.startsWith('Expand the question')
-          ? '["lasers","method","激光"]'
-          : JSON.stringify({ selectedIds: continuing ? ['p0-0', 'p1-0'] : ['p1-0'], sufficient: true, bridgeTerms: [] })
+      let content: string
+      if (prompt.startsWith('Based on the following conversation')) {
+        content = 'How did the lasers perform?'
+      } else if (prompt.startsWith('Expand the question')) {
+        content = '["lasers","method","激光"]'
+      } else if (prompt.startsWith('Prepare a retrieval plan')) {
+        content = '{"standaloneQuery":"How did the lasers perform?","lexicalVariants":["lasers","method"]}'
+      } else {
+        const payload = JSON.parse(prompt.trim().split('\n').at(-1)!) as { candidates?: Array<{ id: string; text: string }> }
+        const methodUnit = payload.candidates?.find(c => c.text.includes('Our method uses lasers.'))
+        const resultUnit = payload.candidates?.find(c => c.text.includes('Lasers succeed.'))
+        const ids = continuing
+          ? [methodUnit?.id, resultUnit?.id].filter((id): id is string => Boolean(id))
+          : (resultUnit ? [resultUnit.id] : [])
+        content = JSON.stringify({ selectedIds: ids, sufficient: true, bridgeTerms: [] })
+      }
       return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) }
     })
     global.fetch = requests as unknown as typeof fetch

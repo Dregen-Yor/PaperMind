@@ -69,12 +69,15 @@ export function validateStructuredDocument(
   const seenTextBlockMemberIds = new Set<string>()
   const seenVisualBlockMemberIds = new Set<string>()
   const seenTextRunIds = new Set<string>()
+  let prevPage = -1
 
   for (const raw of structure.blocks) {
     if (!raw || typeof raw !== 'object') return false
     const block = raw as PdfContentBlock
     if (!isBoundedString(block.id, 128, false) || blocksById.has(block.id)) return false
     if (!Number.isInteger(block.page) || block.page < 0 || block.page >= pageCount) return false
+    if (block.page < prevPage) return false
+    prevPage = block.page
     if (!validEvidenceRegion(block.box)) return false
     if (!BLOCK_KINDS.has(block.kind)) return false
     if (!isBoundedString(block.text, MAX_STRING_LENGTH, true)) return false

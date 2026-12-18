@@ -24,9 +24,14 @@ async function respond(url: string, init: RequestInit) {
     )
   }
   const prompt: string = body.messages.at(-1).content
-  const text = prompt.startsWith('Prepare a retrieval plan')
-    ? '{"standaloneQuery":"lasers","lexicalVariants":["lasers","method"]}'
-    : '{"selectedIds":["p1-0"],"sufficient":true,"bridgeTerms":[]}'
+  let text: string
+  if (prompt.startsWith('Prepare a retrieval plan')) {
+    text = '{"standaloneQuery":"lasers","lexicalVariants":["lasers","method"]}'
+  } else {
+    const payload = JSON.parse(prompt.trim().split('\n').at(-1)!) as { candidates?: Array<{ id: string; text: string }> }
+    const target = payload.candidates?.find(c => c.text.includes('Lasers succeed.')) ?? payload.candidates?.[0]
+    text = JSON.stringify({ selectedIds: target ? [target.id] : [], sufficient: true, bridgeTerms: [] })
+  }
   return Response.json(openai ? { choices: [{ message: { content: text } }] } : { content: [{ text }] })
 }
 

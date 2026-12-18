@@ -6,12 +6,24 @@ export interface ContextTokenizer {
   tokenize(text: string): string[]
 }
 
+export interface ContextSpan {
+  start: number
+  end: number
+  box: PdfBox
+  /** Optional 0-based page for spans inside a multi-page merged logical unit. */
+  page?: number
+}
+
 export interface ContextPiece {
   page: number
   text: string
+  /** Optional logical structure label (e.g. section heading path or object label) rendered in place of page headers. */
+  label?: string
+  /** Optional logical unit kind (`paragraph` | `figure` | `table` | `formula`) for kind-aware sentence citation eligibility. */
+  kind?: 'paragraph' | 'figure' | 'table' | 'formula'
   region?: PdfBox
-  /** Block spans with UTF-16 offsets relative to `text`, used for sentence-level region lookup. */
-  spans?: Array<{ start: number; end: number; box: PdfBox }>
+  /** Block spans with UTF-16 offsets relative to `text`, used for sentence-level page & region lookup. */
+  spans?: ContextSpan[]
 }
 
 export interface ContextGroup {

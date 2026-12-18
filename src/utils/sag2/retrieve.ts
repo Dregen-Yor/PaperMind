@@ -1,12 +1,12 @@
 import { buildBm25Scorer } from '../bm25'
-import { CONTEXT_GROUP_SEPARATOR } from '../contextTrace'
+import { CONTEXT_GROUP_SEPARATOR, type ContextSpan } from '../contextTrace'
 import { lexicalTokenize } from '../lexicalTokenizer'
 import type { LLMFn } from '../llm'
 import type { RetrievalResult } from '../pageIndex'
 import { createChatHierarchicalDecision } from './chatDecision'
-import { splitEvidenceSentences } from './citations'
+import { splitEvidenceSentences, splitEvidenceSentencesWithOffsets } from './citations'
 import type { DecisionBlockCandidate, HierarchicalDecision } from './decision'
-import type { CandidateChannel, CandidateOrigin, Sag2Diagnostics } from './diagnostics'
+import type { CandidateChannel, CandidateOrigin, Sag2Diagnostics, ScopeTargetCoverage } from './diagnostics'
 import {
   expandStructuralContext, extractCrossSectionTargets, lookupObjectCandidateUnits,
 } from './graph'
@@ -14,9 +14,10 @@ import { matchSectionReferences } from './hierarchy'
 import type { Sag2HierarchyData, Sag2Index, Sag2Passage } from './index'
 import { sag2Tokenize } from './lexical'
 import { buildDocumentLexicalIndex, type DocumentLexicalIndex } from './lexicalIndex'
-import type { EvidenceCandidate } from './packing'
+import { evidenceToContextPiece, type EvidenceCandidate } from './packing'
 import { buildQueryPlan, hasCrossScriptGap, type QueryPlan } from './queryPlan'
 import { scopeCandidates } from './questionScope'
+import { expandSectionSubtree, formatScopeSectionKey } from './sectionRefs'
 import type { SystemOneDecision } from './systemOneDecision'
 import type { RetrievalUnit } from './units'
 
@@ -176,28 +177,40 @@ function toDecisionBlock(unit: RetrievalUnit): DecisionBlockCandidate {
   return {
     id: unit.id,
     ...(unit.heading ? { heading: unit.heading } : {}),
-    page: unit.page,
     kind: unit.kind,
+    ...(unit.label ? { label: unit.label } : {}),
     text: unit.text,
   }
 }
 
-function unitSpansRelative(unit: RetrievalUnit): Array<{ start: number; end: number; box: NonNullable<RetrievalUnit['box']> }> {
-  if (unit.spans.length === 1) {
-    return [{ start: 0, end: unit.text.length, box: unit.spans[0].box }]
+function unitContextSpans(unit: RetrievalUnit): ContextSpan[] {
+  return unit.sourceSpans.map(sp => ({
+    start: sp.textStart,
+    end: sp.textEnd,
+    box: sp.box,
+    page: sp.page,
+  }))
+}
+
+function unitPrimaryPage(unit: RetrievalUnit): number {
+  return unit.sourceSpans[0]?.page ?? 0
+}
+
+function unitEndPage(unit: RetrievalUnit): number {
+  let maxPage = unitPrimaryPage(unit)
+  for (const sp of unit.sourceSpans) {
+    if (sp.page > maxPage) maxPage = sp.page
   }
-  const out: Array<{ start: number; end: number; box: NonNullable<RetrievalUnit['box']> }> = []
-  let offset = 0
-  for (const span of unit.spans) {
-    const len = span.end - span.start
-    out.push({ start: offset, end: offset + len, box: span.box })
-    offset += len + 2 // '\n\n' separator in buildRetrievalUnits
-  }
-  return out
+  return maxPage
+}
+
+function unitSingleRegion(unit: RetrievalUnit) {
+  return unit.sourceSpans.length === 1 ? unit.sourceSpans[0].box : undefined
 }
 
 const SECTION_TOP_K = 4
 const HOP1_CANDIDATE_LIMIT = 18
+const EXPLICIT_DECISION_CANDIDATE_LIMIT = 24
 const GLOBAL_BYPASS_SLOTS = 4
 const HOP2_CANDIDATE_LIMIT = 12
 const SMALL_DOC_UNIT_THRESHOLD = 16
@@ -275,21 +288,98 @@ async function retrieveHierarchical(
 
   const unitById = new Map(hierarchy.units.map(u => [u.id, u]))
   const unitIndexById = new Map(hierarchy.units.map((u, idx) => [u.id, idx]))
+  const sectionById = new Map(hierarchy.sections.map(s => [s.id, s]))
   const reviewedUnitIds = new Set<string>()
   const visitedSectionIds = new Set<string>()
 
-  // Step 1: Conditional section routing (hierarchy as accelerator, never a hard gate).
-  const explicitSectionIds = matchSectionReferences(hierarchy.sections, plan.sectionReferences)
+  // Step 1: Dedicated per-target explicit structural scope resolution (sections + objects) OR coarse section routing.
+  interface ExplicitTargetSpec {
+    target: string
+    kind: 'section' | 'object'
+    unitIds: string[]
+    resolved: boolean
+  }
+
+  const explicitTargets: ExplicitTargetSpec[] = []
+  const explicitRootIds: string[] = []
+  const explicitScopeIdSet = new Set<string>()
+  const citableCache = new Map<string, boolean>()
+  const isUnitCitable = (uid: string): boolean => {
+    const cached = citableCache.get(uid)
+    if (cached !== undefined) return cached
+    const u = unitById.get(uid)
+    const ok = u ? splitEvidenceSentencesWithOffsets(u.text, u.kind).length > 0 : false
+    citableCache.set(uid, ok)
+    return ok
+  }
+
+  for (const ref of plan.sectionReferences) {
+    const roots = matchSectionReferences(hierarchy.sections, [ref])
+    const subtreeIds = expandSectionSubtree(hierarchy.sections, roots)
+    const subtreeSet = new Set(subtreeIds)
+    for (const r of roots) if (!explicitRootIds.includes(r)) explicitRootIds.push(r)
+    for (const sid of subtreeIds) explicitScopeIdSet.add(sid)
+
+    const bodyUnits = hierarchy.units
+      .filter(u => u.kind === 'paragraph' && subtreeSet.has(u.sectionId))
+    const bodyIds = bodyUnits.map(u => u.id)
+    // Distinguish citable genuine body paragraphs from retained unconfirmed headings and uncitable
+    // extraction artifacts (`[1]`, `(5)`): if a section contains NO citable genuine body paragraphs,
+    // retain its eligible objects (including physically hosted ones) as mandatory section evidence.
+    const hasCitableBodyParagraphs = bodyUnits.some(
+      u => u.sourceSpans.some(sp => sp.kind === 'paragraph') && isUnitCitable(u.id),
+    )
+    const fallbackObjectIds = !hasCitableBodyParagraphs && subtreeIds.length > 0
+      ? hierarchy.units
+          .filter(u => u.kind !== 'paragraph'
+            && (subtreeSet.has(u.sectionId)
+              || (u.physicalSectionId !== undefined && subtreeSet.has(u.physicalSectionId))
+              || Boolean(u.referencedSectionIds?.some(s => subtreeSet.has(s)))))
+          .map(u => u.id)
+      : []
+    const unitIds = hasCitableBodyParagraphs
+      ? bodyIds
+      : (fallbackObjectIds.length > 0 ? fallbackObjectIds : bodyIds)
+    explicitTargets.push({
+      target: formatScopeSectionKey(ref),
+      kind: 'section',
+      unitIds,
+      resolved: subtreeIds.length > 0,
+    })
+  }
+
+  // Reserve explicitly user-requested objects (`Table 1`, `Figure 2`, `Eq. (1)`) independently of paragraph coverage.
+  for (const objKey of plan.objectReferences) {
+    const objIds = hierarchy.objectGraph.byLabelKey[objKey] ?? []
+    const canonicalUnitIds: string[] = []
+    for (const oid of objIds) {
+      for (const uid of hierarchy.objectGraph.byObjectId[oid]?.unitIds ?? []) {
+        if (!canonicalUnitIds.includes(uid)) canonicalUnitIds.push(uid)
+      }
+    }
+    explicitTargets.push({
+      target: `object:${objKey}`,
+      kind: 'object',
+      unitIds: canonicalUnitIds,
+      resolved: objIds.length > 0,
+    })
+  }
+
+  const explicitScopeIds = hierarchy.sections.filter(s => explicitScopeIdSet.has(s.id)).map(s => s.id)
+  const explicitScopeSet = explicitScopeIdSet
   const objectCandidateIds = lookupObjectCandidateUnits(hierarchy.objectGraph, plan.objectReferences, 8)
 
   const shouldUseSectionSelection = hierarchy.units.length > SMALL_DOC_UNIT_THRESHOLD
     && hierarchy.sectionCards.length > SECTION_TOP_K
     && hierarchy.overallConfidence !== 'low'
-    && explicitSectionIds.length === 0
+    && explicitScopeIds.length === 0
     && !(plan.intent === 'object' && objectCandidateIds.length >= 2)
 
-  let routedSectionIds: string[] = [...explicitSectionIds]
-  if (shouldUseSectionSelection) {
+  let routedSectionIds: string[] = [...explicitScopeIds]
+  for (const sid of explicitScopeIds) visitedSectionIds.add(sid)
+  if (explicitScopeIds.length > 0) {
+    sag2.selectedSectionIds = [...explicitScopeIds]
+  } else if (shouldUseSectionSelection) {
     sag2.sectionSelectionUsed = true
     sag2.logicalDecisions = (sag2.logicalDecisions ?? 0) + 1
     const secResult = await decisionBackend.selectSections({
@@ -316,33 +406,110 @@ async function retrieveHierarchical(
   }
 
   const hop1Ids: string[] = []
+  const hop1LimitInit = explicitTargets.length > 0 ? EXPLICIT_DECISION_CANDIDATE_LIMIT : HOP1_CANDIDATE_LIMIT
 
   // Channel A: Exact object & graph lookup (figures, tables, formulas).
   for (const [rank, uid] of objectCandidateIds.entries()) {
-    addCandidate(hop1Ids, uid, { channel: 'object', rank }, HOP1_CANDIDATE_LIMIT)
+    addCandidate(hop1Ids, uid, { channel: 'object', rank }, hop1LimitInit)
   }
 
-  // Channel B: Overview coverage when question asks for paper overview.
+  // Channel B: Page-free overview coverage when question asks for paper overview.
   if (plan.intent === 'overview') {
-    const opening = hierarchy.units.filter(u => u.page === 0).slice(0, 4)
-    const conclusion = hierarchy.sections
-      .filter(s => /\b(?:conclusions?|summary|discussion)\b|结论|总结/i.test(s.title))
-      .flatMap(s => hierarchy.units.filter(u => u.sectionId === s.id).slice(0, 2))
+    const openingSectionIds = new Set<string>()
+    if (hierarchy.sections[0]) openingSectionIds.add(hierarchy.sections[0].id)
+    for (const sec of hierarchy.sections) {
+      if (/\b(?:abstract|introduction)\b|摘要|引言|开篇/i.test(sec.title)) {
+        openingSectionIds.add(sec.id)
+      }
+    }
+    const opening = hierarchy.units
+      .filter(u => u.kind === 'paragraph' && openingSectionIds.has(u.sectionId))
+      .slice(0, 4)
+    const conclusionSectionIds = new Set(
+      hierarchy.sections
+        .filter(s => /\b(?:conclusions?|summary|discussion)\b|结论|总结/i.test(s.title))
+        .map(s => s.id),
+    )
+    const conclusion = hierarchy.units
+      .filter(u => u.kind === 'paragraph' && conclusionSectionIds.has(u.sectionId))
       .slice(0, 3)
     for (const [rank, u] of [...opening, ...conclusion].entries()) {
-      addCandidate(hop1Ids, u.id, { channel: 'overview', rank }, HOP1_CANDIDATE_LIMIT)
+      addCandidate(hop1Ids, u.id, { channel: 'overview', rank }, hop1LimitInit)
     }
   }
 
-  // Channel C: Section-scoped fine retrieval (or all units in small doc).
-  const sectionBudget = Math.max(8, HOP1_CANDIDATE_LIMIT - GLOBAL_BYPASS_SLOTS)
-  if (hierarchy.units.length <= SMALL_DOC_UNIT_THRESHOLD) {
+  // Channel C: Explicit structural targets (sections + objects) OR routed section-scoped retrieval.
+  const explicitBodyUnits = explicitScopeIds.length > 0
+    ? hierarchy.units.filter(u => u.kind === 'paragraph' && explicitScopeSet.has(u.sectionId))
+    : []
+  const explicitObjectUnits = explicitScopeIds.length > 0
+    ? hierarchy.units.filter(u =>
+        u.kind !== 'paragraph'
+        && (explicitScopeSet.has(u.sectionId) || Boolean(u.referencedSectionIds?.some(s => explicitScopeSet.has(s)))))
+    : []
+
+  // Build unified mandatory unit map preserving ALL explicit target memberships for every unit
+  // (e.g. a unit in `1.1` satisfies BOTH `section:1` and `section:1.1`).
+  const reservedScopeUnits: RetrievalUnit[] = []
+  const reservedTargetsByUnitId = new Map<string, string[]>()
+  for (const t of explicitTargets) {
+    for (const uid of t.unitIds) {
+      const u = unitById.get(uid)
+      if (!u) continue
+      const existing = reservedTargetsByUnitId.get(uid)
+      if (existing) {
+        if (!existing.includes(t.target)) existing.push(t.target)
+      } else {
+        reservedTargetsByUnitId.set(uid, [t.target])
+        reservedScopeUnits.push(u)
+      }
+    }
+  }
+  const reservedScopeIdSet = new Set(reservedTargetsByUnitId.keys())
+
+  const hop1Limit = explicitTargets.length > 0 ? EXPLICIT_DECISION_CANDIDATE_LIMIT : HOP1_CANDIDATE_LIMIT
+
+  if (explicitScopeIds.length > 0) {
+    if (reservedScopeUnits.length <= EXPLICIT_DECISION_CANDIDATE_LIMIT) {
+      for (const [rank, u] of reservedScopeUnits.entries()) {
+        addCandidate(hop1Ids, u.id, { channel: u.kind === 'paragraph' ? 'section' : 'object', rank }, hop1Limit)
+      }
+    } else {
+      const buckets = explicitTargets
+        .map(t => t.unitIds.map(id => unitById.get(id)).filter((u): u is RetrievalUnit => !!u))
+        .filter(list => list.length > 0)
+      const roundRobinCap = Math.floor(EXPLICIT_DECISION_CANDIDATE_LIMIT * 0.6)
+      let depth = 0
+      let rank = 0
+      while (hop1Ids.length < roundRobinCap) {
+        let progressed = false
+        for (const bucket of buckets) {
+          if (depth < bucket.length && hop1Ids.length < roundRobinCap) {
+            const u = bucket[depth]
+            addCandidate(hop1Ids, u.id, { channel: u.kind === 'paragraph' ? 'section' : 'object', rank: rank++ }, hop1Limit)
+            progressed = true
+          }
+        }
+        if (!progressed) break
+        depth++
+      }
+      const scopedHits = lexical.search(searchQueries, { sectionIds: explicitScopeSet, limit: EXPLICIT_DECISION_CANDIDATE_LIMIT })
+      for (const hit of scopedHits) {
+        addCandidate(hop1Ids, hit.unitId, { channel: 'section', rank: rank++ }, hop1Limit)
+      }
+    }
+    for (const [rank, u] of explicitObjectUnits.entries()) {
+      addCandidate(hop1Ids, u.id, { channel: 'object', rank }, hop1Limit)
+    }
+  } else if (hierarchy.units.length <= SMALL_DOC_UNIT_THRESHOLD) {
     for (const [rank, u] of hierarchy.units.entries()) {
-      addCandidate(hop1Ids, u.id, { channel: 'section', rank }, HOP1_CANDIDATE_LIMIT)
+      addCandidate(hop1Ids, u.id, { channel: 'section', rank }, hop1Limit)
     }
   } else if (routedSectionIds.length > 0) {
+    const sectionBudget = Math.max(8, HOP1_CANDIDATE_LIMIT - GLOBAL_BYPASS_SLOTS)
     const sectionSet = new Set(routedSectionIds)
-    const sectionUnits = hierarchy.units.filter(u => sectionSet.has(u.sectionId))
+    const sectionUnits = hierarchy.units.filter(u =>
+      sectionSet.has(u.sectionId) || Boolean(u.referencedSectionIds?.some(s => sectionSet.has(s))))
     if (sectionUnits.length <= sectionBudget) {
       for (const [rank, u] of sectionUnits.entries()) {
         addCandidate(hop1Ids, u.id, { channel: 'section', rank }, sectionBudget)
@@ -352,10 +519,10 @@ async function retrieveHierarchical(
       for (const [rank, hit] of localHits.entries()) {
         addCandidate(hop1Ids, hit.unitId, { channel: 'section', rank }, sectionBudget)
       }
-      // If lexical hits inside selected sections are sparse (e.g. conceptual question), include lead units of routed sections.
       if (localHits.length < 4) {
         for (const sid of routedSectionIds) {
-          for (const [rank, u] of hierarchy.units.filter(u => u.sectionId === sid).slice(0, 3).entries()) {
+          const leads = hierarchy.units.filter(u => u.kind === 'paragraph' && u.sectionId === sid).slice(0, 3)
+          for (const [rank, u] of leads.entries()) {
             addCandidate(hop1Ids, u.id, { channel: 'section', rank }, sectionBudget)
           }
         }
@@ -364,12 +531,17 @@ async function retrieveHierarchical(
   }
 
   // Channel D: Independent global lexical bypass (protects against misleading/vague headings).
-  const globalHits = lexical.search(searchQueries, { limit: HOP1_CANDIDATE_LIMIT })
+  // When an explicit section scope is active, keep external bypass bounded to a small supplemental
+  // slice AFTER scoped body + objects so external distractors never crowd out mandatory scoped evidence.
+  const bypassLimit = explicitScopeIds.length > 0
+    ? Math.min(hop1Limit, hop1Ids.length + GLOBAL_BYPASS_SLOTS)
+    : hop1Limit
+  const globalHits = lexical.search(searchQueries, { limit: bypassLimit })
   for (const [rank, hit] of globalHits.entries()) {
-    addCandidate(hop1Ids, hit.unitId, { channel: 'global-lexical', rank }, HOP1_CANDIDATE_LIMIT)
+    addCandidate(hop1Ids, hit.unitId, { channel: 'global-lexical', rank }, bypassLimit)
   }
 
-  // Fallback if still zero hits and no LLM expansion was run yet: run bilingual expansion once (shared across papers).
+  // Fallback if still zero hits and no LLM expansion was run yet: run bilingual expansion once.
   if (!hop1Ids.length && !plan.usedLlm) {
     sag2.expansionReason = 'no-hits'
     const variants = fallbackExpand
@@ -383,15 +555,30 @@ async function retrieveHierarchical(
         })).lexicalVariants
     if (variants.length) {
       sag2.expandedTerms = variants
-      const retryHits = lexical.search([plan.standaloneQuery, ...variants], { limit: HOP1_CANDIDATE_LIMIT })
+      const retryHits = lexical.search([plan.standaloneQuery, ...variants], { limit: hop1Limit })
       for (const [rank, hit] of retryHits.entries()) {
-        addCandidate(hop1Ids, hit.unitId, { channel: 'global-lexical', rank }, HOP1_CANDIDATE_LIMIT)
+        addCandidate(hop1Ids, hit.unitId, { channel: 'global-lexical', rank }, hop1Limit)
       }
     }
   }
 
-  const selectedUnits: Array<{ unit: RetrievalUnit; score: number; expanded: boolean; origins: CandidateOrigin[] }> = []
+  const selectedUnits: Array<{
+    unit: RetrievalUnit
+    score: number
+    requiredScope: boolean
+    expanded: boolean
+    origins: CandidateOrigin[]
+  }> = []
   const selectedIds = new Set<string>()
+
+  // Authoritative query sent to decision backends: annotate explicit scope headings when resolved.
+  const explicitHeadingSummary = explicitRootIds
+    .map(id => sectionById.get(id)?.title)
+    .filter((t): t is string => Boolean(t))
+    .join('; ')
+  const decisionQuery = explicitHeadingSummary && !plan.standaloneQuery.includes(explicitHeadingSummary)
+    ? `${plan.standaloneQuery} [Target section: ${explicitHeadingSummary}]`
+    : plan.standaloneQuery
 
   const runSelectionHop = async (candidateIds: string[], hop: number, quota: number) => {
     const candidates = candidateIds
@@ -402,7 +589,7 @@ async function retrieveHierarchical(
     sag2.hops++
     sag2.logicalDecisions = (sag2.logicalDecisions ?? 0) + 1
     const result = await decisionBackend.selectBlocks({
-      query: plan.standaloneQuery,
+      query: decisionQuery,
       candidates: candidates.map(toDecisionBlock),
       selectedSoFar: selectedUnits.map(item => toDecisionBlock(item.unit)),
       limit: quota,
@@ -421,6 +608,7 @@ async function retrieveHierarchical(
       selectedUnits.push({
         unit,
         score: item.score ?? Math.max(0.5, 1 - item.rank * 0.05),
+        requiredScope: reservedScopeIdSet.has(unit.id),
         expanded: false,
         origins,
       })
@@ -428,14 +616,53 @@ async function retrieveHierarchical(
     return result
   }
 
-  const hop1Quota = maxHops > 1 ? Math.min(Math.max(4, Math.ceil(maxPassages * 0.65)), maxPassages) : maxPassages
+  const effectiveMaxPassages = reservedScopeUnits.length > 0
+    ? Math.max(maxPassages, reservedScopeUnits.length + Math.min(4, explicitObjectUnits.length))
+    : maxPassages
+  const hop1Quota = maxHops > 1
+    ? (reservedScopeUnits.length > 0
+        ? Math.min(effectiveMaxPassages, Math.max(Math.ceil(effectiveMaxPassages * 0.8), reservedScopeUnits.length))
+        : Math.min(Math.max(4, Math.ceil(effectiveMaxPassages * 0.65)), effectiveMaxPassages))
+    : effectiveMaxPassages
+
   const hop1Result = await runSelectionHop(hop1Ids, 1, hop1Quota)
+
+  // Unconditional explicit-target coverage obligation (both explicit sections AND explicit objects):
+  // Mandatory evidence stays completely outside ordinary `maxPassages` trimming.
+  if (reservedScopeUnits.length > 0) {
+    for (const reqUnit of reservedScopeUnits) {
+      if (selectedIds.has(reqUnit.id)) continue
+      selectedIds.add(reqUnit.id)
+      visitedSectionIds.add(reqUnit.sectionId)
+      const ch: CandidateChannel = reqUnit.kind === 'paragraph' ? 'section' : 'object'
+      recordChannel(ch)
+      selectedUnits.push({
+        unit: reqUnit,
+        score: 0.7,
+        requiredScope: true,
+        expanded: false,
+        origins: [{ channel: ch, rank: reqUnit.order }],
+      })
+    }
+    // Keep ALL mandatory units untouched; cap only excess optional non-scoped units to `maxPassages`.
+    // Use explicit loops instead of array spreads to avoid call-stack overflow on large scopes.
+    const required = selectedUnits.filter(s => s.requiredScope)
+    const optional = selectedUnits
+      .filter(s => !s.requiredScope)
+      .sort((a, b) => b.score - a.score || a.unit.order - b.unit.order)
+      .slice(0, maxPassages)
+    selectedUnits.length = 0
+    for (const item of required) selectedUnits.push(item)
+    for (const item of optional) selectedUnits.push(item)
+    selectedIds.clear()
+    for (const s of selectedUnits) selectedIds.add(s.unit.id)
+  }
 
   if (!selectedUnits.length) {
     sag2.stopReason = hop1Ids.length ? 'no-evidence' : 'no-candidates'
   } else {
-    // Step 2.5: Zero-cost bounded local structural expansion (respecting maxPassages).
-    const expansionCap = Math.max(0, Math.min(3, maxPassages - selectedUnits.length))
+    // Step 2.5: Zero-cost bounded local structural expansion (respecting effectiveMaxPassages).
+    const expansionCap = Math.max(0, Math.min(3, effectiveMaxPassages - selectedUnits.length))
     const expanded = expandStructuralContext(
       selectedUnits.map(s => s.unit),
       unitById,
@@ -449,13 +676,14 @@ async function retrieveHierarchical(
       selectedUnits.push({
         unit: item.unit,
         score: 0.45,
+        requiredScope: false,
         expanded: true,
         origins: [item.origin],
       })
     }
 
     // Step 4: Targeted Hop 2 — only if actionable unreviewed & unselected candidates exist AND evidence is insufficient.
-    const remainingBudget = Math.max(0, maxPassages - selectedUnits.length)
+    const remainingBudget = Math.max(0, effectiveMaxPassages - selectedUnits.length)
     if (maxHops > 1 && remainingBudget > 0) {
       const hop2Excluded = new Set([...reviewedUnitIds, ...selectedIds])
       const addHop2 = (bucket: string[], unitId: string, origin: CandidateOrigin) => {
@@ -470,19 +698,31 @@ async function retrieveHierarchical(
 
       const hop2Ids: string[] = []
       const crossRefs = extractCrossSectionTargets(selectedUnits.map(s => s.unit))
-      const crossSectionIds = matchSectionReferences(hierarchy.sections, crossRefs)
-      for (const sid of crossSectionIds) {
+      const crossSectionIds = expandSectionSubtree(hierarchy.sections, matchSectionReferences(hierarchy.sections, crossRefs))
+      if (crossSectionIds.length > 0) {
+        const crossSectionSet = new Set(crossSectionIds)
         const secHits = lexical.search(searchQueries, {
-          sectionIds: new Set([sid]),
+          sectionIds: crossSectionSet,
           excludeUnitIds: hop2Excluded,
-          limit: 4,
+          limit: HOP2_CANDIDATE_LIMIT,
         })
+        const hitSections = new Set<string>()
         for (const [rank, hit] of secHits.entries()) {
           addHop2(hop2Ids, hit.unitId, { channel: 'cross-reference', rank })
+          const sid = unitById.get(hit.unitId)?.sectionId
+          if (sid) hitSections.add(sid)
         }
-        if (!secHits.length) {
-          for (const [rank, u] of hierarchy.units.filter(u => u.sectionId === sid && !hop2Excluded.has(u.id)).slice(0, 3).entries()) {
-            addHop2(hop2Ids, u.id, { channel: 'cross-reference', rank })
+        if (hop2Ids.length < HOP2_CANDIDATE_LIMIT) {
+          const leadCountBySection = new Map<string, number>()
+          for (const u of hierarchy.units) {
+            if (hop2Ids.length >= HOP2_CANDIDATE_LIMIT) break
+            if (u.kind !== 'paragraph' || !crossSectionSet.has(u.sectionId) || hitSections.has(u.sectionId) || hop2Excluded.has(u.id)) {
+              continue
+            }
+            const count = leadCountBySection.get(u.sectionId) ?? 0
+            if (count >= 3) continue
+            leadCountBySection.set(u.sectionId, count + 1)
+            addHop2(hop2Ids, u.id, { channel: 'cross-reference', rank: count })
           }
         }
       }
@@ -517,11 +757,11 @@ async function retrieveHierarchical(
         if (hop1Result?.provisionalSufficient === true && expanded.length === 0) {
           sufficient = true
         } else {
-          const citable = selectedUnits.filter(s => splitEvidenceSentences(s.unit.text).length > 0)
+          const citable = selectedUnits.filter(s => splitEvidenceSentencesWithOffsets(s.unit.text, s.unit.kind).length > 0)
           if (citable.length) {
             sag2.logicalDecisions = (sag2.logicalDecisions ?? 0) + 1
             const suffResult = await decisionBackend.checkSufficient({
-              query: plan.standaloneQuery,
+              query: decisionQuery,
               evidence: citable.map(s => toDecisionBlock(s.unit)),
             })
             if (isSystemOne) sag2.systemOneCalls += suffResult.transportCalls
@@ -552,45 +792,96 @@ async function retrieveHierarchical(
     }
   }
 
-  const ordered = [...selectedUnits].sort((a, b) => a.unit.page - b.unit.page || a.unit.start - b.unit.start)
-  const evidenceCandidates: EvidenceCandidate[] = ordered.map(item => ({
-    documentId: index.paperId,
-    unitId: item.unit.id,
-    page: item.unit.page,
-    start: item.unit.start,
-    end: item.unit.end,
-    text: item.unit.text,
-    ...(item.unit.heading ? { heading: item.unit.heading } : {}),
-    ...(item.unit.box ? { region: item.unit.box } : {}),
-    spans: unitSpansRelative(item.unit),
-    score: item.score,
-    expanded: item.expanded,
-    origins: item.origins,
-  }))
+  // Record per-target explicit coverage diagnostics (separating structural existence from citable evidence availability).
+  if (explicitTargets.length > 0) {
+    const targets: ScopeTargetCoverage[] = explicitTargets.map(t => {
+      const hasCitable = t.unitIds.some(isUnitCitable)
+      const includedUnitIds = t.unitIds.filter(id => selectedIds.has(id) && isUnitCitable(id))
+      const includedSet = new Set(includedUnitIds)
+      const omittedUnitIds = t.unitIds.filter(id => !includedSet.has(id))
+      const emptyReason = !t.resolved
+        ? undefined
+        : t.unitIds.length === 0
+          ? 'empty-section' as const
+          : !hasCitable
+            ? 'uncitable-evidence' as const
+            : undefined
+      return {
+        target: t.target,
+        kind: t.kind,
+        requiredUnitIds: t.unitIds,
+        includedUnitIds,
+        omittedUnitIds,
+        clippedUnitIds: [],
+        resolved: t.resolved,
+        ...(emptyReason ? { emptyReason } : {}),
+        complete: t.resolved && t.unitIds.length > 0 && omittedUnitIds.length === 0,
+      }
+    })
+    const requiredUnitIds = reservedScopeUnits.map(u => u.id)
+    const includedUnitIds = requiredUnitIds.filter(id => selectedIds.has(id) && isUnitCitable(id))
+    const includedSet = new Set(includedUnitIds)
+    const omittedUnitIds = requiredUnitIds.filter(id => !includedSet.has(id))
+    sag2.scopeCoverage = {
+      requiredUnitIds,
+      includedUnitIds,
+      omittedUnitIds,
+      targets,
+      complete: targets.every(t => t.complete),
+    }
+  }
 
-  const selected = ordered.map(({ unit }) => ({
-    nodeId: unit.id,
-    title: unit.heading ?? `第 ${unit.page + 1} 页`,
-    startPage: unit.page,
-    endPage: unit.page,
-    summary: '',
-    nodes: [],
-  }))
+  // Restore canonical logical document order (independent of physical page boundaries).
+  const ordered = [...selectedUnits].sort((a, b) => a.unit.order - b.unit.order)
+  const evidenceCandidates: EvidenceCandidate[] = ordered.map(item => {
+    const page = unitPrimaryPage(item.unit)
+    const region = unitSingleRegion(item.unit)
+    const scopeTargets = reservedTargetsByUnitId.get(item.unit.id)
+    return {
+      documentId: index.paperId,
+      unitId: item.unit.id,
+      order: item.unit.order,
+      page,
+      text: item.unit.text,
+      ...(item.unit.heading ? { heading: item.unit.heading } : {}),
+      ...(item.unit.label ? { label: item.unit.label } : {}),
+      kind: item.unit.kind,
+      ...(region ? { region } : {}),
+      spans: unitContextSpans(item.unit),
+      score: item.score,
+      ...(item.requiredScope ? { requiredScope: true } : {}),
+      ...(scopeTargets?.length ? { scopeTargets, scopeTarget: scopeTargets[0] } : {}),
+      expanded: item.expanded,
+      origins: item.origins,
+    }
+  })
+
+  const selected = ordered.map(({ unit }) => {
+    const startPage = unitPrimaryPage(unit)
+    const endPage = unitEndPage(unit)
+    return {
+      nodeId: unit.id,
+      title: unit.heading ?? unit.label ?? `第 ${startPage + 1} 页`,
+      startPage,
+      endPage,
+      summary: '',
+      nodes: [],
+    }
+  })
 
   return {
     context: ordered.map(({ unit }) => unit.text).join(CONTEXT_GROUP_SEPARATOR),
-    contextGroups: ordered.map(({ unit }) => ({
-      pieces: [{
-        page: unit.page,
-        text: unit.text,
-        ...(unit.box ? { region: unit.box } : {}),
-        spans: unitSpansRelative(unit),
-      }],
+    contextGroups: evidenceCandidates.map(candidate => ({
+      pieces: [evidenceToContextPiece(candidate)],
     })),
-    sources: ordered.map(({ unit }) => [
-      unit.heading,
-      `第 ${unit.page + 1} 页`,
-    ].filter(Boolean).join(' · ')),
+    sources: ordered.map(({ unit }) => {
+      const page = unitPrimaryPage(unit)
+      return [
+        unit.heading,
+        unit.label,
+        `第 ${page + 1} 页`,
+      ].filter(Boolean).join(' · ')
+    }),
     selected,
     scores: [],
     degraded: selected.length === 0,
