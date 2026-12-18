@@ -4,7 +4,7 @@ import {
   escapeReservedCitationMarkers, formatPaperHeader, formatPieceHeader,
   splitEvidenceSentencesWithOffsets, type EvidenceSentence,
 } from './citations'
-import type { CandidateOrigin } from './diagnostics'
+import type { CandidateOrigin, ScopeCoverage, ScopeTargetCoverage } from './diagnostics'
 import type { RetrievalUnitKind } from './units'
 
 export interface EvidenceCandidate {
@@ -691,4 +691,34 @@ export function packEvidenceAcrossPapers(
   })
 
   return { packed, truncated: totalChosen < totalEligible || anyClipped }
+}
+
+
+/** Only retained citable units compete for the budget. Search and audit exclusions
+ * remain separate from clipping and omissions in the final answer context. */
+export function reconcilePackedCoverage(coverage: ScopeCoverage, paper: PackedPaperEvidence): ScopeCoverage {
+  const kept = new Set(paper.items.map(item => item.unitId))
+  const eligible = new Set(paper.eligibleUnitIds)
+  const clipped = new Set(paper.clippedUnitIds)
+  const includedUnitIds = coverage.requiredUnitIds.filter(id => kept.has(id))
+  const omittedUnitIds = coverage.requiredUnitIds.filter(id => !kept.has(id))
+  const targets = coverage.targets?.map<ScopeTargetCoverage>(target => {
+    const included = target.requiredUnitIds.filter(id => kept.has(id))
+    const omitted = target.requiredUnitIds.filter(id => !kept.has(id))
+    const clippedUnitIds = target.requiredUnitIds.filter(id => clipped.has(id))
+    const budgetOmittedUnitIds = omitted.filter(id => eligible.has(id))
+    const result = {
+      ...target, includedUnitIds: included, omittedUnitIds: omitted, clippedUnitIds, budgetOmittedUnitIds,
+      complete: target.resolved && included.length > 0 && !omitted.length && !clippedUnitIds.length,
+    }
+    if (target.resolved && !included.length && omitted.length) {
+      result.emptyReason = budgetOmittedUnitIds.length ? 'budget-exceeded' : 'uncitable-evidence'
+    }
+    return result
+  })
+  return {
+    ...coverage, includedUnitIds, omittedUnitIds, targets,
+    complete: targets ? targets.every(target => target.complete)
+      : !!includedUnitIds.length && !omittedUnitIds.length && !includedUnitIds.some(id => clipped.has(id)),
+  }
 }

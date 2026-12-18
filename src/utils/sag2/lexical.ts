@@ -19,8 +19,15 @@ const STOP_WORDS = new Set([
 
 let segmenter: Intl.Segmenter | undefined
 
+/** Preserve the subscript boundary before Unicode compatibility normalization. */
+export function normalizeSubscripts(text: string): string {
+  return text.replace(/_\{([\w\p{Script=Greek}]+)\}/gu, '_$1')
+    .replace(/[₀-₉ₐ-ₜᵢⱼᵣᵤᵥᵦ-ᵪ]+/gu, suffix => '_' + suffix.normalize('NFKC'))
+}
+
 function repairHyphenation(text: string): string {
-  return text.replace(/([A-Za-z]{2,})-\r?\n([a-z]{2,})/g, '$1$2')
+  // Inspect a fixed window around each line break, even on unbroken OCR text.
+  return text.replace(/(?<=[A-Za-z]{2})-\r?\n(?=[a-z]{2})/g, '')
 }
 
 function lightStem(word: string): string {

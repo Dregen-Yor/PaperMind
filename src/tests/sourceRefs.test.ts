@@ -1,3 +1,4 @@
+import { auditByText, mockChatAudit } from './fixtures/sag2Decision'
 vi.mock('../utils/pdfAnalysisExtractor', () => ({
   extractPdfAnalysis: vi.fn(async source => (await import('./fixtures/pdfAnalysis')).analysisFromExtractedPdf(source, (await import('./fixtures/ek5')).ek5Doc)),
 }))
@@ -52,9 +53,7 @@ describe('来源芯片与跳转一致性（#1）', () => {
       if (prompt.startsWith('Prepare a retrieval plan')) {
         return llm('{"standaloneQuery":"问题","lexicalVariants":["lasers","results"]}')
       }
-      const payload = JSON.parse(prompt.trim().split('\n').at(-1)!) as { candidates?: Array<{ id: string; text: string }> }
-      const target = payload.candidates?.find(c => c.text.includes('Lasers succeed.')) ?? payload.candidates?.[0]
-      return llm(JSON.stringify({ selectedIds: target ? [target.id] : [], sufficient: true, bridgeTerms: [] }))
+      return llm(auditByText(prompt, text => text.includes('Lasers succeed.')))
     }) as any
     const store = useChatStore()
     await store.init()
@@ -108,7 +107,7 @@ describe('来源芯片与跳转一致性（#1）', () => {
       if (prompt.startsWith('Prepare a retrieval plan')) {
         return llm('{"standaloneQuery":"问题","lexicalVariants":["abstract","laser"]}')
       }
-      return llm(JSON.stringify({ selectedIds: unitIds, sufficient: true, bridgeTerms: [] }))
+      return llm(mockChatAudit())
     }) as any
     const store = useChatStore()
     await store.init()

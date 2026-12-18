@@ -1,3 +1,4 @@
+import { auditByText } from './fixtures/sag2Decision'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useChatStore } from '../stores/chat'
@@ -29,13 +30,8 @@ function mockCompletion(answer: string | string[], selectMatch: string | string[
     } else if (prompt.startsWith('Prepare a retrieval plan')) {
       content = '{"standaloneQuery":"lasers","lexicalVariants":["lasers","method"]}'
     } else {
-      const payload = JSON.parse(prompt.trim().split('\n').at(-1)!) as { candidates?: Array<{ id: string; text: string }> }
-      const selectedIds = selectMatch === null
-        ? []
-        : Array.isArray(selectMatch)
-          ? selectMatch
-          : (payload.candidates?.filter(c => c.text.includes(selectMatch)).map(c => c.id) ?? [])
-      content = JSON.stringify({ selectedIds, sufficient: true, bridgeTerms: [] })
+      content = auditByText(prompt, text => selectMatch !== null
+        && [selectMatch].flat().some(match => text.includes(match)))
     }
     return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) }
   }) as unknown as typeof fetch

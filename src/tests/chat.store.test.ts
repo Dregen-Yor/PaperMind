@@ -1,3 +1,4 @@
+import { auditByText, mockJevAudit } from './fixtures/sag2Decision'
 vi.mock('../utils/pdfAnalysisExtractor', () => ({
   extractPdfAnalysis: vi.fn(async source => (await import('./fixtures/pdfAnalysis')).analysisFromExtractedPdf(source, (await import('./fixtures/ek5')).ek5Doc)),
 }))
@@ -222,8 +223,7 @@ describe('useChatStore', () => {
     const requests = vi.fn(async (url: string, init: RequestInit) => {
       if (!url.endsWith('/systemone')) return sse(['Answer'])
       const { questions } = JSON.parse(init.body as string)
-      const answers = Object.fromEntries(Object.keys(questions).map(key => [key, { type: 'noul', noul: 1 }]))
-      return new Response(JSON.stringify({ answers }))
+      return mockJevAudit(questions)
     })
     global.fetch = requests as unknown as typeof fetch
     const store = useChatStore()
@@ -264,8 +264,7 @@ describe('useChatStore', () => {
         return sse(['Answer'], 'length')
       }
       if (runs++ === 0) await store.setSag2DecisionConfig({ ...jevConfig, model: 'next-model' })
-      const answers = Object.fromEntries(Object.keys(body.questions).map(key => [key, { type: 'noul', noul: 1 }]))
-      return new Response(JSON.stringify({ answers }))
+      return mockJevAudit(body.questions)
     })
     global.fetch = requests as unknown as typeof fetch
     await store.sendMessage(conv.id, 'lasers')
@@ -311,9 +310,7 @@ describe('useChatStore', () => {
       if (prompt.startsWith('Prepare a retrieval plan')) {
         content = '{"standaloneQuery":"How did the lasers perform?","lexicalVariants":["lasers","method","激光"]}'
       } else {
-        const payload = JSON.parse(prompt.trim().split('\n').at(-1)!) as { candidates?: Array<{ id: string; text: string }> }
-        const target = payload.candidates?.find(c => c.text.includes('Lasers succeed.')) ?? payload.candidates?.[0]
-        content = JSON.stringify({ selectedIds: target ? [target.id] : [], sufficient: true, bridgeTerms: [] })
+        content = auditByText(prompt, text => text.includes('Lasers succeed.'))
       }
       return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) }
     })
@@ -354,13 +351,8 @@ describe('useChatStore', () => {
       } else if (prompt.startsWith('Prepare a retrieval plan')) {
         content = '{"standaloneQuery":"How did the lasers perform?","lexicalVariants":["lasers","method"]}'
       } else {
-        const payload = JSON.parse(prompt.trim().split('\n').at(-1)!) as { candidates?: Array<{ id: string; text: string }> }
-        const methodUnit = payload.candidates?.find(c => c.text.includes('Our method uses lasers.'))
-        const resultUnit = payload.candidates?.find(c => c.text.includes('Lasers succeed.'))
-        const ids = continuing
-          ? [methodUnit?.id, resultUnit?.id].filter((id): id is string => Boolean(id))
-          : (resultUnit ? [resultUnit.id] : [])
-        content = JSON.stringify({ selectedIds: ids, sufficient: true, bridgeTerms: [] })
+        content = auditByText(prompt, text =>
+          text.includes('Lasers succeed.') || (continuing && text.includes('Our method uses lasers.')))
       }
       return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) }
     })

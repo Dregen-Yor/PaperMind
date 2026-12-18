@@ -1,3 +1,4 @@
+import { mockChatAudit, mockJevAudit, mockSelection } from './fixtures/sag2Decision'
 import { describe, expect, it, vi } from 'vitest'
 import {
   PDF_EXTRACTION_VERSION, PDF_STRUCTURE_VERSION, SAG2_INDEX_VERSION, type PdfAnalysis,
@@ -202,15 +203,13 @@ describe('structure-native page-free sag2-v4', () => {
         })
       }
       seenDecisionPayloads.push(prompt)
-      const jsonStr = prompt.trim().split('\n').at(-1)!
-      const parsed = JSON.parse(jsonStr) as { candidates?: Array<{ id: string; heading?: string; page?: unknown }> }
-      // Decision payload must contain ZERO `page` fields!
-      for (const c of parsed.candidates ?? []) {
-        expect(c.page).toBeUndefined()
+      const { evidence } = JSON.parse(prompt.split('\n').at(-1)!)
+      expect(evidence).toHaveLength(6)
+      for (const unit of evidence) {
+        expect(unit).not.toHaveProperty('page')
+        expect(unit.heading).toContain('4.4')
       }
-      // Even if the selector only explicitly selects 2 of 4.4's paragraphs, explicit leaf scope protects all 5!
-      const ids = (parsed.candidates ?? []).filter(c => c.heading?.includes('4.4')).slice(0, 2).map(c => c.id)
-      return JSON.stringify({ selectedIds: ids, sufficient: true, bridgeTerms: [] })
+      return mockChatAudit()
     })
 
     const chatResult = await retrieveSag2(index, query, chatLlm)
@@ -268,19 +267,10 @@ describe('structure-native page-free sag2-v4', () => {
     const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body))
       jevPayloads.push(body)
-      const cands = body.state.candidates as Record<string, { heading?: string; page?: unknown }> | undefined
-      if (cands) {
-        for (const payload of Object.values(cands)) {
-          expect(payload.page).toBeUndefined()
-        }
-      }
-      const answers = Object.fromEntries(Object.keys(body.questions).map(key => {
-        if (key === 'sufficient') return [key, { type: 'noul', noul: 0.95 }]
-        const cand = cands?.[key]
-        const score = cand?.heading?.includes('4.4') ? 0.91 : 0.15
-        return [key, { type: 'noul', noul: score }]
-      }))
-      return new Response(JSON.stringify({ answers }))
+      expect(body.questions.audit.type).toBe('choice')
+      expect(Object.keys(body.state.evidence)).toHaveLength(6)
+      for (const unit of Object.values(body.state.evidence)) expect(unit).not.toHaveProperty('page')
+      return mockJevAudit(body.questions)
     }) as unknown as typeof fetch
 
     const jevDecision = createSystemOneHierarchicalDecision({
@@ -291,7 +281,8 @@ describe('structure-native page-free sag2-v4', () => {
     }, { fetchImpl })
 
     const jevResult = await retrieveSag2(index, query, chatLlm, { hierarchicalDecision: jevDecision })
-    expect(jevPayloads.length).toBeGreaterThan(0)
+    expect(jevPayloads).toHaveLength(1)
+    expect(seenDecisionPayloads).toHaveLength(1)
     for (const para of body44) {
       expect(jevResult.evidenceCandidates!.some(c => c.unitId === para.id)).toBe(true)
     }
@@ -454,26 +445,21 @@ describe('structure-native page-free sag2-v4', () => {
     }
     const { index } = buildSag2Document(analysis)
     const methodSec = index.hierarchy!.sections.find(s => s.title.includes('2 Method'))!
-    const formulaUnit = index.hierarchy!.units.find(u => u.kind === 'formula')!
-    const explainUnit = index.hierarchy!.units.find(u => u.text.includes('where lambda controls regularization strength.'))!
     const expUnit = index.hierarchy!.units.find(u => u.heading?.includes('3 Experiments'))!
-
-    let blockCalls = 0
+    let audits = 0
     const llm = vi.fn(async (prompt: string) => {
       if (prompt.startsWith('Select the paper sections')) {
-        return JSON.stringify({ selectedIds: [methodSec.id] })
+        if (audits) expect(prompt).toContain('ablation')
+        return mockSelection([audits ? expUnit.sectionId : methodSec.id])
       }
-      if (prompt.startsWith('Decide whether the retained evidence')) {
-        return JSON.stringify({ sufficient: false, bridgeTerms: ['ablation'] })
-      }
-      blockCalls++
-      if (blockCalls === 1) {
-        return JSON.stringify({ selectedIds: [formulaUnit.id, explainUnit.id], sufficient: false, bridgeTerms: [] })
-      }
-      return JSON.stringify({ selectedIds: [expUnit.id], sufficient: true, bridgeTerms: [] })
+      expect(prompt).toContain('Audit whether the evidence')
+      return ++audits === 1 ? mockChatAudit({}, false, ['ablation']) : mockChatAudit()
     })
 
-    const result = await retrieveSag2(index, 'How does the objective regularization work?', llm)
+    const result = await retrieveSag2(index, 'How does the objective regularization work?', llm, {
+      sag2Strategy: { k: 1, round1SelectionMode: 'decision' },
+    })
+    expect(audits).toBe(2)
     expect(result.sag2.sectionSelectionUsed).toBe(true)
     expect(result.sag2.hops).toBe(2)
     expect(result.context).toContain('L = L_cls + lambda * L_reg')
@@ -780,25 +766,25 @@ describe('structure-native page-free sag2-v4', () => {
     expect(parseSag2Index(JSON.stringify(tampered), pages)).toBeUndefined()
   })
 
-  it('P0-2: preserves explicit section coverage even when selector rejects all candidates or picks distractors, and scales to 19 short paragraphs under 4000 chars', async () => {
+  it('P0-2: audits a whole small leaf and limits a 19-paragraph section to eight units under 4000 chars', async () => {
     const colar = buildColarSection44Fixture()
     const { index: colarIndex, pages: colarPages } = buildSag2Document(colar)
     const query = '文章的4.4部分的强化学习相关内容讲了什么？'
 
-    // Selector rejects every candidate -> all 5 Section 4.4 body paragraphs MUST still be preserved!
-    const rejectingLlm = vi.fn(async (prompt: string) => {
+    // All five paragraphs and the linked table fit in one audit.
+    const leafAudit = vi.fn(async (prompt: string) => {
       if (prompt.startsWith('Prepare a retrieval plan')) {
         return JSON.stringify({ standaloneQuery: query, lexicalVariants: ['RL', 'MATH'] })
       }
-      return JSON.stringify({ selectedIds: [], sufficient: true, bridgeTerms: [] })
+      return mockChatAudit()
     })
-    const rejectedRes = await retrieveSag2(colarIndex, query, rejectingLlm)
-    expect(rejectedRes.sag2.scopeCoverage?.complete).toBe(true)
-    expect(rejectedRes.sag2.scopeCoverage?.includedUnitIds).toHaveLength(5)
-    expect(rejectedRes.evidenceCandidates!.filter(c => c.kind === 'paragraph' && c.heading?.includes('4.4'))).toHaveLength(5)
-    expect(rejectedRes.evidenceCandidates!.some(c => c.label === 'Table 2')).toBe(true)
+    const leafResult = await retrieveSag2(colarIndex, query, leafAudit)
+    expect(leafResult.sag2.scopeCoverage?.complete).toBe(true)
+    expect(leafResult.sag2.scopeCoverage?.includedUnitIds).toHaveLength(5)
+    expect(leafResult.evidenceCandidates!.filter(c => c.kind === 'paragraph' && c.heading?.includes('4.4'))).toHaveLength(5)
+    expect(leafResult.evidenceCandidates!.some(c => c.label === 'Table 2')).toBe(true)
 
-    // 19 short paragraphs in Section 4.4 under 4000-char desktop budget -> ALL 19 included via retrieveRagContext!
+    // The answer budget is large enough for all 19 paragraphs, but retrieval is bounded.
     const nineteen: PdfAnalysis = {
       documentId: 'paper-19',
       sourceHash: 'e'.repeat(64),
@@ -829,8 +815,7 @@ describe('structure-native page-free sag2-v4', () => {
       if (prompt.startsWith('Prepare a retrieval plan')) {
         return JSON.stringify({ standaloneQuery: 'Explain Section 4.4 results', lexicalVariants: ['results'] })
       }
-      const payload = JSON.parse(prompt.trim().split('\n').at(-1)!) as { candidates?: Array<{ id: string }> }
-      return JSON.stringify({ selectedIds: (payload.candidates ?? []).map(c => c.id), sufficient: true, bridgeTerms: [] })
+      return mockChatAudit()
     })
     const rag19 = await retrieveRagContext(
       [{ documentId: 'paper-19', paperLabel: 'P19', tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 1, summary: '', nodes: [] }, pages: pages19, sag2: idx19 }],
@@ -840,7 +825,11 @@ describe('structure-native page-free sag2-v4', () => {
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(rag19.retrievals[0].sag2?.scopeCoverage?.complete).toBe(true)
-    expect(rag19.retrievals[0].selected).toHaveLength(19)
+    expect(rag19.retrievals[0].selected).toHaveLength(8)
+    expect(rag19.retrievals[0].sag2).toMatchObject({ rounds: 1, stopReason: 'just-right', logicalDecisions: 1 })
+    expect(rag19.retrievals[0].sag2?.scopeCoverage?.targets?.[0]).toMatchObject({
+      searchableUnitCount: 19, budgetOmittedUnitIds: [], complete: true,
+    })
     expect(rag19.context.length).toBeLessThanOrEqual(4000)
 
     // P0-3: Conflicting planner rewrite (4.4 -> 3.3) MUST NOT hijack final answer context!
@@ -851,10 +840,7 @@ describe('structure-native page-free sag2-v4', () => {
           lexicalVariants: ['Section 3.3', 'GRPO', 'reinforcement learning'],
         })
       }
-      const payload = JSON.parse(prompt.trim().split('\n').at(-1)!) as { candidates?: Array<{ id: string; heading?: string }> }
-      // Simulate selector picking the 3.3 distractor if present
-      const distractor = (payload.candidates ?? []).find(c => c.heading?.includes('3.3'))
-      return JSON.stringify({ selectedIds: distractor ? [distractor.id] : [], sufficient: true, bridgeTerms: [] })
+      return mockChatAudit()
     })
     const ragColar = await retrieveRagContext(
       [{ documentId: colar.documentId, paperLabel: 'CoLaR', tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 9, summary: '', nodes: [] }, pages: colarPages, sag2: colarIndex }],
@@ -1196,9 +1182,7 @@ describe('structure-native page-free sag2-v4', () => {
           lexicalVariants: ['Section 3.3', 'Table 3', 'MATH'],
         })
       }
-      const payload = JSON.parse(prompt.trim().split('\n').at(-1)!) as { candidates?: Array<{ id: string; label?: string }> }
-      const t2 = (payload.candidates ?? []).find(c => c.label === 'Table 2')
-      return JSON.stringify({ selectedIds: t2 ? [t2.id] : [], sufficient: true, bridgeTerms: [] })
+      return mockChatAudit()
     })
     const rag = await retrieveRagContext(
       [{ documentId: colar.documentId, paperLabel: 'CoLaR', tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 9, summary: '', nodes: [] }, pages, sag2: index }],
@@ -1233,7 +1217,7 @@ describe('structure-native page-free sag2-v4', () => {
     expect(parseSag2Index(JSON.stringify(selfLoop), pages)).toBeUndefined()
   })
 
-  it('Pass 2 P1-2: includes all 60 feasible short explicit-section paragraphs under 4000-char budget', async () => {
+  it('Pass 2 P1-2: bounds a 60-paragraph explicit section under a 4000-char budget', async () => {
     const sixty: PdfAnalysis = {
       documentId: 'paper-60',
       sourceHash: '4'.repeat(64),
@@ -1260,15 +1244,19 @@ describe('structure-native page-free sag2-v4', () => {
       },
     }
     const { index, pages } = buildSag2Document(sixty)
-    const rejectAll = vi.fn(async () => JSON.stringify({ selectedIds: [], sufficient: true, bridgeTerms: [] }))
+    const auditAll = vi.fn(async () => mockChatAudit())
     const rag = await retrieveRagContext(
       [{ documentId: 'paper-60', paperLabel: 'P60', tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 1, summary: '', nodes: [] }, pages, sag2: index }],
       'Summarize Section 4.4',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
-    expect(rag.retrievals[0].selected).toHaveLength(60)
+    expect(rag.retrievals[0].selected).toHaveLength(8)
+    expect(rag.retrievals[0].sag2).toMatchObject({ rounds: 1, stopReason: 'just-right', logicalDecisions: 1 })
+    expect(rag.retrievals[0].sag2?.scopeCoverage?.targets?.[0]).toMatchObject({
+      searchableUnitCount: 60, budgetOmittedUnitIds: [], complete: true,
+    })
     expect(rag.retrievals[0].sag2?.scopeCoverage?.complete).toBe(true)
     expect(rag.context.length).toBeLessThanOrEqual(4000)
   })
@@ -1397,7 +1385,7 @@ describe('structure-native page-free sag2-v4', () => {
     })).toEqual(index)
   })
 
-  it('Pass 3 P0-1: retains explicit object + explicit section targets outside maxPassages trimming and covers object-only sections', async () => {
+  it('Pass 3 P0-1: shares eight seats between the requested object and section and covers object-only sections', async () => {
     const analysis: PdfAnalysis = {
       documentId: 'paper-p3-p01',
       sourceHash: '6'.repeat(64),
@@ -1438,16 +1426,18 @@ describe('structure-native page-free sag2-v4', () => {
       },
     }
     const { index, pages } = buildSag2Document(analysis)
-    const rejectAll = vi.fn(async () => JSON.stringify({ selectedIds: [], sufficient: true, bridgeTerms: [] }))
+    const auditAll = vi.fn(async () => mockChatAudit())
 
-    // Even with maxPassages = 8, Compare Table 1 with Section 2 retains BOTH Table 1 AND all 8 Section 2 paragraphs!
+    // The requested table takes one seat in the eight-unit batch.
     const direct = await retrieveSag2(
       index,
       'Compare Table 1 with Section 2',
-      rejectAll,
-      { maxPassages: 8, hierarchicalDecision: createChatHierarchicalDecision(rejectAll) },
+      auditAll,
+      { sag2Strategy: { kPrime: 8 }, hierarchicalDecision: createChatHierarchicalDecision(auditAll) },
     )
-    expect(direct.selected).toHaveLength(9)
+    expect(direct.selected).toHaveLength(8)
+    expect(direct.sag2).toMatchObject({ rounds: 1, stopReason: 'just-right' })
+    expect(direct.sag2.scopeCoverage?.targets?.map(t => t.requiredUnitIds.length)).toEqual([7, 1])
     expect(direct.sag2.scopeCoverage?.complete).toBe(true)
     expect(direct.sag2.scopeCoverage?.targets?.map(t => t.target).sort()).toEqual(['object:table:1', 'section:2'])
 
@@ -1455,12 +1445,12 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: analysis.documentId, paperLabel: 'P3', tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 2, summary: '', nodes: [] }, pages, sag2: index }],
       'Compare Table 1 with Section 2',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 12_000 },
     )
     expect(combined.context).toContain('Table 1')
-    expect(combined.context).toContain('Section 2 analytical point 8')
-    expect(combined.retrievals[0].selected).toHaveLength(9)
+    expect(combined.context.match(/Section 2 analytical point/g)).toHaveLength(7)
+    expect(combined.retrievals[0].selected).toHaveLength(8)
     expect(combined.retrievals[0].sag2?.scopeCoverage?.complete).toBe(true)
     expect(combined.retrievals[0].sag2?.scopeCoverage?.targets?.map(t => t.target).sort()).toEqual(['object:table:1', 'section:2'])
 
@@ -1469,7 +1459,7 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: analysis.documentId, paperLabel: 'P3', tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 2, summary: '', nodes: [] }, pages, sag2: index }],
       'Explain Section 5',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(objOnly.context).toContain('Table 5')
@@ -1512,13 +1502,13 @@ describe('structure-native page-free sag2-v4', () => {
       },
     }
     const { index, pages } = buildSag2Document(analysis)
-    const rejectAll = vi.fn(async () => JSON.stringify({ selectedIds: [], sufficient: true, bridgeTerms: [] }))
+    const auditAll = vi.fn(async () => mockChatAudit())
 
     const rag = await retrieveRagContext(
       [{ documentId: analysis.documentId, paperLabel: 'P11', tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 1, summary: '', nodes: [] }, pages, sag2: index }],
       'Compare Sections 1 and 2',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(rag.context.length).toBeLessThanOrEqual(4000)
@@ -1534,7 +1524,7 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: analysis.documentId, paperLabel: 'P11', tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 1, summary: '', nodes: [] }, pages, sag2: index }],
       'Compare Sections 1 and 2',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 50 },
     )).rejects.toThrow('所指定章节或图表的内容超出了当前参考内容上限')
   })
@@ -1846,12 +1836,12 @@ describe('structure-native page-free sag2-v4', () => {
       },
     }
     const { index, pages } = buildSag2Document(analysis)
-    const rejectAll = vi.fn(async () => JSON.stringify({ selectedIds: [], sufficient: true, bridgeTerms: [] }))
+    const auditAll = vi.fn(async () => mockChatAudit())
     const rag = await retrieveRagContext(
       [{ documentId: analysis.documentId, paperLabel: 'P4', tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 0, summary: '', nodes: [] }, pages, sag2: index }],
       'Compare Tables 1 and 2',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(rag.context).toContain('Table 1: Main results.')
@@ -1861,7 +1851,7 @@ describe('structure-native page-free sag2-v4', () => {
   })
 
   it('Pass 4 P1-2, P1-3 & P1-4: overlapping targets preserve order-independent coverage, exact 3999/4000 allocation succeeds, and optional papers never starve mandatory targets', async () => {
-    const rejectAll = vi.fn(async () => JSON.stringify({ selectedIds: [], sufficient: true, bridgeTerms: [] }))
+    const auditAll = vi.fn(async () => mockChatAudit())
 
     // P1-2: Section 1 has two 1900-char paragraphs + Section 1.1 has one 1900-char paragraph under 4000 budget
     const block1900 = (tag: string) => `${tag} ${'a'.repeat(1899 - tag.length - 1)}.`
@@ -1890,14 +1880,14 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: overlapAnalysis.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 0, summary: '', nodes: [] }, pages: ov.pages, sag2: ov.index }],
       'Compare Sections 1 and 1.1',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     const ovRev = await retrieveRagContext(
       [{ documentId: overlapAnalysis.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 0, summary: '', nodes: [] }, pages: ov.pages, sag2: ov.index }],
       'Compare Sections 1.1 and 1',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(ovFwd.context).toBe(ovRev.context)
@@ -1931,7 +1921,7 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: exactAnalysis.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 0, summary: '', nodes: [] }, pages: ex.pages, sag2: ex.index }],
       'Sections 1 and 2',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(exRag.context.length).toBe(3999)
@@ -1976,8 +1966,7 @@ describe('structure-native page-free sag2-v4', () => {
     const builtA = buildSag2Document(paperA)
     const builtB = buildSag2Document(paperB)
     const acceptAll = vi.fn(async (prompt: string) => {
-      const payload = JSON.parse(prompt.trim().split('\n').at(-1)!) as { candidates?: Array<{ id: string }> }
-      return JSON.stringify({ selectedIds: payload.candidates?.map(c => c.id) ?? [], sufficient: true, bridgeTerms: [] })
+      return mockChatAudit()
     })
     const twoPaperRag = await retrieveRagContext(
       [
@@ -1995,7 +1984,7 @@ describe('structure-native page-free sag2-v4', () => {
   })
 
   it('Pass 4 P1-5, P1-6, P2-1, P2-2, P2-3, P2-4 & P2-7: unnumbered heading ancestry, quoted short/numeric/3600-char sentences, bare appendices, strict list grammar, numeric appendix isolation, and accepted-rewrite variant filtering', async () => {
-    const rejectAll = vi.fn(async () => JSON.stringify({ selectedIds: [], sufficient: true, bridgeTerms: [] }))
+    const auditAll = vi.fn(async () => mockChatAudit())
 
     // P1-5: 4 Experiments -> Experimental Setup -> 4.1 Results (no outline) keeps 4.1 attached to 4
     const p15Analysis: PdfAnalysis = {
@@ -2027,7 +2016,7 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: p15Analysis.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 0, summary: '', nodes: [] }, pages: builtP15.pages, sag2: builtP15.index }],
       'Explain Section 4',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(p15Rag.context).toContain('Outperformed baseline.')
@@ -2079,7 +2068,7 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: appAnalysis.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 0, summary: '', nodes: [] }, pages: builtApp.pages, sag2: builtApp.index }],
       'Compare Appendices A and B',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(appRag.context).toContain('Supporting lemma text.')
@@ -2118,7 +2107,7 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: numAppAnalysis.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 0, summary: '', nodes: [] }, pages: builtNumApp.pages, sag2: builtNumApp.index }],
       '请解释附录1',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(numAppRag.context).toContain('这是附录一的补充细节说明。')
@@ -2152,7 +2141,7 @@ describe('structure-native page-free sag2-v4', () => {
   })
 
   it('Pass 4 P2-5, P2-6 & P2-9: reconciles unbounded eligibility, separates empty-section diagnostics, and rejects coordinated analysis-free tampering', async () => {
-    const rejectAll = vi.fn(async () => JSON.stringify({ selectedIds: [], sufficient: true, bridgeTerms: [] }))
+    const auditAll = vi.fn(async () => mockChatAudit())
 
     // P2-5: unbounded retrieval (no maxContextChars) reconciles uncitable target as incomplete with emptyReason='uncitable-evidence'
     const uncitableDoc: PdfAnalysis = {
@@ -2179,7 +2168,7 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: uncitableDoc.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 0, summary: '', nodes: [] }, pages: builtUnc.pages, sag2: builtUnc.index }],
       'Sections 1 and 2',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2' },
     )
     expect(uncRag.retrievals[0].sag2?.scopeCoverage?.complete).toBe(false)
@@ -2212,7 +2201,7 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: emptySecDoc.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 0, summary: '', nodes: [] }, pages: builtEmpty.pages, sag2: builtEmpty.index }],
       'Sections 1 and 2',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(emptyRag.context).toContain('The experiment succeeded.')
@@ -2262,7 +2251,7 @@ describe('structure-native page-free sag2-v4', () => {
   })
 
   it('Pass 5 P1-1..P1-6: eliminates Chinese section-list ReDoS, supports uppercase object suffixes, stops after completed conjunctions, preserves numeric ancestry across strong headings, keeps all balanced wrappers, and invalidates v3 structure caches', async () => {
-    const rejectAll = vi.fn(async () => JSON.stringify({ selectedIds: [], sufficient: true, bridgeTerms: [] }))
+    const auditAll = vi.fn(async () => mockChatAudit())
 
     // P1-1: long numerical list without Chinese section suffix must execute in linear time (< 50ms)
     const longNums = `样本为 ${Array.from({ length: 60 }, (_, i) => i + 1).join(', ')}。`
@@ -2319,7 +2308,7 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: p14Doc.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 0, summary: '', nodes: [] }, pages: builtP14.pages, sag2: builtP14.index }],
       'Explain Section 4',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(p14Rag.context).toContain('Last paragraph.')
@@ -2395,7 +2384,7 @@ describe('structure-native page-free sag2-v4', () => {
   })
 
   it('Pass 5 P2-1..P2-9: evaluates intersecting shared candidates, detects bare appendix headings upstream, preserves object-only physical sections, round-trips unconfirmed headings/bottom captions/spaced labels, blocks merged/outline tampering, and aligns retrieval diagnostics', async () => {
-    const rejectAll = vi.fn(async () => JSON.stringify({ selectedIds: [], sufficient: true, bridgeTerms: [] }))
+    const auditAll = vi.fn(async () => mockChatAudit())
 
     // P2-1: partially overlapping targets (T1 Overview Table 1 2000c, T2 Section 1 Table 1 3000c, T3 Section 1 Table 2 2100c) under 4000 budget
     const padRow = (tag: string, len: number) => `${tag}\t${'v'.repeat(Math.max(10, len - tag.length - 1))}`
@@ -2432,7 +2421,7 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: p21Doc.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 1, summary: '', nodes: [] }, pages: builtP21.pages, sag2: builtP21.index }],
       'Explain Section 1 and Table 1',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(p21Rag.context).toContain('T2_SHARED')
@@ -2481,7 +2470,7 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: p23Doc.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 0, summary: '', nodes: [] }, pages: builtP23.pages, sag2: builtP23.index }],
       'Explain Section 2',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(p23Rag.context).toContain('Table 1: Main results.')
@@ -2608,14 +2597,14 @@ describe('structure-native page-free sag2-v4', () => {
       },
     }
     const builtP29 = buildSag2Document(p29Doc)
-    const directP29 = await retrieveSag2(builtP29.index, 'Sections 1 and 2', rejectAll)
+    const directP29 = await retrieveSag2(builtP29.index, 'Sections 1 and 2', auditAll)
     expect(directP29.sag2.scopeCoverage?.complete).toBe(false)
     expect(directP29.sag2.scopeCoverage?.targets?.[0]).toMatchObject({ target: 'section:1', resolved: true, complete: false, emptyReason: 'uncitable-evidence' })
     const pipeP29 = await retrieveRagContext(
       [{ documentId: p29Doc.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 0, summary: '', nodes: [] }, pages: builtP29.pages, sag2: builtP29.index }],
       'Sections 1 and 2',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2' },
     )
     expect(pipeP29.retrievals[0].sag2?.scopeCoverage?.complete).toBe(false)
@@ -2624,7 +2613,7 @@ describe('structure-native page-free sag2-v4', () => {
   })
 
   it('Pass 6 P1-1..P1-3 & P2-1..P2-8: most-specific numeric ancestry, compact/abbreviated refs, adjacent ASCII quotes, 3-target exact cover, unconfirmed heading + object fallback, unbounded Chinese list, compact TableS1, decimal percent rejection, repeated-prefix flush, and exact anchor/adjacency validation', async () => {
-    const rejectAll = vi.fn(async () => JSON.stringify({ selectedIds: [], sufficient: true, bridgeTerms: [] }))
+    const auditAll = vi.fn(async () => mockChatAudit())
 
     // P1-1: partially nested outline (`4 Experiments -> [4.1 Training, Results]`) followed by `4.1.1 Accuracy`
     // must attach `4.1.1` to exact parent `4.1 Training` (NOT directly to `4 Experiments`)!
@@ -2666,7 +2655,7 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: p11Doc.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 0, summary: '', nodes: [] }, pages: builtP11.pages, sag2: builtP11.index }],
       'Explain Section 4.1',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(p11Rag.context).toContain('Accuracy was high.')
@@ -2735,7 +2724,7 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: p21Doc.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 1, summary: '', nodes: [] }, pages: builtP21.pages, sag2: builtP21.index }],
       'Explain Section 1 and Tables 1 and 2',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(p21Rag.context).toContain('T2_SMALL')
@@ -2779,7 +2768,7 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: p22Doc.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 0, summary: '', nodes: [] }, pages: builtP22.pages, sag2: builtP22.index }],
       'Explain Section 2',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(p22Rag.context).toContain('Table 1: Applied optimizer Adam.')
@@ -2854,7 +2843,7 @@ describe('structure-native page-free sag2-v4', () => {
   })
 
   it('Pass 7 P1-1..P1-2 & P2-1..P2-5: multi-sentence quoted negative answers, repeated 第 Chinese lists, compact appendices & object labels, unconfirmed heading not starving object-only sections, unconditional ordinal validation, and discontinuous paragraph formula adjacency', async () => {
-    const rejectAll = vi.fn(async () => JSON.stringify({ selectedIds: [], sufficient: true, bridgeTerms: [] }))
+    const auditAll = vi.fn(async () => mockChatAudit())
 
     // P1-1: multi-sentence quotations keep short negative answers intact
     expect(splitEvidenceSentences('Did it work?"No. Further testing is needed."', 'paragraph')).toEqual([
@@ -2938,7 +2927,7 @@ describe('structure-native page-free sag2-v4', () => {
       [{ documentId: p23Doc.documentId, tree: { title: 'r', nodeId: 'r', startPage: 0, endPage: 0, summary: '', nodes: [] }, pages: builtP23.pages, sag2: builtP23.index }],
       'Explain Sections 2 and 3',
       [],
-      rejectAll,
+      auditAll,
       { retrievalMode: 'sag2', maxContextChars: 4000 },
     )
     expect(p23Rag.context).toContain('Table1Row')
@@ -3401,7 +3390,7 @@ describe('structure-native page-free sag2-v4', () => {
       },
     }
     const { index: artIdx } = buildSag2Document(artifactAndTable)
-    const artRes = await retrieveSag2(artIdx, 'Summarize Section 2', async () => JSON.stringify({ selectedIds: [], sufficient: true, bridgeTerms: [] }))
+    const artRes = await retrieveSag2(artIdx, 'Summarize Section 2', async () => mockChatAudit())
     expect(artRes.sag2.scopeCoverage?.complete).toBe(true)
     expect(artRes.evidenceCandidates!.some(c => c.kind === 'table' && c.text.includes('93.5%'))).toBe(true)
 
@@ -3518,7 +3507,7 @@ describe('structure-native page-free sag2-v4', () => {
         },
       }
       const { index } = buildSag2Document(doc)
-      const res = await retrieveSag2(index, 'Summarize Section 2', async () => JSON.stringify({ selectedIds: [], sufficient: true, bridgeTerms: [] }))
+      const res = await retrieveSag2(index, 'Summarize Section 2', async () => mockChatAudit())
       expect(res.sag2.scopeCoverage?.complete).toBe(true)
       expect(res.evidenceCandidates!.some(c => c.kind === 'table' && c.text.includes('94.2%'))).toBe(true)
     }
@@ -3599,7 +3588,7 @@ describe('structure-native page-free sag2-v4', () => {
       }
       expect(isValidPdfAnalysis(doc)).toBe(true)
       const { index } = buildSag2Document(doc)
-      const res = await retrieveSag2(index, 'Summarize Section 2', async () => JSON.stringify({ selectedIds: [], sufficient: true, bridgeTerms: [] }))
+      const res = await retrieveSag2(index, 'Summarize Section 2', async () => mockChatAudit())
       expect(res.sag2.scopeCoverage?.complete).toBe(true)
       expect(res.evidenceCandidates!.some(c => c.kind === 'table' && c.text.includes('94.2%'))).toBe(true)
     }

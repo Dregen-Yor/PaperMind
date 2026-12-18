@@ -29,6 +29,35 @@ export interface SufficiencyDecisionInput {
   evidence: readonly DecisionBlockCandidate[]
 }
 
+export type AuditVerdict = 'just_right' | 'insufficient' | 'overflow'
+export type AuditCategory = AuditVerdict | 'insufficient_and_overflow'
+export type EvidenceRole = 'essential' | 'supporting' | 'redundant' | 'irrelevant'
+export type JevAuditMode = 'choice' | 'noul-compat'
+
+export interface EvidenceAuditInput {
+  query: string
+  scopeCards: readonly SectionCard[]
+  evidence: readonly DecisionBlockCandidate[]
+  targets: readonly string[]
+}
+
+export interface EvidenceAudit {
+  verdict: AuditVerdict
+  coverage: 'sufficient' | 'insufficient'
+  noise: 'clean' | 'overflow'
+  sufficientProb?: number
+  noiseProb?: number
+  probabilities?: Record<AuditCategory, number>
+  unitRoles: Record<string, EvidenceRole>
+  unitRoleProbs?: Record<string, Record<EvidenceRole, number>>
+  keepIds: string[]
+  dropIds: string[]
+  missingHints?: string[]
+  reduced?: boolean
+  auditMode?: JevAuditMode
+  transportCalls: number
+}
+
 export interface RankedItem {
   id: string
   rank: number
@@ -60,5 +89,7 @@ export interface HierarchicalDecision {
   readonly backend: 'system-one' | 'chat-llm'
   selectSections: (input: SectionDecisionInput) => Promise<RankedSelection>
   selectBlocks: (input: BlockDecisionInput) => Promise<RankedSelection>
+  auditEvidence: (input: EvidenceAuditInput) => Promise<EvidenceAudit>
+  /** @deprecated Use auditEvidence to check coverage and noise together. */
   checkSufficient: (input: SufficiencyDecisionInput) => Promise<SufficiencyDecision>
 }

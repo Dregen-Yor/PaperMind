@@ -3,10 +3,10 @@ import type { Sag2Index } from './sag2'
 import { buildSentenceCitationPool, renderAnswer, type SentenceCitation } from './sag2/citations'
 import type { HierarchicalDecision } from './sag2/decision'
 import {
-  evidenceToContextPiece, packEvidenceAcrossPapers, type EvidenceCandidate,
+  evidenceToContextPiece, packEvidenceAcrossPapers, reconcilePackedCoverage, type EvidenceCandidate,
 } from './sag2/packing'
 import { buildQueryPlan, hasCrossScriptGap, type QueryPlan } from './sag2/queryPlan'
-import { expandSag2Query, retrieveSag2, type Sag2DecisionFn, type Sag2Diagnostics } from './sag2/retrieve'
+import { expandSag2Query, retrieveSag2, type Sag2DecisionFn, type Sag2Diagnostics, type Sag2RetrievalStrategy } from './sag2/retrieve'
 import type { SystemOneDecision } from './sag2/systemOneDecision'
 import { collectLeafNodes, scoreAndSelect, type IndexNode, type RetrievalResult, type ScoreOptions } from './pageIndex'
 import { rewriteQuery, type ChatTurn } from './queryRewrite'
@@ -103,6 +103,7 @@ export interface IndexedPaper {
 export interface RagOptions extends ScoreOptions {
   /** Product path: reject legacy retrieval instead of silently switching methods. */
   retrievalMode?: 'ek5' | 'sag2'
+  sag2Strategy?: Partial<Sag2RetrievalStrategy>
   /** 是否启用查询改写，默认 true（仍需历史轮数达标才实际触发） */
   enableRewrite?: boolean
   /**
@@ -262,7 +263,7 @@ export async function retrieveRagContext(
 ): Promise<RagRetrievalStage> {
   const now = deps.now ?? Date.now
   const pipelineStartedAt = now()
-  const { enableRewrite = true, externalContext, maxContextChars, retrievalMode, ...scoreOpts } = opts
+  const { enableRewrite = true, externalContext, maxContextChars, retrievalMode, sag2Strategy, ...scoreOpts } = opts
   if (maxContextChars !== undefined && (!Number.isInteger(maxContextChars) || maxContextChars <= 0)) {
     throw new Error('maxContextChars must be a positive integer')
   }
@@ -316,7 +317,6 @@ export async function retrieveRagContext(
 
   // Call 2（每篇论文，段落索引 / 单叶节点 / 单节点树时短路不发请求）：评分多选
   let sharedExpansion: Promise<string[]> | undefined
-  let sharedFallbackExpansion: Promise<string[]> | undefined
   const retrievals: Array<PipelineRetrieval & { evidenceCandidates?: EvidenceCandidate[] }> = []
   let treeRouted = false
   if (!skipRetrieval) {
@@ -333,16 +333,7 @@ export async function retrieveRagContext(
           systemOne,
           hierarchicalDecision: deps.hierarchicalDecision,
           queryPlan: sharedQueryPlan,
-          fallbackExpand: () => sharedFallbackExpansion ??= buildQueryPlan({
-            query: retrievalQuery,
-            history: [],
-            needsRewrite: false,
-            needsBilingualExpansion: true,
-            llm: prompt => {
-              llmCalls++
-              return llm(prompt)
-            },
-          }).then(p => p.lexicalVariants),
+          sag2Strategy,
           ...(systemOne ? { expand: (expandLlm: LLMFn) => sharedExpansion ??= expandSag2Query(retrievalQuery, expandLlm) } : {}),
         })
         retrievals.push(result)
@@ -413,59 +404,13 @@ export async function retrieveRagContext(
         packedTruncation = maxContextChars !== undefined && truncated
         return retrievals.map((r, i) => {
           const items = packed[i].items
-          const keptIds = new Set(items.map(item => item.unitId))
-          const eligibleIds = new Set(packed[i].eligibleUnitIds)
-          const clippedIds = new Set(packed[i].clippedUnitIds)
-          const updatedSag2 = r.sag2
-            ? (() => {
-                if (!r.sag2.scopeCoverage) {
-                  return { ...r.sag2, selectedCount: items.length }
-                }
-                const updatedTargets = r.sag2.scopeCoverage.targets?.map(t => {
-                  const inc = t.requiredUnitIds.filter(id => keptIds.has(id))
-                  const om = t.requiredUnitIds.filter(id => !keptIds.has(id))
-                  const cl = t.requiredUnitIds.filter(id => clippedIds.has(id))
-                  const hasEligible = t.requiredUnitIds.some(id => eligibleIds.has(id))
-                  const emptyReason = !t.resolved
-                    ? undefined
-                    : t.requiredUnitIds.length === 0
-                      ? 'empty-section' as const
-                      : !hasEligible
-                        ? 'uncitable-evidence' as const
-                        : inc.length === 0
-                          ? 'budget-exceeded' as const
-                          : undefined
-                  const { emptyReason: _prevReason, ...baseTarget } = t
-                  const nextTarget: typeof t = {
-                    ...baseTarget,
-                    includedUnitIds: inc,
-                    omittedUnitIds: om,
-                    clippedUnitIds: cl,
-                    ...(emptyReason ? { emptyReason } : {}),
-                    complete: t.resolved && t.requiredUnitIds.length > 0 && om.length === 0 && cl.length === 0,
-                  }
-                  return nextTarget
-                })
-                const incAll = r.sag2.scopeCoverage.requiredUnitIds.filter(id => keptIds.has(id))
-                const omAll = r.sag2.scopeCoverage.requiredUnitIds.filter(id => !keptIds.has(id))
-                const complete = updatedTargets
-                  ? updatedTargets.every(t => t.complete)
-                  : (r.sag2.scopeCoverage.requiredUnitIds.length > 0
-                    && omAll.length === 0
-                    && !r.sag2.scopeCoverage.requiredUnitIds.some(id => clippedIds.has(id)))
-                return {
-                  ...r.sag2,
-                  selectedCount: items.length,
-                  scopeCoverage: {
-                    ...r.sag2.scopeCoverage,
-                    includedUnitIds: incAll,
-                    omittedUnitIds: omAll,
-                    ...(updatedTargets ? { targets: updatedTargets } : {}),
-                    complete,
-                  },
-                }
-              })()
-            : undefined
+          const updatedSag2 = r.sag2 && {
+            ...r.sag2,
+            selectedCount: items.length,
+            ...(r.sag2.scopeCoverage ? {
+              scopeCoverage: reconcilePackedCoverage(r.sag2.scopeCoverage, packed[i]),
+            } : {}),
+          }
           return {
             ...r,
             ...(updatedSag2 ? { sag2: updatedSag2 } : {}),

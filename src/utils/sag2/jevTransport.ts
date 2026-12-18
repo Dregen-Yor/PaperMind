@@ -7,7 +7,30 @@ export const MAX_JEV_REQUEST_BYTES = 48 * 1024
 const MAX_RESPONSE_BYTES = 64 * 1024
 
 export type JevFetch = (url: string, options: RequestInit) => Promise<Response>
-export type JevResult = ({ scores: [string, number][] } | { error: string }) & {
+export interface JevNoulQuestion {
+  type: 'noul'
+  instructions: string
+  criteria: { true: string; false: string }
+}
+
+export interface JevChoiceQuestion {
+  type: 'choice'
+  instructions: string
+  criteria: Record<string, string>
+}
+
+export type JevQuestion = JevNoulQuestion | JevChoiceQuestion
+
+export interface JevChoiceAnswer {
+  choice: string
+  probabilities: Record<string, number>
+  confidence?: number
+}
+
+export type JevResult = ({
+  scores: [string, number][]
+  choices?: [string, JevChoiceAnswer][]
+} | { error: string }) & {
   proxyPolicy?: 'direct' | 'proxy' | 'mixed'
 }
 
@@ -17,18 +40,52 @@ function object(value: unknown): Record<string, unknown> | undefined {
     : undefined
 }
 
-function parseAnswers(value: unknown, keys: string[]): JevResult {
+function probability(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
+}
+
+function parseChoice(answer: Record<string, unknown>, question: JevChoiceQuestion): JevChoiceAnswer | undefined {
+  const { choice, confidence } = answer
+  const values = object(answer.probabilities)
+  const keys = Object.keys(question.criteria)
+  if (typeof choice !== 'string' || !Object.hasOwn(question.criteria, choice)
+    || !values || Object.keys(values).length !== keys.length
+    || (confidence !== undefined && !probability(confidence))) return
+
+  const entries: [string, number][] = []
+  let sum = 0
+  for (const key of keys) {
+    const value = values[key]
+    if (!Object.hasOwn(values, key) || !probability(value)) return
+    entries.push([key, value])
+    sum += value
+  }
+  if (Math.abs(sum - 1) > 1e-3) return
+  return {
+    choice,
+    probabilities: Object.fromEntries(entries),
+    ...(confidence !== undefined ? { confidence } : {}),
+  }
+}
+
+function parseAnswers(value: unknown, questions: Record<string, JevQuestion>): JevResult {
   const answers = object(object(value)?.answers)
   const scores: [string, number][] = []
-  for (const key of keys) {
+  const choices: [string, JevChoiceAnswer][] = []
+  const invalid = { error: 'JEV 响应协议错误。' }
+  for (const [key, question] of Object.entries(questions)) {
     const answer = answers && Object.hasOwn(answers, key) ? object(answers[key]) : undefined
-    const score = answer?.noul
-    if (answer?.type !== 'noul' || typeof score !== 'number' || !Number.isFinite(score) || score < 0 || score > 1) {
-      return { error: 'JEV 响应协议错误。' }
+    if (!answer || answer.type !== question.type) return invalid
+    if (question.type === 'noul') {
+      if (!probability(answer.noul)) return invalid
+      scores.push([key, answer.noul])
+    } else {
+      const choice = parseChoice(answer, question)
+      if (!choice) return invalid
+      choices.push([key, choice])
     }
-    scores.push([key, score])
   }
-  return { scores }
+  return choices.length ? { scores, choices } : { scores }
 }
 
 // Only return fixed categories. Upstream messages can contain credentials or paper text.
@@ -75,29 +132,34 @@ function networkError(error: unknown): JevResult {
   return { error: 'JEV 网络请求失败，请检查服务地址、网络和系统代理。' }
 }
 
-function questionKeys(body: string, model: string) {
+function parseQuestions(body: string, model: string): Record<string, JevQuestion> | undefined {
   const input = JSON.parse(body)
   const questions = object(input?.questions)
-  if (input?.model !== model || !object(input.state) || !questions) return []
-  const keys = Object.keys(questions)
-  for (const key of keys) {
-    const question = object(questions[key])
-    if (!/^(probe|sufficient|p_\d+)$/.test(key) || question?.type !== 'noul'
-      || typeof question.instructions !== 'string' || !object(question.criteria)) return []
+  if (input?.model !== model || !object(input.state) || !questions || !Object.keys(questions).length) return
+  for (const [key, raw] of Object.entries(questions)) {
+    const question = object(raw)
+    const criteria = object(question?.criteria)
+    if (!/^(probe|sufficient|audit|p_\d+)$/.test(key)
+      || (question?.type !== 'noul' && question?.type !== 'choice')
+      || typeof question.instructions !== 'string' || !question.instructions.trim()
+      || !criteria || !Object.keys(criteria).length
+      || Object.entries(criteria).some(([name, text]) => !name.trim() || typeof text !== 'string' || !text.trim())
+      || (question.type === 'noul' && (!Object.hasOwn(criteria, 'true') || !Object.hasOwn(criteria, 'false')))) return
   }
-  return keys
+  return questions as Record<string, JevQuestion>
 }
 
 export async function requestJev(config: Sag2DecisionConfig, body: string, signal: AbortSignal, send: JevFetch): Promise<JevResult> {
   let normalized: Sag2DecisionConfig
-  let keys: string[]
+  let questions: Record<string, JevQuestion>
   try {
     normalized = validateSag2DecisionConfig(config)
     if (normalized.mode !== 'jev') return { error: 'JEV 决策配置格式无效。' }
     if (isSystemOneKeyMissing(normalized)) return { error: '请在论文检索设置中填写 JEV API Key。' }
     if (typeof body !== 'string' || body.length > MAX_JEV_REQUEST_BYTES || new TextEncoder().encode(body).byteLength > MAX_JEV_REQUEST_BYTES) return { error: 'JEV 请求体超过 48 KiB。' }
-    keys = questionKeys(body, normalized.model)
-    if (!keys.length) return { error: 'JEV 请求格式无效。' }
+    const parsed = parseQuestions(body, normalized.model)
+    if (!parsed) return { error: 'JEV 请求格式无效。' }
+    questions = parsed
   } catch { return { error: 'JEV 配置或请求格式无效。' } }
 
   const { apiKey, baseUrl } = normalized
@@ -130,7 +192,7 @@ export async function requestJev(config: Sag2DecisionConfig, body: string, signa
     }
     if (!response.ok) return statusError(response, controller.signal)
     try {
-      return parseAnswers(await readBoundedJson(response, MAX_RESPONSE_BYTES, controller.signal), keys)
+      return parseAnswers(await readBoundedJson(response, MAX_RESPONSE_BYTES, controller.signal), questions)
     } catch (error) {
       return { error: error instanceof ServiceResponseSizeError ? 'JEV 响应体超过 64 KiB。' : 'JEV 响应协议错误。' }
     }
