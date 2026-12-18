@@ -112,6 +112,102 @@ function unavailableImage() {
   return placeholder
 }
 
+const HTML_NS = 'http://www.w3.org/1999/xhtml'
+const SVG_NS = 'http://www.w3.org/2000/svg'
+const ALLOWED_TEXTBOX_TAGS = new Set([
+  'p', 'span', 'strong', 'b', 'em', 'i', 'u', 's', 'del', 'sub', 'sup', 'br',
+  'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'div',
+  'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'colgroup', 'col', 'caption',
+])
+const ALLOWED_TEXTBOX_ATTRS = new Set(['class', 'lang', 'dir', 'style', 'start', 'value', 'colspan', 'rowspan', 'scope'])
+
+function reconstructSafeTextboxNode(source: Node): Node | null {
+  if (source.nodeType === Node.TEXT_NODE) {
+    return document.createTextNode(source.textContent ?? '')
+  }
+  if (source.nodeType !== Node.ELEMENT_NODE) return null
+  const element = source as Element
+  // Never promote SVG-namespace, MathML, or nested foreignObject subtrees into HTML.
+  if (element.namespaceURI !== HTML_NS) return null
+  const tag = element.localName.toLowerCase()
+  // Unwrap HTML anchors inside textboxes into inert spans so visible hyperlink text is kept without href/link surface.
+  if (tag === 'a') {
+    const span = document.createElement('span')
+    for (const child of Array.from(element.childNodes)) {
+      const rebuilt = reconstructSafeTextboxNode(child)
+      if (rebuilt) span.appendChild(rebuilt)
+    }
+    return span
+  }
+  if (!ALLOWED_TEXTBOX_TAGS.has(tag)) return null
+  const cleanElement = document.createElement(tag)
+  for (const attribute of Array.from(element.attributes)) {
+    const name = attribute.name.toLowerCase()
+    if (!ALLOWED_TEXTBOX_ATTRS.has(name)) continue
+    if (name === 'style' && unsafeDocxCss(attribute.value)) continue
+    cleanElement.setAttribute(name, attribute.value)
+  }
+  for (const child of Array.from(element.childNodes)) {
+    const rebuilt = reconstructSafeTextboxNode(child)
+    if (rebuilt) cleanElement.appendChild(rebuilt)
+  }
+  return cleanElement
+}
+
+function findEnclosingDocxBlock(svg: Element, root: HTMLElement): HTMLElement | null {
+  let enclosing: HTMLElement | null = null
+  for (let current = svg.parentElement; current && current !== root; current = current.parentElement) {
+    const tag = current.localName.toLowerCase()
+    if (['article', 'section', 'header', 'footer', 'td', 'th'].includes(tag)) break
+    if (['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li'].includes(tag)) enclosing = current
+  }
+  return enclosing
+}
+
+/**
+ * Reconstructs Word VML textbox content emitted inside SVG foreignObject into
+ * an inert HTML allowlist outside SVG before style extraction and DOMPurify.
+ */
+function recoverDocxTextboxes(detached: HTMLElement) {
+  const insertionCursor = new Map<HTMLElement, Element>()
+  for (const svg of Array.from(detached.querySelectorAll('svg'))) {
+    if (svg.namespaceURI !== SVG_NS) continue
+    const foreignObjects = Array.from(svg.querySelectorAll('*')).filter(el =>
+      el.namespaceURI === SVG_NS && el.localName.toLowerCase() === 'foreignobject')
+    if (!foreignObjects.length) continue
+    // Keep only outermost foreignObject elements in document order.
+    const outermost = foreignObjects.filter(fo => {
+      for (let parent: Element | null = fo.parentElement; parent && parent !== svg; parent = parent.parentElement) {
+        if (parent.namespaceURI === SVG_NS && parent.localName.toLowerCase() === 'foreignobject') return false
+      }
+      return true
+    })
+    const recovered: HTMLElement[] = []
+    for (const fo of outermost) {
+      const box = document.createElement('div')
+      box.className = 'docx-textbox'
+      for (const child of Array.from(fo.childNodes)) {
+        const rebuilt = reconstructSafeTextboxNode(child)
+        if (rebuilt) box.appendChild(rebuilt)
+      }
+      fo.remove()
+      if ((box.textContent ?? '').replace(/\s+/g, ' ').trim()) recovered.push(box)
+    }
+    // Preserve an inert firstElementChild so docx-preview's deferred rAF getBBox() never hits null.
+    if (!svg.firstElementChild) svg.appendChild(document.createElementNS(SVG_NS, 'g'))
+    if (recovered.length) {
+      const anchorBlock = findEnclosingDocxBlock(svg, detached)
+      if (anchorBlock?.parentNode) {
+        const cursor = insertionCursor.get(anchorBlock) ?? anchorBlock
+        cursor.after(...recovered)
+        insertionCursor.set(anchorBlock, recovered[recovered.length - 1])
+      } else {
+        svg.after(...recovered)
+      }
+    }
+  }
+}
+
 export interface SanitizedDocxTree {
   nodes: Node[]
   css: string
@@ -123,6 +219,7 @@ export interface SanitizedDocxTree {
  * output is attached anywhere: nothing in a detached tree has loaded or run.
  */
 export function sanitizeDocxTree(detached: HTMLElement): SanitizedDocxTree {
+  recoverDocxTextboxes(detached)
   const styles = Array.from(detached.querySelectorAll('style'))
   const css = sanitizeDocxCss(styles.map(style => style.textContent ?? '').join('\n'))
   for (const style of styles) style.remove()

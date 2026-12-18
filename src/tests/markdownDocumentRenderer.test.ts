@@ -207,4 +207,52 @@ describe('Markdown model boundaries', () => {
     expect(root.querySelector('img')?.getAttribute('src')).toBe(resource.url)
     expect(root.querySelectorAll('img')).toHaveLength(1)
   })
+
+  it('preserves escaped brackets and reference links in managed Markdown image labels', () => {
+    const model = buildMarkdownDocumentModel('![Figure A \\[C\\] \\[coming soon\\] [ref][id]](fig.png)\n\n[id]: https://example.org/', [resource], source.id)
+    const root = document.createElement('div')
+    root.innerHTML = model.html
+    expect(root.querySelector('.katex')).toBeNull()
+    expect(root.querySelector('img')?.getAttribute('alt')).toBe('Figure A [C] [coming soon] ref')
+    expect(root.querySelector('figcaption')?.textContent).toBe('Figure A [C] [coming soon] ref')
+  })
+
+  it('navigates internal heading fragments safely with deterministic canonical vs GitHub alias precedence', async () => {
+    const doc = [
+      '# Intro',
+      '',
+      '[Canon](#heading-intro) [GH2](#heading-intro-1) [Usage](#usage-recommendations) [Second](#a-1) [Third](#a-2) [Canon2](#heading-a-2) [中文](#21-注意力机制) [Missing](#does-not-exist)',
+      '',
+      '## Heading Intro',
+      '',
+      '## Usage Recommendations',
+      '',
+      '## A',
+      '',
+      '## A',
+      '',
+      '## A',
+      '',
+      '## 2.1 注意力机制',
+    ].join('\n')
+    await open(doc, [])
+    const links = wrapper!.findAll('a')
+    expect(wrapper!.findAll('a[href]')).toHaveLength(0)
+    expect(links[0].attributes('data-document-target')).toBe('heading-intro')
+    expect(links[2].attributes('data-document-target')).toBe('heading-usage-recommendations')
+    expect(links[3].attributes('data-document-target')).toBe('heading-a-2')
+    expect(links[4].attributes('data-document-target')).toBe('heading-a-3')
+    expect(links[5].attributes('data-document-target')).toBe('heading-a-2')
+    expect(links[6].attributes('data-document-target')).toBe('heading-2-1-注意力机制')
+    expect(links[7].attributes('data-document-target')).toBeUndefined()
+    expect(links[7].attributes('aria-disabled')).toBe('true')
+
+    const scroll = wrapper!.get('.markdown-document-scroll').element as HTMLElement
+    const target = wrapper!.get('[data-document-anchor="heading-usage-recommendations"]').element
+    vi.spyOn(scroll, 'getBoundingClientRect').mockReturnValue({ top: 100 } as DOMRect)
+    vi.spyOn(target, 'getBoundingClientRect').mockReturnValue({ top: 520 } as DOMRect)
+    links[2].element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    expect(scroll.scrollTop).toBe(420)
+    expect(window.db.document.openExternalUrl).not.toHaveBeenCalled()
+  })
 })
