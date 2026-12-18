@@ -51,10 +51,21 @@ function safeCaptureRect(value: RenderedWebResource['rect']) {
   }
 }
 
-type ResourceLocation = { rect?: RenderedWebResource['rect']; currentSrc?: string; pending?: boolean; loaded?: boolean }
+type ResourceLocation = {
+  rect?: RenderedWebResource['rect']
+  currentSrc?: string
+  pending?: boolean
+  loaded?: boolean
+  matched?: boolean
+  computedBackgroundUrls?: string[]
+}
 
 async function locateResources(contents: WebContents, resources: RenderedWebResource[]): Promise<ResourceLocation[]> {
-  const bindings = resources.map(({ path, tag }) => ({ path, tag }))
+  const bindings = resources.map(({ path, tag, fromCssBackground }) => ({
+    path,
+    tag,
+    fromCssBackground: !!fromCssBackground,
+  }))
   return contents.mainFrame.executeJavaScript(`
     (async () => {
       const bindings = ${JSON.stringify(bindings)}
@@ -62,6 +73,17 @@ async function locateResources(contents: WebContents, resources: RenderedWebReso
         let node = document.documentElement
         for (const index of path) node = node?.children[index]
         return node?.localName === tag ? node : null
+      }
+      const extractComputedBgUrls = node => {
+        const bg = getComputedStyle(node).backgroundImage || ''
+        if (!bg || bg === 'none' || !bg.includes('url(')) return []
+        const urls = []
+        for (const match of bg.matchAll(/url\\(\\s*(?:"([^"]*)"|'([^']*)'|([^)'"\\s]+))\\s*\\)/gi)) {
+          const raw = (match[1] || match[2] || match[3] || '').trim()
+          if (!raw) continue
+          try { urls.push(new URL(raw, document.baseURI).href) } catch {}
+        }
+        return urls
       }
       const pending = node => node?.localName === 'img' && node.loading !== 'lazy'
         && node.isConnected && !node.complete && !!(node.currentSrc || node.src)
@@ -78,8 +100,10 @@ async function locateResources(contents: WebContents, resources: RenderedWebReso
         const x = Math.max(0, bounds.left), y = Math.max(0, bounds.top)
         const right = Math.min(innerWidth, bounds.right), bottom = Math.min(innerHeight, bounds.bottom)
         return {
+          matched: true,
           rect: right > x && bottom > y ? { x, y, width: right - x, height: bottom - y } : undefined,
           currentSrc: binding.tag === 'img' ? node.currentSrc : undefined,
+          computedBackgroundUrls: binding.fromCssBackground ? extractComputedBgUrls(node) : undefined,
           pending: pending(node),
           loaded: binding.tag === 'img' && node.complete && node.naturalWidth > 0,
         }
@@ -231,7 +255,15 @@ export async function prepareLiveWebSummary(contents: WebContents, summaryId: st
       }
       const location = locations[index]
       resource.rect = location?.rect
-      if (location?.currentSrc) {
+      if (resource.fromCssBackground) {
+        // Never issue credentialed fetches for CSS background candidates unless the live element
+        // resolved and its computed backgroundImage actively references this URL.
+        const activeUrls = location?.computedBackgroundUrls
+        if (!location?.matched || !resource.url || !activeUrls?.includes(resource.url)) {
+          throw new Error('网页背景图片未在当前页面生效')
+        }
+      }
+      if (resource.tag === 'img' && location?.currentSrc) {
         resource.url = location.currentSrc
         resource.kind = /^(blob|data):/.test(resource.url) ? 'blob' : 'url'
       }
