@@ -280,7 +280,7 @@ describe('Two-level retrieval and audit orchestration', () => {
     ['overflow', 1, 'pruned', 7],
     ['insufficient', 2, 'just-right', 16],
     ['insufficient_and_overflow', 2, 'pruned', 15],
-  ] as const)('uses default Plan A for %s', async (category, rounds, stopReason, selectedCount) => {
+  ] as const)('executes Plan A (local round 1) for %s', async (category, rounds, stopReason, selectedCount) => {
     const calls: string[] = []
     let first = true
     const { backend, requests } = jev(({ questions, state }) => {
@@ -294,7 +294,10 @@ describe('Two-level retrieval and audit orchestration', () => {
       return mockJevAudit(questions, joint, joint.includes('overflow') ? { p_0: 'irrelevant' } : {})
     })
     const llm = vi.fn()
-    const result = await retrieveSag2(large.sag2, 'memory', llm, { hierarchicalDecision: backend })
+    const result = await retrieveSag2(large.sag2, 'memory', llm, {
+      hierarchicalDecision: backend,
+      sag2Strategy: { round1SelectionMode: 'local' },
+    })
     expect(llm).not.toHaveBeenCalled()
     expect(DEFAULT_SAG2_STRATEGY).toEqual({
       k: 4, kPrime: 8, maxRounds: 2, round1SelectionMode: 'local', auditPolicy: 'each-round',
@@ -322,6 +325,83 @@ describe('Two-level retrieval and audit orchestration', () => {
     }
     const order = result.evidenceCandidates!.map(item => item.order!)
     expect(order).toEqual([...order].sort((a, b) => a - b))
+  })
+
+  it('defaults JEV to round-1 decision mode and skips cross-lingual Chat bilingual expansion on single-turn queries', async () => {
+    const calls: string[] = []
+    const { backend } = jev(({ questions, state }) => {
+      if (!questions.audit) {
+        calls.push(state.candidates?.p_0.path ? 'sections' : 'blocks')
+        return mockJevAudit(questions)
+      }
+      calls.push('audit')
+      return mockJevAudit(questions, 'just_right')
+    })
+    const chatLlm = vi.fn(async (_prompt: string) => JSON.stringify({ standaloneQuery: 'memory study', lexicalVariants: ['memory'] }))
+    await expect(retrieveSag2(large.sag2, 'memory', chatLlm, {
+      hierarchicalDecision: backend,
+      sag2Strategy: { round1SelectionMode: null as unknown as 'local' },
+    })).rejects.toThrow('SAG2 检索策略无效')
+    await expect(retrieveSag2(large.sag2, 'memory', chatLlm, {
+      hierarchicalDecision: backend,
+      sag2Strategy: { round1SelectionMode: 'invalid' as unknown as 'local' },
+    })).rejects.toThrow('SAG2 检索策略无效')
+    const direct = await retrieveSag2(large.sag2, '这篇论文关于记忆实验讲了什么？', chatLlm, {
+      hierarchicalDecision: backend,
+    })
+    expect(chatLlm).not.toHaveBeenCalled()
+    expect(direct.llmCalled).toBe(false)
+    expect(direct.sag2).toMatchObject({
+      rounds: 1, stopReason: 'just-right', round1SelectionMode: 'decision', auditPolicy: 'each-round',
+      expansionReason: null,
+    })
+    expect(calls).toEqual(['sections', 'blocks', 'audit'])
+
+    // Pipeline single-turn JEV query also avoids Chat bilingual expansion.
+    const rag = await retrieveRagContext([large], '这篇论文关于记忆实验讲了什么？', [], chatLlm, {
+      retrievalMode: 'sag2',
+    }, { hierarchicalDecision: backend })
+    expect(chatLlm).not.toHaveBeenCalled()
+    expect(rag.llmCalls).toBe(0)
+    expect(rag.retrievals[0].sag2?.round1SelectionMode).toBe('decision')
+
+    // Multi-turn follow-up still rewrites pronouns with Chat, without requesting bilingual lexical expansion.
+    const followUp = await retrieveRagContext(
+      [large],
+      '它和前面的实验有什么区别？',
+      [
+        { role: 'user', content: '研究 1 讲了什么？' },
+        { role: 'assistant', content: '研究 1 分析了记忆结果。' },
+      ],
+      chatLlm,
+      { retrievalMode: 'sag2' },
+      { hierarchicalDecision: backend },
+    )
+    expect(chatLlm).toHaveBeenCalledTimes(1)
+    expect(chatLlm.mock.calls[0][0]).toContain('Resolve pronouns')
+    expect(chatLlm.mock.calls[0][0]).not.toContain('English and Chinese')
+    expect(followUp.llmCalls).toBe(1)
+
+    // Explicit JEV local round-1 override still expands cross-lingual terms for BM25.
+    chatLlm.mockClear()
+    const localOverride = await retrieveRagContext([large], '这篇论文关于记忆实验讲了什么？', [], chatLlm, {
+      retrievalMode: 'sag2',
+      sag2Strategy: { round1SelectionMode: 'local' },
+    }, { hierarchicalDecision: backend })
+    expect(chatLlm).toHaveBeenCalledTimes(1)
+    expect(chatLlm.mock.calls[0][0]).toContain('English and Chinese')
+    expect(localOverride.retrievals[0].sag2?.round1SelectionMode).toBe('local')
+
+    // Chat decision mode keeps local round-1 default and cross-lingual expansion.
+    const chatDecisionLlm = vi.fn(async (prompt: string) =>
+      prompt.startsWith('Prepare a retrieval plan')
+        ? JSON.stringify({ standaloneQuery: 'memory study', lexicalVariants: ['memory', 'study'] })
+        : mockChatAudit())
+    const chatMode = await retrieveRagContext([large], '这篇论文关于记忆实验讲了什么？', [], chatDecisionLlm, {
+      retrievalMode: 'sag2',
+    })
+    expect(chatDecisionLlm.mock.calls[0][0]).toContain('English and Chinese')
+    expect(chatMode.retrievals[0].sag2?.round1SelectionMode).toBe('local')
   })
 
   it.each([
@@ -996,8 +1076,8 @@ describe('Bounded selection and stopping conditions', () => {
       hierarchicalDecision: backend, sag2Strategy: { maxRounds: 3 },
     })
     expect(result.sag2.rounds).toBe(3)
-    expect(sections.mock.calls.map(([input]) => input.sections.length)).toEqual([24, 24])
-    expect(blocks.mock.calls.map(([input]) => input.candidates.length)).toEqual([24, 24])
+    expect(sections.mock.calls.map(([input]) => input.sections.length)).toEqual([24, 24, 24])
+    expect(blocks.mock.calls.map(([input]) => input.candidates.length)).toEqual([24, 24, 24])
     const visited = new Set(blocks.mock.calls[0][0].candidates.map(c => c.id))
     expect(blocks.mock.calls[1][0].candidates.some(c => !visited.has(c.id))).toBe(true)
     for (const request of requests) {

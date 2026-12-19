@@ -24,7 +24,7 @@
 |---|---|
 | [导入与资源](./data-flow.md#原生导入与补回) | 按源文件、DOCX 包结构和 Markdown 图片分别限额。调整预算需更新对应边界测试 |
 | [SAG2](../../src/utils/sag2/retrieve.ts) | `RagOptions.sag2Strategy` 只影响当次分层检索。默认每批选 `k = 4` 个区域、`kPrime = 8` 个证据单元，`maxRounds = 2`。三者须为正整数，不随文档大小调整。多目标超出席位时分批。远程选择每批最多接收 `max(6k, 24)` 个章节或 `max(3kPrime, 24)` 个单元 |
-| [审核策略](../../src/utils/sag2/audit.ts) | 首轮 `round1SelectionMode` 默认 `local`，可选 `decision`。默认 `auditPolicy = each-round`，`final-only` 在末轮或候选耗尽时审核。对话审核请求最多 28,000 字符，缺失提示和桥接词各最多 6 条，每条最多 80 字符，每组最多 320 字符 |
+| [审核策略](../../src/utils/sag2/audit.ts) | 首轮 `round1SelectionMode` 在对话模式下默认 `local`、在 JEV 模式下默认 `decision`（均可显式覆写），JEV 首轮 `decision` 跳过跨语言对话扩词。默认 `auditPolicy = each-round`，`final-only` 在末轮或候选耗尽时审核。对话审核请求最多 28,000 字符，缺失提示和桥接词各最多 6 条，每条最多 80 字符，每组最多 320 字符 |
 | [System One](../../src/utils/sag2/systemOneDecision.ts) | [专用请求](../../src/utils/sag2/jevTransport.ts)单次 POST 限 30 秒，请求 48 KiB、响应 64 KiB，拒绝重定向，无自动重试。分批按 UTF-8 完整请求预留 1 KiB。章节与单元选择使用 `noul`，阈值分别为 0.40 和 0.55，单元无人达标时以 0.42 再筛至多两条 |
 | JEV 证据审核 | 默认 `choice` 四分类。充分概率为恰好与过量之和，阈值 0.80。噪声概率为过量与不足且过量之和，阈值 0.50。无关或重复角色的概率达到 0.80 才建议删除。仅显式传入 `auditMode: 'noul-compat'` 才使用同一服务的二元问题，不自动降级 |
 | [PDF 阅读材料](../../src/utils/visualSummaryPdf.ts) | 最多 120 页。上下文页图 JPEG 长边目标 1,280 像素，质量参数 0.85，页图合计 48 MiB。超过页数或页图预算时停止生成 |

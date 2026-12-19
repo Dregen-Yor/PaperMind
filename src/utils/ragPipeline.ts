@@ -6,7 +6,15 @@ import {
   evidenceToContextPiece, packEvidenceAcrossPapers, reconcilePackedCoverage, type EvidenceCandidate,
 } from './sag2/packing'
 import { buildQueryPlan, hasCrossScriptGap, type QueryPlan } from './sag2/queryPlan'
-import { expandSag2Query, retrieveSag2, type Sag2DecisionFn, type Sag2Diagnostics, type Sag2RetrievalStrategy } from './sag2/retrieve'
+import {
+  defaultRound1SelectionMode,
+  expandSag2Query,
+  needsSag2BilingualExpansion,
+  retrieveSag2,
+  type Sag2DecisionFn,
+  type Sag2Diagnostics,
+  type Sag2RetrievalStrategy,
+} from './sag2/retrieve'
 import type { SystemOneDecision } from './sag2/systemOneDecision'
 import { collectLeafNodes, scoreAndSelect, type IndexNode, type RetrievalResult, type ScoreOptions } from './pageIndex'
 import { rewriteQuery, type ChatTurn } from './queryRewrite'
@@ -291,8 +299,13 @@ export async function retrieveRagContext(
     && (!systemOne || !!deps.hierarchicalDecision)
 
   if (usesHierarchicalSag2) {
+    const backendKind = deps.hierarchicalDecision?.backend ?? 'chat-llm'
+    const effectiveRound1Mode = sag2Strategy?.round1SelectionMode === undefined
+      ? defaultRound1SelectionMode(backendKind)
+      : sag2Strategy.round1SelectionMode
     const needsRewrite = enableRewrite && recentHistory.filter(t => t.content.trim().length > 0).length >= REWRITE_MIN_HISTORY
-    const needsBilingual = papers.some(p => hasCrossScriptGap(query, p.sag2!.hierarchy!.units.map(u => u.text)))
+    const needsBilingual = needsSag2BilingualExpansion(backendKind, effectiveRound1Mode)
+      && papers.some(p => hasCrossScriptGap(query, p.sag2!.hierarchy!.units.map(u => u.text)))
     const rewriteStartedAt = now()
     sharedQueryPlan = await buildQueryPlan({
       query,

@@ -226,6 +226,19 @@ export const DEFAULT_SAG2_STRATEGY: Readonly<Sag2RetrievalStrategy> = {
   auditPolicy: 'each-round',
 }
 
+export function defaultRound1SelectionMode(
+  backend: HierarchicalDecision['backend'],
+): Sag2RetrievalStrategy['round1SelectionMode'] {
+  return backend === 'system-one' ? 'decision' : DEFAULT_SAG2_STRATEGY.round1SelectionMode
+}
+
+export function needsSag2BilingualExpansion(
+  backend: HierarchicalDecision['backend'],
+  round1SelectionMode: Sag2RetrievalStrategy['round1SelectionMode'],
+): boolean {
+  return !(backend === 'system-one' && round1SelectionMode === 'decision')
+}
+
 function resolveStrategy(options?: Partial<Sag2RetrievalStrategy>): Sag2RetrievalStrategy {
   const strategy = { ...DEFAULT_SAG2_STRATEGY, ...options }
   for (const key of ['k', 'kPrime', 'maxRounds'] as const) {
@@ -247,8 +260,12 @@ async function retrieveHierarchical(
   llm: LLMFn,
   { hierarchicalDecision, queryPlan, sag2Strategy, maxHops, maxPassages }: Sag2Options,
 ): Promise<RetrievalResult & { sag2: Sag2Diagnostics; evidenceCandidates: EvidenceCandidate[] }> {
+  const backendKind = hierarchicalDecision?.backend ?? 'chat-llm'
   const { k, kPrime, maxRounds, round1SelectionMode, auditPolicy } = resolveStrategy({
     ...sag2Strategy,
+    round1SelectionMode: sag2Strategy?.round1SelectionMode === undefined
+      ? defaultRound1SelectionMode(backendKind)
+      : sag2Strategy.round1SelectionMode,
     kPrime: sag2Strategy?.kPrime ?? maxPassages ?? DEFAULT_SAG2_STRATEGY.kPrime,
     maxRounds: sag2Strategy?.maxRounds ?? maxHops ?? DEFAULT_SAG2_STRATEGY.maxRounds,
   })
@@ -266,11 +283,15 @@ async function retrieveHierarchical(
     return llm(prompt)
   }
   const backend = hierarchicalDecision ?? createChatHierarchicalDecision(callLlm)
-  const plan = queryPlan ?? await buildQueryPlan({
-    query, history: [], needsRewrite: false,
-    needsBilingualExpansion: hasCrossScriptGap(query, hierarchy.units.map(u => u.text)),
-    llm: callLlm,
-  })
+  const plan = queryPlan ?? await (async () => {
+    const needsBilingualExpansion = needsSag2BilingualExpansion(backend.backend, round1SelectionMode)
+      && hasCrossScriptGap(query, hierarchy.units.map(u => u.text))
+    return buildQueryPlan({
+      query, history: [], needsRewrite: false,
+      needsBilingualExpansion,
+      llm: needsBilingualExpansion ? callLlm : undefined,
+    })
+  })()
   const queries = [...new Set([
     plan.standaloneQuery, plan.originalQuery, ...plan.lexicalVariants, plan.exactTerms.join(' '),
   ].filter(Boolean))]
