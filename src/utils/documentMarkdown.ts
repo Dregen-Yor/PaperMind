@@ -1,5 +1,7 @@
 import DOMPurify from 'dompurify'
 import 'katex/dist/katex.min.css'
+import MarkdownIt from 'markdown-it'
+import type Token from 'markdown-it/lib/token.mjs'
 import type { DocumentResourceDescriptor } from '../types/document'
 import type { DocumentOutlineItem, DocumentSearchResult } from '../composables/useDocumentReader'
 import { searchDocumentTextIndex } from './documentTextIndex'
@@ -8,9 +10,35 @@ import { createDocumentMarkdownParser, rewriteDocumentImageTokens, visitDocument
 
 export { documentHttpsUrl }
 
+const plainLabels = new MarkdownIt({ html: false })
+const labelText = (tokens: Token[]): string => tokens.map(token => token.children ? labelText(token.children)
+  : token.type === 'softbreak' || token.type === 'hardbreak' ? ' '
+    : token.nesting === 0 ? token.content : '').join('')
+
+const MAX_FRAGMENT_LENGTH = 512
+
+function normalizeFragment(raw: string): string | null {
+  if (!raw.startsWith('#') || raw.length < 2 || raw.length > MAX_FRAGMENT_LENGTH) return null
+  const body = raw.slice(1)
+  if (/[\x00-\x1f\x7f\s#]/.test(body)) return null
+  let decoded = body
+  try { decoded = decodeURIComponent(body) } catch { return null }
+  if (!decoded || decoded.length > MAX_FRAGMENT_LENGTH || /[\x00-\x1f\x7f]/.test(decoded)) return null
+  return decoded.trim().toLowerCase()
+}
+
+function githubHeadingSlug(title: string): string {
+  return title
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_-]+/gu, '')
+    .replace(/ /g, '-')
+}
+
 export function buildMarkdownDocumentModel(source: string, resources: DocumentResourceDescriptor[], documentId: string) {
   const parser = createDocumentMarkdownParser()
-  const tokens = parser.parse(source, {})
+  const env: Record<string, unknown> = {}
+  const tokens = parser.parse(source, env)
   const images: typeof tokens = []
   visitDocumentImages(tokens, token => images.push(token))
   const owned = resources.filter(resource => resource.url === `papermind-document://${documentId.toLowerCase()}/resources/${resource.id}`
@@ -19,24 +47,35 @@ export function buildMarkdownDocumentModel(source: string, resources: DocumentRe
   // Never include original paths, URLs or alt source fragments in failure messages.
   for (const token of images) if (token.type === 'text') token.content = '[图片不可用]'
   const imageRule = parser.renderer.rules.image!
-  parser.renderer.rules.image = (items, index, options, env, self) => {
+  parser.renderer.rules.image = (items, index, options, renderEnv, self) => {
     const token = items[index]
     token.attrSet('loading', 'lazy')
     token.attrSet('referrerpolicy', 'no-referrer')
     if (documentHttpsUrl(token.attrGet('src') ?? '')) token.attrSet('crossorigin', 'anonymous')
-    return imageRule(items, index, options, env, self)
+    if (token.content) {
+      const plain = labelText(plainLabels.parseInline(token.content, renderEnv ?? env)).trim()
+      token.attrSet('alt', plain)
+      return self.renderToken(items, index, options)
+    }
+    return imageRule(items, index, options, renderEnv, self)
   }
   parser.renderer.rules.link_open = (items, index, options, _env, self) => {
     const token = items[index]
-    const href = documentHttpsUrl(token.attrGet('href') ?? '')
-    token.attrs = href
-      ? [['data-document-href', href], ['role', 'link'], ['tabindex', '0']]
-      : [['aria-disabled', 'true'], ['title', '不支持打开此链接']]
+    const rawHref = token.attrGet('href') ?? ''
+    const href = documentHttpsUrl(rawHref)
+    if (href) {
+      token.attrs = [['data-document-href', href], ['role', 'link'], ['tabindex', '0']]
+    } else {
+      const fragment = normalizeFragment(rawHref)
+      token.attrs = fragment
+        ? [['data-document-fragment', fragment]]
+        : [['aria-disabled', 'true'], ['title', '不支持打开此链接']]
+    }
     return self.renderToken(items, index, options)
   }
   // Parse → rewrite image tokens → render → sanitize. No untrusted HTML is inserted afterwards.
   const root = document.createElement('div')
-  root.innerHTML = DOMPurify.sanitize(parser.renderer.render(tokens, parser.options, {}), {
+  root.innerHTML = DOMPurify.sanitize(parser.renderer.render(tokens, parser.options, env), {
     USE_PROFILES: { html: true, mathMl: true },
     ADD_TAGS: ['annotation', 'semantics'],
     ADD_ATTR: ['referrerpolicy', 'crossorigin', 'encoding'],
@@ -56,6 +95,11 @@ export function buildMarkdownDocumentModel(source: string, resources: DocumentRe
   const outline: DocumentOutlineItem[] = []
   const index: Array<{ anchor: string; text: string }> = []
   const used = new Set<string>()
+  const canonicalNextSuffix = new Map<string, number>()
+  const exactCanonicalHeadings = new Map<string, string>()
+  const shortCanonicalHeadings = new Map<string, string>()
+  const githubAliases = new Map<string, string>()
+  const githubNextSuffix = new Map<string, number>()
   let blockNumber = 0
   const blocks = root.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6, p, pre, th, td, section, li, figcaption')
   for (const block of Array.from(blocks)) {
@@ -71,14 +115,50 @@ export function buildMarkdownDocumentModel(source: string, resources: DocumentRe
     const heading = /^H[1-6]$/.test(block.tagName)
     const stem = heading ? `heading-${text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '').slice(0, 160) || 'section'}` : `block-${++blockNumber}`
     let anchor = stem
-    for (let occurrence = 2; used.has(anchor); occurrence++) anchor = `${stem}-${occurrence}`
+    if (used.has(anchor)) {
+      let occurrence = canonicalNextSuffix.get(stem) ?? 2
+      while (used.has(`${stem}-${occurrence}`)) occurrence++
+      anchor = `${stem}-${occurrence}`
+      canonicalNextSuffix.set(stem, occurrence + 1)
+    }
     used.add(anchor)
     block.dataset.documentAnchor = anchor
     if (heading) {
       block.tabIndex = -1
       outline.push({ id: anchor, title: text, level: Number(block.tagName.slice(1)), location: { position: { mode: 'flow', anchor, scrollRatio: 0 } } })
+      exactCanonicalHeadings.set(anchor.toLowerCase(), anchor)
+      const shortCanonical = anchor.slice('heading-'.length).toLowerCase()
+      if (shortCanonical && !shortCanonicalHeadings.has(shortCanonical)) shortCanonicalHeadings.set(shortCanonical, anchor)
+      const baseSlug = githubHeadingSlug(text)
+      if (baseSlug) {
+        let alias = baseSlug
+        if (githubAliases.has(alias)) {
+          let suffix = githubNextSuffix.get(baseSlug) ?? 1
+          while (githubAliases.has(`${baseSlug}-${suffix}`)) suffix++
+          alias = `${baseSlug}-${suffix}`
+          githubNextSuffix.set(baseSlug, suffix + 1)
+        }
+        githubAliases.set(alias, anchor)
+      }
     }
     if (text) index.push({ anchor, text })
+  }
+  for (const link of Array.from(root.querySelectorAll<HTMLAnchorElement>('a[data-document-fragment]'))) {
+    const fragment = link.getAttribute('data-document-fragment') ?? ''
+    link.removeAttribute('data-document-fragment')
+    // Precedence: exact canonical anchor (#heading-*) -> GitHub slug -> short canonical -> normalized GitHub slug.
+    const resolved = exactCanonicalHeadings.get(fragment)
+      ?? githubAliases.get(fragment)
+      ?? shortCanonicalHeadings.get(fragment)
+      ?? githubAliases.get(githubHeadingSlug(fragment))
+    if (resolved) {
+      link.setAttribute('data-document-target', resolved)
+      link.setAttribute('role', 'link')
+      link.setAttribute('tabindex', '0')
+    } else {
+      link.setAttribute('aria-disabled', 'true')
+      link.setAttribute('title', '不支持打开此链接')
+    }
   }
   for (const element of Array.from(root.querySelectorAll('pre, table'))) {
     element.setAttribute('tabindex', '0')

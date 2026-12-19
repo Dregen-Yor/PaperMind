@@ -120,6 +120,15 @@ function openLink(event: Event) {
   event.preventDefault()
   if (event instanceof MouseEvent && event.type === 'auxclick' && event.button !== 1) return
   if (!current() || !ready) return
+  const targetAnchor = link.getAttribute('data-document-target')
+  if (targetAnchor) {
+    const target = anchors?.get(targetAnchor)
+    if (target && scroll.value) {
+      scroll.value.scrollTop += target.getBoundingClientRect().top - scroll.value.getBoundingClientRect().top
+      if (target instanceof HTMLElement) target.focus({ preventScroll: true })
+    }
+    return
+  }
   const url = documentHttpsUrl(link.getAttribute('data-document-href') ?? '')
   if (url) void window.db.document.openExternalUrl(url).catch(() => {
     if (current()) warning.value = '链接未能打开，请稍后重试。'

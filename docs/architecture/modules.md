@@ -53,7 +53,11 @@
 - 精读由模型阅读完整目录、逐页文本和页图，生成带对象引用的 Markdown。仅精读可续写。
 - [pdfSummaryReferences.ts](../../src/utils/pdfSummaryReferences.ts) 核对引用并按原 PDF 区域处理插图。[markdown.ts](../../src/utils/markdown.ts) 将独立图片和紧跟的来源段落排为带图注的插图。
 
-PDF 问答仍走 SAG2。
+### PDF 问答的 SAG2 分层检索
+
+- [scope.ts](../../src/utils/sag2/scope.ts) 解析章节子树与对象，缓存可引用性并记录重叠目标。[ranking.ts](../../src/utils/sag2/ranking.ts) 融合章节和正文排名，在选定区域内构建单元候选并分配席位。
+- [retrieve.ts](../../src/utils/sag2/retrieve.ts) 编排每轮两级选择、证据审核及复核。[decision.ts](../../src/utils/sag2/decision.ts) 定义共用契约，[Chat](../../src/utils/sag2/chatDecision.ts) 与 [System One](../../src/utils/sag2/systemOneDecision.ts) 分别构造无页码请求。[audit.ts](../../src/utils/sag2/audit.ts) 统一覆盖与噪声判断，保护显式目标和对象。
+- [diagnostics.ts](../../src/utils/sag2/diagnostics.ts) 定义逐轮候选、审核、保留与停止原因。[packing.ts](../../src/utils/sag2/packing.ts) 按多论文预算打包并核对目标覆盖。策略和审核结果只用于当次检索，不改变持久化索引或数据库结构。
 
 ### 实时网页的两阶段解析
 
@@ -103,7 +107,7 @@ Linux 桌面入口使用 `--papermind-open %f`，Windows 的“打开方式”�
 | `index` | `list`、`get`、`set` |
 | `preview` | `open`、`setBounds`、`back`、`forward`、`reload`、`close`、`openExternal`、`readCurrentSource`、`locateCitation`、`prepareSummary` |
 
-[JEV 请求](../../electron/jev.ts)按发送窗口隔离取消标识。主进程验证配置和请求体，只向指定根地址追加 `/systemone` 发出 POST。仅方舟官方北京决策地址追加 `ark-beta-systemone-api: true` 请求头。响应返回经过校验的分数或固定分类的错误。测试连接时并行查询系统代理策略，只显示直连、代理或混合策略，不显示代理地址或原始服务错误。
+[JEV 请求](../../electron/jev.ts)按发送窗口隔离取消标识。主进程验证配置和请求体，只向指定根地址追加 `/systemone` 发出 POST。仅方舟官方北京决策地址追加 `ark-beta-systemone-api: true` 请求头。[传输层](../../src/utils/sag2/jevTransport.ts) 在原有 `jev:request` 和 `jev:cancel` 通道上支持混合问题，按请求逐项核对 `noul` 分数及 `choice` 选项、概率分布与可选置信度。纯分数响应省略 `choices`，失败仅返回固定分类的错误。能力探测仅使用合成文本。测试连接时并行查询系统代理策略，只显示直连、代理或混合策略，不显示代理地址或原始服务错误。
 
 `data:export-file` 对应 `window.db.data.exportFile`。`preview:state` 是单向事件，由 `window.preview.onState` 订阅，单独计数。
 

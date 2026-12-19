@@ -44,7 +44,7 @@ it('runs actual PDF.js extraction and semantic grouping offline and only embeds 
   const dir = mkdtempSync(join(tmpdir(), 'pdf-analysis-'))
   try {
     const html = join(dir, 'overlay.html')
-    const run = spawnSync(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'bench/src/pdfAnalysisCli.ts', '--smoke', '--html', html],
+    const run = spawnSync(process.execPath, ['--import', 'tsx', 'bench/src/pdfAnalysisCli.ts', '--smoke', '--html', html],
       { encoding: 'utf8', timeout: 30_000 })
     expect(run.status, run.stderr).toBe(0)
     const report = JSON.parse(run.stdout)

@@ -81,6 +81,7 @@ export interface DbApi {
     remove: (id: string) => Promise<void>
     update: (id: string, patch: Partial<Pick<Highlight, 'note'>>) => Promise<void>
   }
+  /** Mixed noul/choice requests share one validated transport and cancellation registry. */
   jev: {
     request(id: string, config: Sag2DecisionConfig, body: string): Promise<JevResult>
     cancel(id: string): Promise<void>

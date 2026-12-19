@@ -242,4 +242,21 @@ const answer = 42
     expect(html).not.toContain('\\(')
     expect(html).not.toContain('\\)')
   })
+
+  it('keeps escaped prose brackets and markers literal while preserving genuine bracket math', () => {
+    const qwen = view('See [📑 blog (Qwen3-2507) \\[coming soon\\]](https://example.com/qwen), [ref \\[C\\]](https://example.com/c), and [release \\[V2-beta\\]](https://example.com/v2).')
+    expect(qwen.querySelector('.katex')).toBeNull()
+    expect(qwen.querySelectorAll('a')[0].textContent).toBe('📑 blog (Qwen3-2507) [coming soon]')
+    expect(qwen.querySelectorAll('a')[1].textContent).toBe('ref [C]')
+    expect(qwen.querySelectorAll('a')[2].textContent).toBe('release [V2-beta]')
+
+    const prose = view('Markers \\[TODO\\], \\[Optional\\], \\[1\\], \\[1, 2\\], \\[1-3\\], \\[well-known\\] stay text.\n\n\\[TODO\\]')
+    expect(prose.querySelector('.katex')).toBeNull()
+    expect(prose.textContent).toContain('[TODO], [Optional], [1], [1, 2], [1-3], [well-known]')
+    expect(prose.querySelector('p:last-child')?.textContent).toBe('[TODO]')
+
+    const math = view('Inline \\[a - b\\], \\[f(x)\\], \\[sin(x)\\], \\[-x\\], \\[x!\\], \\[a,b\\], \\[x^2\\] and link [formula \\[x^2\\]](https://example.com/m).\n\n\\[f(x)\\]')
+    expect(math.querySelectorAll('.katex-display')).toHaveLength(9)
+    expect(math.querySelector('.katex-error')).toBeNull()
+  })
 })

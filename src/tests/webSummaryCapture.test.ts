@@ -289,4 +289,222 @@ describe('rendered live webpage summary materials', () => {
       expect(cancel).toHaveBeenCalledOnce()
     } finally { deadline.mockRestore() }
   })
+
+  it('prefers explicit TeX and validated Parsoid metadata over raw MathML while qualifying alttext', () => {
+    const parsed = parseRenderedHtml(liveSource(`<main>
+      <p>Inline <math alttext="c\\in[1,5]"><semantics><mi>c</mi><annotation encoding="application/x-tex"></annotation><annotation encoding="application/x-tex">c \\in [1, 5]</annotation></semantics></math>.</p>
+      <span typeof="mw:Extension/math" data-mw='{"name":"math","body":{"extsrc":"{\\\\displaystyle E=mc^2}"}}'>
+        <math><mi>E</mi></math>
+        <img class="mwe-math-fallback-image-inline" src="/fallback.svg" alt="E=mc^2">
+      </span>
+      <math data-mw="{broken json" alttext="a + b = c"><mi>a</mi></math>
+      <math alttext="fraction with numerator a and denominator b"><mfrac><mi>a</mi><mi>b</mi></mfrac></math>
+      <span class="MathJax" alttext="x^2"><script type="math/tex">\\sum_{i=1}^n x_i</script></span>
+    </main>`))
+    const formulas = parsed.document.items.filter(item => item.kind === 'formula')
+    expect(formulas).toHaveLength(5)
+    expect(formulas[0]).toMatchObject({ formulaFormat: 'latex', text: 'c \\in [1, 5]' })
+    expect(formulas[1]).toMatchObject({ formulaFormat: 'latex', text: '{\\displaystyle E=mc^2}' })
+    expect(formulas[2]).toMatchObject({ formulaFormat: 'latex', text: 'a + b = c' })
+    expect(formulas[3]).toMatchObject({ formulaFormat: 'mathml', text: expect.stringContaining('<mfrac>') })
+    expect(formulas[4]).toMatchObject({ formulaFormat: 'latex', text: '\\sum_{i=1}^n x_i' })
+    // Parsoid wrapper deduplicates its fallback image.
+    expect(parsed.document.items.filter(item => item.kind === 'picture')).toHaveLength(0)
+    expect(parsed.resources).toEqual([])
+  })
+
+  it('captures SVG object figures without fetching SVG bytes and binds nested subfigure captions', async () => {
+    const png = await sharp({ create: { width: 2, height: 2, channels: 4, background: '#336699' } }).png().toBuffer()
+    const source = liveSource(`<main>
+      <figure id="outer">
+        <div class="ltx_flex_figure">
+          <figure id="p1"><object type="image/svg+xml; charset=utf-8" data="fig4.svg">fallback text</object><figcaption>Figure 4: First panel</figcaption></figure>
+          <figure id="p2"><object type="image/svg+xml" data="fig5.svg"></object><figcaption>Figure 5: Second panel</figcaption></figure>
+        </div>
+        <figcaption>Overall comparison across both panels</figcaption>
+      </figure>
+      <object type="application/pdf" data="doc.pdf">ignored pdf</object>
+      <object type="image/svg+xml" data="">empty data</object>
+    </main>`)
+    const parsed = parseRenderedHtml(source)
+    const pictures = parsed.document.items.filter(item => item.kind === 'picture')
+    expect(pictures).toHaveLength(2)
+    expect(pictures.map(item => item.caption)).toEqual(['Figure 4: First panel', 'Figure 5: Second panel'])
+    expect(parsed.resources).toEqual([
+      expect.objectContaining({ materialId: 'picture-1', kind: 'capture', tag: 'object' }),
+      expect.objectContaining({ materialId: 'picture-2', kind: 'capture', tag: 'object' }),
+    ])
+    const shared = parsed.document.items.find(item => item.text === 'Overall comparison across both panels')
+    expect(shared?.relatedIds).toEqual(['picture-1', 'picture-2'])
+    expect(parsed.document.items.map(item => item.text).join(' ')).not.toMatch(/fallback text|ignored pdf|empty data/)
+
+    const fetch = vi.fn()
+    const capturePage = vi.fn(async () => ({ toPNG: () => png }))
+    const contents = {
+      isDestroyed: () => false,
+      getURL: () => source.finalUrl,
+      session: { fetch },
+      capturePage,
+      // Even if a malicious or unexpected page script yields currentSrc on an object, keep capture-only behavior.
+      mainFrame: { executeJavaScript: vi.fn(async () => [
+        { rect: { x: 0, y: 0, width: 20, height: 10 }, currentSrc: 'https://evil.example/a.svg' },
+        { rect: undefined },
+      ]) },
+    }
+    const prepared = await prepareLiveWebSummary(contents as any, 'svg-obj', source)
+    expect(fetch).not.toHaveBeenCalled()
+    expect(capturePage).toHaveBeenCalledOnce()
+    expect(prepared.candidates).toHaveLength(1)
+    expect(prepared.input.document.warnings.join(' ')).toContain('不在当前可见区域')
+  })
+
+  it('aggregates inline runs across definition lists and leaf divs while preserving nested structure and background images', () => {
+    const parsed = parseRenderedHtml(liveSource(`<main>
+      <dl>
+        <dt><em><span>class</span></em> <span>torch.nn.</span><span>MultiheadAttention</span>(<span>embed_dim</span>)</dt>
+        <dd>
+          Summary <code>note</code> with <math alttext="d_k"><mi>d</mi></math>.
+          <p>Detailed paragraph.</p>
+          <ul><li>Option A<ul><li>Sub-option A1</li></ul></li></ul>
+        </dd>
+      </dl>
+      <div class="img-caption" style="background-image:url('/bg.png')">Multiplying <code>x1</code> by <code>WQ</code></div>
+      <p><math alttext="y = W x"><mi>y</mi></math></p>
+    </main>`))
+    const texts = parsed.document.items.filter(item => item.kind === 'text').map(item => item.text)
+    expect(texts).toEqual([
+      'class torch.nn.MultiheadAttention(embed_dim)',
+      'Summary note with [formula-1].',
+      'Detailed paragraph.',
+      '- Option A',
+      '- Sub-option A1',
+      'Multiplying x1 by WQ',
+    ])
+    expect(parsed.resources).toContainEqual(expect.objectContaining({ url: 'https://example.org/bg.png', tag: 'div' }))
+    expect(parsed.document.items.filter(item => item.kind === 'formula').map(item => item.text)).toEqual(['d_k', 'y = W x'])
+    expect(parsed.locations).toHaveLength(parsed.document.items.length)
+  })
+
+  it('unwraps equation and presentation tables while keeping real data tables and filtering page chrome', () => {
+    const parsed = parseRenderedHtml(liveSource(`<body>
+      <dialog><h5>Hidden modal</h5><p>Do not include</p></dialog>
+      <header class="site-header"><a href="/why">Why HTML?</a></header>
+      <article>
+        <header><h1>Paper Title</h1></header>
+        <div class="mw-portlet-lang"><ul><li>Afrikaans</li><li>Arabic</li></ul></div>
+        <div role="toolbar"><button>Edit</button><span>Toolbar text</span></div>
+        <h2>Method <span class="mw-editsection">[edit]</span></h2>
+        <p>See Eq. (1) and Table 1.</p>
+        <table id="S3.E1" class="ltx_equation ltx_eqn_table">
+          <tr><td></td><td><math><semantics><mi>L</mi><annotation encoding="application/x-tex">L = -\\log p</annotation></semantics></math></td><td></td><td>(1)</td></tr>
+        </table>
+        <table role="presentation"><tr><td><p>Notice text inside presentation table</p></td></tr></table>
+        <table><caption>Table 1: Scores</caption><tr><th>Model</th><th>Acc</th></tr><tr><td>A</td><td>91.2</td></tr></table>
+      </article>
+    </body>`))
+    expect(parsed.document.items.filter(item => item.kind === 'heading').map(item => item.text)).toEqual(['Paper Title', 'Method'])
+    const eq = parsed.document.items.find(item => item.kind === 'formula')
+    expect(eq).toMatchObject({ formulaFormat: 'latex', text: 'L = -\\log p', caption: 'Eq. 1', anchor: 'S3.E1' })
+    const tables = parsed.document.items.filter(item => item.kind === 'table')
+    expect(tables).toHaveLength(1)
+    expect(tables[0].caption).toBe('Table 1: Scores')
+    const refParagraph = parsed.document.items.find(item => item.text === 'See Eq. (1) and Table 1.')
+    expect(refParagraph?.relatedIds).toEqual(expect.arrayContaining([eq!.id, tables[0].id]))
+    const fullText = parsed.document.items.map(item => item.text).join(' ')
+    expect(fullText).toContain('Notice text inside presentation table')
+    expect(fullText).not.toMatch(/Hidden modal|Do not include|Why HTML\?|Afrikaans|Toolbar text|\[edit\]/)
+  })
+
+  it('never fetches hidden/excluded images or descends into SVG object fallback landmarks', async () => {
+    const fetch = vi.fn()
+    const source = liveSource(`<body>
+      <p>Actual article</p>
+      <p><img hidden data-src="/hidden.png"></p>
+      <p><object type="application/pdf" data="/x.pdf"><img src="/pdf-fallback.png"></object></p>
+      <object type="image/svg+xml" data="/diagram.svg">
+        <div role="main"><img data-src="/fallback-svg-img.png"><p>Fallback main</p></div>
+      </object>
+    </body>`)
+    const parsed = parseRenderedHtml(source)
+    expect(parsed.document.items.map(item => item.text)).toContain('Actual article')
+    expect(parsed.document.items.map(item => item.text).join(' ')).not.toContain('Fallback main')
+    expect(parsed.resources).toEqual([expect.objectContaining({ kind: 'capture', tag: 'object' })])
+    const contents = {
+      isDestroyed: () => false, getURL: () => source.finalUrl, session: { fetch },
+      capturePage: vi.fn(), mainFrame: { executeJavaScript: vi.fn(async () => [{}]) },
+    }
+    await prepareLiveWebSummary(contents as any, 'isolated', source)
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('keeps mathematical grids, hidden assistive MathML, inline background images, and distinct span citation locations', () => {
+    const parsed = parseRenderedHtml(liveSource(`<main>
+      <table><tr><td><math><mi>a</mi></math></td><td><math><mi>b</mi></math></td></tr><tr><td><math><mi>c</mi></math></td><td><math><mi>d</mi></math></td></tr></table>
+      <table><tr><td><math><mi>x</mi></math></td></tr><tr><td>(2)</td></tr></table>
+      <math alttext="x-axis length"><mfrac><mi>a</mi><mi>b</mi></mfrac></math>
+      <mjx-container><mjx-assistive-mml aria-hidden="true"><math><mi>z</mi></math></mjx-assistive-mml></mjx-container>
+      <span style="background-image:url('/inline-bg.png')"></span>
+      <dt><table><tr><td>Direct table in dt</td></tr></table></dt>
+      <div><span id="a">First passage</span><p>Middle passage</p><span id="b">Last passage</span></div>
+    </main>`))
+    // 2x2 formula grid, number-only-row table, and direct table inside <dt> all survive as tables.
+    expect(parsed.document.items.filter(item => item.kind === 'table')).toHaveLength(3)
+    const formulas = parsed.document.items.filter(item => item.kind === 'formula')
+    // Descriptive "x-axis length" keeps MathML; aria-hidden assistive MathML survives as MathML.
+    expect(formulas.some(f => f.formulaFormat === 'mathml' && f.text.includes('<mfrac>'))).toBe(true)
+    expect(formulas.some(f => f.formulaFormat === 'mathml' && f.text.includes('<mi>z</mi>'))).toBe(true)
+    expect(parsed.resources).toContainEqual(expect.objectContaining({ url: 'https://example.org/inline-bg.png', tag: 'span' }))
+    // Distinct inline spans split by <p> keep distinct element locations and anchors.
+    const firstIdx = parsed.document.items.findIndex(item => item.text === 'First passage')
+    const lastIdx = parsed.document.items.findIndex(item => item.text === 'Last passage')
+    expect(parsed.document.items[firstIdx].anchor).toBe('a')
+    expect(parsed.document.items[lastIdx].anchor).toBe('b')
+    expect(parsed.locations[firstIdx]).toMatchObject({ tag: 'span' })
+    expect(parsed.locations[lastIdx]).toMatchObject({ tag: 'span' })
+    expect(parsed.locations[firstIdx].path).not.toEqual(parsed.locations[lastIdx].path)
+  })
+
+  it('ignores unused CSS custom properties, var() fallbacks, and inactive live backgrounds, prunes hidden MathML, and preserves role="main" headers', async () => {
+    const source = liveSource(`<body>
+      <header class="site-header"><a href="/nav">Site Chrome</a></header>
+      <div role="main">
+        <header><h1>Article Title Inside Role Main</h1></header>
+        <p><span style="--background-image:url(/unused.png)">Custom prop text</span></p>
+        <p><span style="--image:none; background-image:var(--image, url(/unused-var.png))">Var fallback text</span></p>
+        <p><span style="background-image:url('/overridden.png'); background-image: none">Overridden bg</span></p>
+        <p><span style="/* background-image:url(/commented.png) */ color: red">Commented bg</span></p>
+        <p><span style="background-image:url('/real.png')">Real bg</span></p>
+        <mjx-container>
+          <script type="math/tex" hidden>\\text{hidden-script}</script>
+          <object data="/fallback.bin"><script type="math/tex">\\text{object-fallback}</script></object>
+          <math hidden data-latex="hidden-math"></math>
+          <mjx-assistive-mml aria-hidden="true"><math><mi>w</mi><mtext hidden>Hidden fallback</mtext></math></mjx-assistive-mml>
+        </mjx-container>
+      </div>
+    </body>`)
+    const parsed = parseRenderedHtml(source)
+    expect(parsed.document.items.filter(item => item.kind === 'heading').map(item => item.text)).toEqual(['Article Title Inside Role Main'])
+    expect(parsed.document.items.map(item => item.text).join(' ')).not.toContain('Site Chrome')
+    expect(parsed.resources).toEqual([
+      expect.objectContaining({ url: 'https://example.org/real.png', tag: 'span', fromCssBackground: true }),
+    ])
+    const formulas = parsed.document.items.filter(item => item.kind === 'formula')
+    expect(formulas).toHaveLength(1)
+    expect(formulas[0]).toMatchObject({ formulaFormat: 'mathml' })
+    expect(formulas[0].text).toContain('<mi>w</mi>')
+    expect(formulas[0].text).not.toMatch(/hidden-script|object-fallback|hidden-math|Hidden fallback/)
+
+    // P1-3: Missing live binding or inactive computed backgroundImage must issue ZERO session fetches.
+    const fetch = vi.fn()
+    const contents = {
+      isDestroyed: () => false,
+      getURL: () => source.finalUrl,
+      session: { fetch },
+      capturePage: vi.fn(),
+      mainFrame: { executeJavaScript: vi.fn(async () => [{ matched: true, computedBackgroundUrls: [] }]) },
+    }
+    const prepared = await prepareLiveWebSummary(contents as any, 'css-bg-inactive', source)
+    expect(fetch).not.toHaveBeenCalled()
+    expect(prepared.candidates).toEqual([])
+  })
 })

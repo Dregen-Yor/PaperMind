@@ -13,6 +13,35 @@ function closingDelimiter(source: string, delimiter: string, start: number): num
   return -1
 }
 
+function isBracketDisplayMath(content: string, insideLink: boolean): boolean {
+  const raw = content.trim()
+  if (!raw) return false
+  if (content.includes('\n')) return true
+  if (/\\[a-zA-Z]+|\\[{}_^%$#&,]/.test(raw)) return true
+  if (/[_^{}=<>+*|±×÷∑∫∏√∞≈≠≤≥∈∉⊂⊃⊆⊇∪∩∀∃∂∇→←↔⇒⇔\u0370-\u03ff]/.test(raw)) return true
+  // Unary signed variable/number (e.g. \[-x\], \[-1\]).
+  if (/^[-+]\s*(?:[A-Za-z]['′]?|\d+(?:\.\d+)?)$/.test(raw)) return true
+  // Factorials (e.g. \[x!\], \[n!\], \[(n-1)!\]).
+  if (/(?:^|[\s(])(?:[A-Za-z]|\d+|\))!/.test(raw)) return true
+  // Function application (e.g. \[f(x)\], \[sin(x)\], \[log(n)\]), excluding multi-word prose parentheticals.
+  if (/(?:^|[\s(])(?:[A-Za-z]['′]?|sin|cos|tan|cot|sec|csc|sinh|cosh|tanh|arcsin|arccos|arctan|log|ln|lg|exp|min|max|arg|sup|inf|lim|det|dim|gcd|lcm|ker|deg|Pr|Var|Cov|Re|Im)\s*\([^()]{1,64}\)/.test(raw)
+    && !/[A-Za-z]{2,}\s+[A-Za-z]{2,}/.test(raw)) {
+    return true
+  }
+  // Comma-separated mathematical identifiers/tuples (e.g. \[a,b\], \[x, y\]), excluding numeric citations like \[1, 2\].
+  if (/^(?=.*[A-Za-z])[A-Za-z0-9]['′]?(?:\s*,\s*[A-Za-z0-9]['′]?)+$/.test(raw)) return true
+  // Binary '-' or '/' only between concise math atoms, never hyphenated prose, version tags (\[V2-beta\]), or citation ranges (\[1-3\]).
+  if (!/^\d+-\d+$/.test(raw)
+    && /(?:^|[\s(])(?:[A-Za-z]|\d+(?:\.\d+)?)\s*[-/]\s*(?:[A-Za-z]|\d+(?:\.\d+)?)(?=$|[\s),.;:])/.test(raw)
+    && !/[A-Za-z0-9]{2,}-[A-Za-z]{2,}/.test(raw)) {
+    return true
+  }
+  // Outside link labels, a single mathematical identifier (e.g. \[x\]) remains display math;
+  // inside link labels, escaped prose or markers like \[coming soon\] or \[C\] stay literal text.
+  if (!insideLink && /^[A-Za-z]['′]?$/.test(raw)) return true
+  return false
+}
+
 /** Shared syntax rules; rendering must never rewrite code or link destinations. */
 export function createMarkdownParser() {
   const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true })
@@ -30,9 +59,12 @@ export function createMarkdownParser() {
     if (opening !== '\\[' && opening !== '\\(') return false
     const end = closingDelimiter(state.src, opening === '\\[' ? '\\]' : '\\)', state.pos + 2)
     if (end < 0 || end + 2 > state.posMax) return false
+    const content = state.src.slice(state.pos + 2, end)
+    const insideLink = ((state as { linkLevel?: number }).linkLevel ?? 0) > 0
+    if (opening === '\\[' && !isBracketDisplayMath(content, insideLink)) return false
     if (!silent) {
       const token = state.push(opening === '\\[' ? 'math_inline_double' : 'math_inline', 'math', 0)
-      token.content = state.src.slice(state.pos + 2, end)
+      token.content = content
       token.markup = opening
     }
     state.pos = end + 2
@@ -60,6 +92,8 @@ export function createMarkdownParser() {
       const rest = text.slice(finish + 2).trim()
       // With trailing prose, inline parsing preserves both math and prose.
       if (rest && !/^\([^()\n]+\)$/.test(rest)) return false
+      const body = [...lines, text.slice(0, finish)].join('\n')
+      if (opening === '\\[' && !isBracketDisplayMath(body, false)) return false
       if (silent) return true
       lines.push(text.slice(0, finish))
       const token = state.push('display_math', 'math', 0)

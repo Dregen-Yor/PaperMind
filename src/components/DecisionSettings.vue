@@ -5,7 +5,7 @@ import { ArrowDown, Check, Link, Lock, Refresh } from '@element-plus/icons-vue'
 import { useChatStore } from '../stores/chat'
 import { isSystemOneKeyMissing, validateSag2DecisionConfig, type Sag2DecisionConfig } from '../utils/sag2/decisionConfig'
 import { aliBase, decisionEndpoint, matchingProfiles, platformFor, platforms, providers, resolveDecision, type Platform } from '../utils/sag2/decisionProviders'
-import { probeSystemOne } from '../utils/sag2/systemOneDecision'
+import { probeSystemOneCapabilities } from '../utils/sag2/systemOneDecision'
 import ConnectionPulse from './ConnectionPulse.vue'
 import DecisionMark from './DecisionMark.vue'
 
@@ -111,8 +111,15 @@ async function probe() {
   result.value = undefined
   testing.value = true
   try {
-    const detail = await probeSystemOne(resolveDecision(checked(), chatStore.profiles), { signal: request.signal })
-    if (!request.signal.aborted) result.value = { ok: true, message: '连接成功 ' + (detail ?? '') }
+    const capabilities = await probeSystemOneCapabilities(resolveDecision(checked(), chatStore.profiles), {
+      signal: request.signal,
+    })
+    if (request.signal.aborted) return
+    if (!capabilities.noul) throw new Error(capabilities.errors.noul ?? 'JEV noul 测试失败。')
+    if (!capabilities.choice) {
+      throw new Error('noul 测试通过，四选项 choice 证据审核测试失败。' + (capabilities.errors.choice ?? ''))
+    }
+    result.value = { ok: true, message: '连接成功，支持 noul 和四选项 choice。' + (capabilities.detail ?? '') }
   } catch (error) {
     if (!request.signal.aborted) fail(error)
   } finally {

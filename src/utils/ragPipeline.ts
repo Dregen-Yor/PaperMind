@@ -2,9 +2,19 @@ import { retrieveEk5, type Ek5Index } from './ek5/index'
 import type { Sag2Index } from './sag2'
 import { buildSentenceCitationPool, renderAnswer, type SentenceCitation } from './sag2/citations'
 import type { HierarchicalDecision } from './sag2/decision'
-import { packEvidenceAcrossPapers, type EvidenceCandidate } from './sag2/packing'
+import {
+  evidenceToContextPiece, packEvidenceAcrossPapers, reconcilePackedCoverage, type EvidenceCandidate,
+} from './sag2/packing'
 import { buildQueryPlan, hasCrossScriptGap, type QueryPlan } from './sag2/queryPlan'
-import { expandSag2Query, retrieveSag2, type Sag2DecisionFn, type Sag2Diagnostics } from './sag2/retrieve'
+import {
+  defaultRound1SelectionMode,
+  expandSag2Query,
+  needsSag2BilingualExpansion,
+  retrieveSag2,
+  type Sag2DecisionFn,
+  type Sag2Diagnostics,
+  type Sag2RetrievalStrategy,
+} from './sag2/retrieve'
 import type { SystemOneDecision } from './sag2/systemOneDecision'
 import { collectLeafNodes, scoreAndSelect, type IndexNode, type RetrievalResult, type ScoreOptions } from './pageIndex'
 import { rewriteQuery, type ChatTurn } from './queryRewrite'
@@ -101,6 +111,7 @@ export interface IndexedPaper {
 export interface RagOptions extends ScoreOptions {
   /** Product path: reject legacy retrieval instead of silently switching methods. */
   retrievalMode?: 'ek5' | 'sag2'
+  sag2Strategy?: Partial<Sag2RetrievalStrategy>
   /** 是否启用查询改写，默认 true（仍需历史轮数达标才实际触发） */
   enableRewrite?: boolean
   /**
@@ -260,7 +271,7 @@ export async function retrieveRagContext(
 ): Promise<RagRetrievalStage> {
   const now = deps.now ?? Date.now
   const pipelineStartedAt = now()
-  const { enableRewrite = true, externalContext, maxContextChars, retrievalMode, ...scoreOpts } = opts
+  const { enableRewrite = true, externalContext, maxContextChars, retrievalMode, sag2Strategy, ...scoreOpts } = opts
   if (maxContextChars !== undefined && (!Number.isInteger(maxContextChars) || maxContextChars <= 0)) {
     throw new Error('maxContextChars must be a positive integer')
   }
@@ -288,8 +299,13 @@ export async function retrieveRagContext(
     && (!systemOne || !!deps.hierarchicalDecision)
 
   if (usesHierarchicalSag2) {
+    const backendKind = deps.hierarchicalDecision?.backend ?? 'chat-llm'
+    const effectiveRound1Mode = sag2Strategy?.round1SelectionMode === undefined
+      ? defaultRound1SelectionMode(backendKind)
+      : sag2Strategy.round1SelectionMode
     const needsRewrite = enableRewrite && recentHistory.filter(t => t.content.trim().length > 0).length >= REWRITE_MIN_HISTORY
-    const needsBilingual = papers.some(p => hasCrossScriptGap(query, p.sag2!.hierarchy!.units.map(u => u.text)))
+    const needsBilingual = needsSag2BilingualExpansion(backendKind, effectiveRound1Mode)
+      && papers.some(p => hasCrossScriptGap(query, p.sag2!.hierarchy!.units.map(u => u.text)))
     const rewriteStartedAt = now()
     sharedQueryPlan = await buildQueryPlan({
       query,
@@ -314,7 +330,6 @@ export async function retrieveRagContext(
 
   // Call 2（每篇论文，段落索引 / 单叶节点 / 单节点树时短路不发请求）：评分多选
   let sharedExpansion: Promise<string[]> | undefined
-  let sharedFallbackExpansion: Promise<string[]> | undefined
   const retrievals: Array<PipelineRetrieval & { evidenceCandidates?: EvidenceCandidate[] }> = []
   let treeRouted = false
   if (!skipRetrieval) {
@@ -331,16 +346,7 @@ export async function retrieveRagContext(
           systemOne,
           hierarchicalDecision: deps.hierarchicalDecision,
           queryPlan: sharedQueryPlan,
-          fallbackExpand: () => sharedFallbackExpansion ??= buildQueryPlan({
-            query: retrievalQuery,
-            history: [],
-            needsRewrite: false,
-            needsBilingualExpansion: true,
-            llm: prompt => {
-              llmCalls++
-              return llm(prompt)
-            },
-          }).then(p => p.lexicalVariants),
+          sag2Strategy,
           ...(systemOne ? { expand: (expandLlm: LLMFn) => sharedExpansion ??= expandSag2Query(retrievalQuery, expandLlm) } : {}),
         })
         retrievals.push(result)
@@ -392,45 +398,86 @@ export async function retrieveRagContext(
   let contextTruncated: boolean
   let packedTruncation = false
 
-  // Coverage-aware multi-paper evidence packing for hierarchical sag2-v3 retrievals.
-  const effectiveRetrievals = usesHierarchicalSag2 && maxContextChars !== undefined
+  // Coverage-aware multi-paper evidence packing for hierarchical sag2-v4 retrievals.
+  // Use the exact same paper descriptors for packing and `buildSentenceCitationPool` so
+  // rendered context length and minted citation IDs never diverge.
+  const packingPaperDescriptors = papers.map(p => ({
+    ...(p.documentId !== undefined ? { documentId: p.documentId } : {}),
+    ...(p.paperLabel !== undefined ? { paperLabel: p.paperLabel } : {}),
+  }))
+  // Run citation eligibility filtering and scope-coverage reconciliation for BOTH bounded and
+  // unbounded hierarchical sag2-v4 retrievals so diagnostics stay consistent regardless of budget.
+  const effectiveRetrievals = usesHierarchicalSag2
     ? (() => {
         const { packed, truncated } = packEvidenceAcrossPapers(
-          papers.map((p, idx) => ({ documentId: p.documentId ?? `paper-${idx}`, paperLabel: p.paperLabel })),
+          packingPaperDescriptors,
           retrievals.map(r => r.evidenceCandidates ?? []),
           maxContextChars,
         )
-        packedTruncation = truncated
+        packedTruncation = maxContextChars !== undefined && truncated
         return retrievals.map((r, i) => {
           const items = packed[i].items
+          const updatedSag2 = r.sag2 && {
+            ...r.sag2,
+            selectedCount: items.length,
+            ...(r.sag2.scopeCoverage ? {
+              scopeCoverage: reconcilePackedCoverage(r.sag2.scopeCoverage, packed[i]),
+            } : {}),
+          }
           return {
             ...r,
+            ...(updatedSag2 ? { sag2: updatedSag2 } : {}),
             context: items.map(item => item.text).join(CONTEXT_GROUP_SEPARATOR),
-            sources: items.map(item => [item.heading, `第 ${item.page + 1} 页`].filter(Boolean).join(' · ')),
-            selected: items.map(item => ({
-              nodeId: item.unitId,
-              title: item.heading ?? `第 ${item.page + 1} 页`,
-              startPage: item.page,
-              endPage: item.page,
-              summary: '',
-              nodes: [],
-            })),
+            sources: items.map(item => [item.heading, item.label, `第 ${item.page + 1} 页`].filter(Boolean).join(' · ')),
+            selected: items.map(item => {
+              let endPage = item.page
+              if (item.spans?.length) {
+                for (const sp of item.spans) {
+                  const p = sp.page ?? item.page
+                  if (p > endPage) endPage = p
+                }
+              }
+              return {
+                nodeId: item.unitId,
+                title: item.heading ?? item.label ?? `第 ${item.page + 1} 页`,
+                startPage: item.page,
+                endPage,
+                summary: '',
+                nodes: [],
+              }
+            }),
             contextGroups: items.map(item => ({
-              pieces: [{
-                page: item.page,
-                text: item.text,
-                ...(item.region ? { region: item.region } : {}),
-                ...(item.spans ? { spans: item.spans } : {}),
-              }],
+              pieces: [evidenceToContextPiece(item)],
             })),
           }
         })
       })()
     : retrievals
 
-  const citationPool = retrievalMode === 'sag2'
-    && effectiveRetrievals.some((retrieval, index) => papers[index]?.documentId && retrieval.selected.length)
-    ? buildSentenceCitationPool(papers, effectiveRetrievals) : undefined
+  // Surface an explicit budget failure if ANY resolved explicit target with citable evidence was starved by the budget.
+  if (usesHierarchicalSag2) {
+    const budgetStarvedScope = effectiveRetrievals.some(r => {
+      const cov = r.sag2?.scopeCoverage
+      if (!cov) return false
+      if (cov.targets?.length) {
+        return cov.targets.some(t => t.emptyReason === 'budget-exceeded')
+      }
+      return cov.requiredUnitIds.length > 0 && cov.includedUnitIds.length === 0
+    })
+    if (budgetStarvedScope) {
+      throw new Error('所指定章节或图表的内容超出了当前参考内容上限，请在设置中提高参考内容上限或减少论文数量后重试。')
+    }
+  }
+
+  const hasCitedPaper = effectiveRetrievals.some((retrieval, index) => papers[index]?.documentId && retrieval.selected.length)
+  const citationPool = retrievalMode === 'sag2' && hasCitedPaper
+    ? buildSentenceCitationPool(packingPaperDescriptors, effectiveRetrievals)
+    : undefined
+  // Single authoritative hierarchical renderer (identical to packing measurement even when papers lack documentId).
+  const hierarchicalRendered = usesHierarchicalSag2 && !citationPool
+    ? buildSentenceCitationPool(packingPaperDescriptors, effectiveRetrievals).context
+    : undefined
+
   if (!desktop && !skipRetrieval && !citationPool && deps.materialize) {
     // benchmark 受控预算：上下文文本与页序从同一次物化产出，禁止事后反推（§3.1 / §4.1）
     const materialized = deps.materialize(retrievals.flatMap(r => r.contextGroups))
@@ -441,7 +488,7 @@ export async function retrieveRagContext(
   } else {
     const unboundedContext = skipRetrieval
       ? (externalContext as string)
-      : citationPool?.context ?? effectiveRetrievals.flatMap((r, i) => {
+      : citationPool?.context ?? hierarchicalRendered ?? effectiveRetrievals.flatMap((r, i) => {
           if (retrievalMode === 'sag2' && !r.context) return []
           const label = papers[i]?.paperLabel
           return label ? [`[Paper: ${label.replace(/[\r\n]/g, ' ')}]\n${r.context}`] : [r.context]
@@ -450,8 +497,10 @@ export async function retrieveRagContext(
       && maxContextChars !== undefined && unboundedContext.length > maxContextChars) {
       throw new Error('所选论文的参考内容超出上下文预算，请减少论文数量、划选原文提问，或在设置中提高参考内容上限。')
     }
-    contextTruncated = packedTruncation || (maxContextChars !== undefined && unboundedContext.length > maxContextChars)
-    context = maxContextChars !== undefined && unboundedContext.length > maxContextChars
+    const scopeIncomplete = effectiveRetrievals.some(r => r.sag2?.scopeCoverage && !r.sag2.scopeCoverage.complete)
+    contextTruncated = packedTruncation || scopeIncomplete || (maxContextChars !== undefined && unboundedContext.length > maxContextChars)
+    // Never independently slice a hierarchical rendered string; `packEvidenceAcrossPapers` guarantees `<= maxContextChars`.
+    context = !usesHierarchicalSag2 && maxContextChars !== undefined && unboundedContext.length > maxContextChars
       ? unboundedContext.slice(0, maxContextChars)
       : unboundedContext
   }

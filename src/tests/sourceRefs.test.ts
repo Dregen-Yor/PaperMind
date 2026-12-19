@@ -1,3 +1,4 @@
+import { auditByText, mockChatAudit } from './fixtures/sag2Decision'
 vi.mock('../utils/pdfAnalysisExtractor', () => ({
   extractPdfAnalysis: vi.fn(async source => (await import('./fixtures/pdfAnalysis')).analysisFromExtractedPdf(source, (await import('./fixtures/ek5')).ek5Doc)),
 }))
@@ -45,9 +46,15 @@ describe('来源芯片与跳转一致性（#1）', () => {
   })
 
   it('芯片文本页区间与 startPage 一致，且带 documentId', async () => {
-    global.fetch = vi.fn()
-      .mockResolvedValueOnce(llm('{"selectedIds":["p1-0"],"sufficient":true,"bridgeTerms":[]}'))
-      .mockResolvedValueOnce(sse('答案'))
+    global.fetch = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string)
+      if (body.stream) return sse('答案')
+      const prompt: string = body.messages.at(-1).content
+      if (prompt.startsWith('Prepare a retrieval plan')) {
+        return llm('{"standaloneQuery":"问题","lexicalVariants":["lasers","results"]}')
+      }
+      return llm(auditByText(prompt, text => text.includes('Lasers succeed.')))
+    }) as any
     const store = useChatStore()
     await store.init()
     const conv = await store.newConversation('t', ['p1'])
@@ -73,21 +80,35 @@ describe('来源芯片与跳转一致性（#1）', () => {
   })
 
   it('stores one source when several retrieved passages share a section and page', async () => {
-    const pdf = {
-      pages: [`Abstract\n${'The abstract reports the laser results. '.repeat(40)}`],
+    const base = analysisFromExtractedPdf({ documentId: 'p1', sourceHash: 'a'.repeat(64) }, {
+      pages: ['Abstract\nFirst abstract paragraph reports laser results.'],
       layoutLines: [],
       outline: [{ id: 'abstract', title: 'Abstract', page: 0, children: [] }],
+    })
+    const analysis = {
+      ...base,
+      structure: {
+        ...base.structure,
+        blocks: [
+          { id: 'B1', page: 0, box: { x: 0.1, y: 0.08, width: 0.8, height: 0.04 }, kind: 'heading' as const, text: 'Abstract', memberIds: ['m0'] },
+          { id: 'B2', page: 0, box: { x: 0.1, y: 0.15, width: 0.8, height: 0.10 }, kind: 'paragraph' as const, paragraphId: 'P1', text: 'First abstract paragraph reports laser results.', memberIds: ['m1'] },
+          { id: 'B3', page: 0, box: { x: 0.1, y: 0.28, width: 0.8, height: 0.10 }, kind: 'paragraph' as const, paragraphId: 'P2', text: 'Second abstract paragraph confirms 95% accuracy.', memberIds: ['m2'] },
+        ],
+      },
     }
-    const analysis = analysisFromExtractedPdf({ documentId: 'p1', sourceHash: 'a'.repeat(64) }, pdf)
     const { index } = buildSag2Document(analysis)
     const unitIds = index.hierarchy!.units.map(u => u.id)
     expect(unitIds.length).toBeGreaterThanOrEqual(2)
-    vi.mocked(extractPdfAnalysis).mockImplementationOnce(async source => analysisFromExtractedPdf(source, pdf))
-    global.fetch = vi.fn()
-      .mockResolvedValueOnce(llm(JSON.stringify({
-        selectedIds: unitIds, sufficient: true, bridgeTerms: [],
-      })))
-      .mockResolvedValueOnce(sse('答案'))
+    vi.mocked(extractPdfAnalysis).mockImplementationOnce(async () => analysis)
+    global.fetch = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string)
+      if (body.stream) return sse('答案')
+      const prompt: string = body.messages.at(-1).content
+      if (prompt.startsWith('Prepare a retrieval plan')) {
+        return llm('{"standaloneQuery":"问题","lexicalVariants":["abstract","laser"]}')
+      }
+      return llm(mockChatAudit())
+    }) as any
     const store = useChatStore()
     await store.init()
     const conv = await store.newConversation('t', ['p1'])

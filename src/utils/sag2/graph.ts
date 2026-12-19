@@ -1,16 +1,20 @@
 import type { PdfAnalysis } from '../../types/pdfAnalysisCache'
 import { mentionKeys } from '../pdfBlocks'
 import type { CandidateOrigin } from './diagnostics'
-import { extractSectionReferences } from './queryPlan'
-import type { RetrievalUnit } from './units'
+import { extractSectionReferences } from './sectionRefs'
+import { normalizeObjectLabel, type RetrievalUnit } from './units'
 
 export interface ObjectNeighborhood {
   objectId: string
   kind: 'figure' | 'table' | 'formula'
   label?: string
-  page: number
-  captionUnitIds: string[]
-  contentUnitIds: string[]
+  /** Primary semantic section owner of this object (first mentioning section, or physical fallback). */
+  sectionId?: string
+  /** All sections containing verified mentions of this object. */
+  referencedSectionIds: string[]
+  /** Canonical object unit ID(s) (multiple only if safety-split). */
+  unitIds: string[]
+  /** Logical unit IDs that mention this object. */
   mentioningUnitIds: string[]
 }
 
@@ -24,37 +28,21 @@ export function buildObjectGraph(
   analysis: PdfAnalysis,
   units: readonly RetrievalUnit[],
 ): ObjectGraph {
-  const unitIdsByBlock = new Map<string, string[]>()
-  for (const unit of units) {
-    for (const span of unit.spans) {
-      const list = unitIdsByBlock.get(span.blockId) ?? []
-      if (!list.includes(unit.id)) list.push(unit.id)
-      unitIdsByBlock.set(span.blockId, list)
-    }
-  }
-
   const byObjectId: Record<string, ObjectNeighborhood> = {}
   const byLabelKey: Record<string, string[]> = {}
 
   for (const obj of analysis.structure.objects) {
-    const neighborhood: ObjectNeighborhood = {
+    const label = normalizeObjectLabel(obj.label)
+    byObjectId[obj.id] = {
       objectId: obj.id,
       kind: obj.kind,
-      ...(obj.label ? { label: obj.label } : {}),
-      page: obj.page,
-      captionUnitIds: [],
-      contentUnitIds: [],
+      ...(label ? { label } : {}),
+      referencedSectionIds: [],
+      unitIds: [],
       mentioningUnitIds: [],
     }
-    if (obj.captionBlockId) {
-      for (const uid of unitIdsByBlock.get(obj.captionBlockId) ?? []) {
-        if (!neighborhood.captionUnitIds.includes(uid)) neighborhood.captionUnitIds.push(uid)
-      }
-    }
-    byObjectId[obj.id] = neighborhood
-
-    if (obj.label) {
-      const [key] = mentionKeys((obj.kind === 'formula' ? 'Eq. ' : '') + obj.label)
+    if (label) {
+      const [key] = mentionKeys((obj.kind === 'formula' ? 'Eq. ' : '') + label)
       if (key) {
         const list = byLabelKey[key] ?? []
         if (!list.includes(obj.id)) list.push(obj.id)
@@ -63,17 +51,21 @@ export function buildObjectGraph(
     }
   }
 
-  for (const link of analysis.structure.links) {
-    const target = byObjectId[link.to]
-    if (!target) continue
-    const unitIds = unitIdsByBlock.get(link.from) ?? []
-    const bucket = link.kind === 'caption'
-      ? target.captionUnitIds
-      : link.kind === 'contains'
-        ? target.contentUnitIds
-        : target.mentioningUnitIds
-    for (const uid of unitIds) {
-      if (!bucket.includes(uid)) bucket.push(uid)
+  for (const unit of units) {
+    for (const oid of unit.objectIds) {
+      const nb = byObjectId[oid]
+      if (!nb) continue
+      if (!nb.unitIds.includes(unit.id)) nb.unitIds.push(unit.id)
+      if (!nb.sectionId) nb.sectionId = unit.sectionId
+      for (const sid of unit.referencedSectionIds ?? []) {
+        if (!nb.referencedSectionIds.includes(sid)) nb.referencedSectionIds.push(sid)
+      }
+    }
+    for (const oid of unit.mentionedObjectIds) {
+      const nb = byObjectId[oid]
+      if (!nb) continue
+      if (!nb.mentioningUnitIds.includes(unit.id)) nb.mentioningUnitIds.push(unit.id)
+      if (!nb.referencedSectionIds.includes(unit.sectionId)) nb.referencedSectionIds.push(unit.sectionId)
     }
   }
 
@@ -82,15 +74,14 @@ export function buildObjectGraph(
 
 /**
  * Retrieve object-centered candidate units for normalized object keys (`figure:1`,
- * `table:2`, `formula:3`), prioritizing captions/content first then mentioning discussions.
+ * `table:2`, `formula:3`), prioritizing canonical object units first then mentioning discussions.
  */
 export function lookupObjectCandidateUnits(
   graph: ObjectGraph,
   objectKeys: readonly string[],
   maxUnits = 8,
 ): string[] {
-  const captions: string[] = []
-  const contents: string[] = []
+  const primaryObjects: string[] = []
   const mentions: string[] = []
   const seen = new Set<string>()
   const push = (bucket: string[], ids: readonly string[]) => {
@@ -103,15 +94,14 @@ export function lookupObjectCandidateUnits(
 
   for (const key of objectKeys) {
     for (const objId of graph.byLabelKey[key] ?? []) {
-      const n = graph.byObjectId[objId]
-      if (!n) continue
-      push(captions, n.captionUnitIds)
-      push(contents, n.contentUnitIds)
-      push(mentions, n.mentioningUnitIds)
+      const nb = graph.byObjectId[objId]
+      if (!nb) continue
+      push(primaryObjects, nb.unitIds)
+      push(mentions, nb.mentioningUnitIds)
     }
   }
 
-  return [...captions, ...contents, ...mentions].slice(0, maxUnits)
+  return [...primaryObjects, ...mentions].slice(0, maxUnits)
 }
 
 export interface ExpandedUnit {
@@ -121,9 +111,9 @@ export interface ExpandedUnit {
 
 /**
  * Bounded, typed zero-cost structural expansion for already-selected units:
- *   1. Cross-page/same-section incomplete paragraph continuations (`continuesFrom` / `continuesTo`)
- *   2. Exact linked object captions / formula content for objects mentioned in selected units
- *   3. Immediate adjacent prose for selected standalone formulas
+ *   1. Safety-split sibling slices sharing the same `logicalId` (`prevPartId` / `nextPartId`)
+ *   2. Exact linked object units (`figure` / `table` / `formula`) for objects mentioned in selected units
+ *   3. Immediate physical adjacent prose for standalone display formulas (`physicalPrevId` / `physicalNextId`)
  */
 export function expandStructuralContext(
   selectedUnits: readonly RetrievalUnit[],
@@ -145,28 +135,26 @@ export function expandStructuralContext(
 
   for (const unit of selectedUnits) {
     if (added.length >= maxAdded) break
-    // 1. Semantic paragraph continuations (including cross-page).
-    if (unit.continuesFrom) tryAdd(unit.continuesFrom, { channel: 'neighbor', parentUnitId: unit.id })
-    if (unit.continuesTo) tryAdd(unit.continuesTo, { channel: 'neighbor', parentUnitId: unit.id })
 
-    // 2. Linked object captions / formula blocks for mentioned objects.
+    // 1. Extreme safety-split logical siblings.
+    if (unit.prevPartId) tryAdd(unit.prevPartId, { channel: 'neighbor', parentUnitId: unit.id })
+    if (unit.nextPartId) tryAdd(unit.nextPartId, { channel: 'neighbor', parentUnitId: unit.id })
+
+    // 2. Verified `mentions` objects (complete figure/table/formula unit).
     for (const objId of unit.mentionedObjectIds) {
       const neighborhood = graph.byObjectId[objId]
       if (!neighborhood) continue
-      for (const captionId of neighborhood.captionUnitIds.slice(0, 1)) {
-        tryAdd(captionId, { channel: 'object', parentUnitId: unit.id })
-      }
-      if (neighborhood.kind === 'formula') {
-        for (const contentId of neighborhood.contentUnitIds.slice(0, 1)) {
-          tryAdd(contentId, { channel: 'object', parentUnitId: unit.id })
-        }
+      for (const objUnitId of neighborhood.unitIds.slice(0, 1)) {
+        tryAdd(objUnitId, { channel: 'object', parentUnitId: unit.id })
       }
     }
 
-    // 3. Adjacent prose for standalone formula/object units.
-    if (unit.kind === 'object' && unit.spans.some(s => s.kind === 'formula')) {
-      tryAdd(unit.prevInOrder, { channel: 'neighbor', parentUnitId: unit.id })
-      tryAdd(unit.nextInOrder, { channel: 'neighbor', parentUnitId: unit.id })
+    // 3. Immediate adjacent introductory/explanatory prose for standalone display formulas.
+    if (unit.kind === 'formula') {
+      const prev = unit.physicalPrevId ? unitById.get(unit.physicalPrevId) : undefined
+      const next = unit.physicalNextId ? unitById.get(unit.physicalNextId) : undefined
+      if (prev?.kind === 'paragraph') tryAdd(prev.id, { channel: 'neighbor', parentUnitId: unit.id })
+      if (next?.kind === 'paragraph') tryAdd(next.id, { channel: 'neighbor', parentUnitId: unit.id })
     }
   }
 

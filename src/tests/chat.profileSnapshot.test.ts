@@ -1,3 +1,4 @@
+import { auditByText } from './fixtures/sag2Decision'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useChatStore } from '../stores/chat'
@@ -24,9 +25,12 @@ async function respond(url: string, init: RequestInit) {
     )
   }
   const prompt: string = body.messages.at(-1).content
-  const text = prompt.startsWith('Prepare a retrieval plan')
-    ? '{"standaloneQuery":"lasers","lexicalVariants":["lasers","method"]}'
-    : '{"selectedIds":["p1-0"],"sufficient":true,"bridgeTerms":[]}'
+  let text: string
+  if (prompt.startsWith('Prepare a retrieval plan')) {
+    text = '{"standaloneQuery":"lasers","lexicalVariants":["lasers","method"]}'
+  } else {
+    text = auditByText(prompt, text => text.includes('Lasers succeed.'))
+  }
   return Response.json(openai ? { choices: [{ message: { content: text } }] } : { content: [{ text }] })
 }
 
@@ -81,7 +85,7 @@ describe('对话请求的模型快照', () => {
     if (action === '续写') {
       expect(paperCalls.at(-3)!.body.messages[0].content).toContain('Prepare a retrieval plan')
     }
-    expect(paperCalls.at(-2)!.body.messages[0].content).toContain('Select candidate units')
+    expect(paperCalls.at(-2)!.body.messages[0].content).toContain('Audit whether the evidence')
     expect(paperCalls.at(-1)!.body).toMatchObject({ stream: true, system: expect.stringContaining(original.systemPrompt) })
     expect(paper.messages.at(-1)!.content).toBe(action === '续写' ? '前文论文回答' : '论文回答')
     expect(calls.filter(call => call.url !== paperCalls[0].url)).toMatchObject([{

@@ -1,7 +1,8 @@
 import type { PdfBox, PdfGraphicElement, PdfObject } from '../types/pdfAnalysis'
 import { MAX_INLINE_PAGE_FRACTION } from './pdfSummaryCatalog'
-import { bottom, centerY, overlapX, overlapY, right, union, type Line } from './pdfBlocks'
+import { bottom, centerY, equationNumber, overlapX, overlapY, right, union, type Line } from './pdfBlocks'
 import { groupFormulas } from './pdfFormulas'
+import { crossesDetectedGutter, type PageGutter } from './pdfLayoutModel'
 import { detectBorderlessTable } from './pdfTables'
 
 export interface Candidate {
@@ -54,14 +55,104 @@ function clearances(candidate: Candidate, excluded: Array<{ box: PdfBox }>, typi
   candidate.box = { x: left, y: top, width: end - left, height: foot - top }
 }
 
-function figureLabels(box: PdfBox, lines: Line[], typical: number) {
-  return lines.filter(line => {
-    if (!annotation(line, typical)) return false
+function findNumberedEquationLines(
+  lines: readonly Line[],
+  typical: number,
+  gutter: PageGutter | null,
+): Set<Line> {
+  const eqLines = new Set<Line>()
+  const standaloneTags: Line[] = []
+  const mathCandidates: Array<{ line: Line; cy: number }> = []
+  for (const line of lines) {
+    const trimmed = line.text.trim()
+    const match = equationNumber.exec(trimmed)
+    if (match) {
+      if (match[0] === trimmed && !/[（(]\s*(?:19|20)\d{2}\s*[)）]/.test(match[0])) {
+        standaloneTags.push(line)
+      } else if (!/[（(]\s*(?:19|20)\d{2}\s*[)）]/.test(match[0]) && /[=≈≤≥≠∑∫∏→∝≜≡]/.test(trimmed)) {
+        eqLines.add(line)
+      }
+    } else if ((line.kind === 'paragraph' || line.kind === 'formula') && /[=≈≤≥≠∑∫∏→∝≜≡]/.test(trimmed)) {
+      mathCandidates.push({ line, cy: centerY(line.box) })
+    }
+  }
+  if (!standaloneTags.length || !mathCandidates.length) return eqLines
+  mathCandidates.sort((a, b) => a.cy - b.cy || a.line.box.x - b.line.box.x)
+  standaloneTags.sort((a, b) => centerY(a.box) - centerY(b.box) || a.box.x - b.box.x)
+  const tol = typical * 0.55
+  const maxGap = gutter ? 0.45 : 0.75
+  for (const tag of standaloneTags) {
+    const ty = centerY(tag.box)
+    let lo = 0, hi = mathCandidates.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (mathCandidates[mid].cy < ty - tol) lo = mid + 1
+      else hi = mid
+    }
+    let bestPartner: Line | null = null
+    let bestGap = Infinity
+    for (let i = lo; i < mathCandidates.length && i - lo < 32; i++) {
+      const cand = mathCandidates[i]
+      if (cand.cy > ty + tol) break
+      const l = cand.line
+      if (l === tag || eqLines.has(l)) continue
+      const gap = tag.box.x - right(l.box)
+      if (gap <= 0 || gap > maxGap) continue
+      if (crossesDetectedGutter(l.box, tag.box, gutter)) continue
+      if (gap < bestGap) {
+        bestGap = gap
+        bestPartner = l
+      }
+    }
+    if (bestPartner) {
+      eqLines.add(tag)
+      eqLines.add(bestPartner)
+    }
+  }
+  return eqLines
+}
+
+function isSubstantiveBodySentence(line: Line, typical: number): boolean {
+  if (line.box.height < typical * 0.95) return false
+  const trimmed = line.text.trim()
+  const cjkCount = (trimmed.match(/[\u4e00-\u9fff]/g) ?? []).length
+  if (cjkCount >= 8 && /[。！？]$/.test(trimmed) && line.box.width > 0.22) return true
+  if (line.box.width > 0.35 && /[a-z]{3,}.*[.!?]$/.test(trimmed)) return true
+  return false
+}
+
+function figureLabels(box: PdfBox, lines: Line[], typical: number, numberedEquations: ReadonlySet<Line>) {
+  const base = lines.filter(line => {
+    if (numberedEquations.has(line) || !annotation(line, typical)) return false
     const x = overlapX(box, line.box), y = overlapY(box, line.box)
     // Avoid pulling a fragment of the preceding paragraph into the crop.
     if (bottom(line.box) <= box.y && line.box.height >= typical * 0.95 && !/^[(（]/.test(line.text)) return false
     return (x > 0 && y > -typical * 1.2) || (y > 0 && x > -typical * 1.5)
   })
+  // When a figure graphic already contains a dense cluster of annotation labels (a richly labeled
+  // diagram such as an architecture flow or prompt callout), absorb enclosed callouts inside the
+  // graphic envelope while keeping numbered equations and overlapping body prose as conflicts.
+  const diagramPrompt = /^[“"‘'•]|^(?:Question|Answer|Prompt|Input|Output|Step|Reasoning)\s*:/i
+  const enclosed = lines.filter(line =>
+    (line.kind === 'paragraph' || line.kind === 'formula')
+    && !numberedEquations.has(line)
+    && !equationNumber.test(line.text)
+    && line.box.x >= box.x - 0.004 && right(line.box) <= right(box) + 0.004
+    && line.box.y >= box.y - 0.004 && bottom(line.box) <= bottom(box) + 0.004)
+  const enclosedAnnotations = enclosed.filter(line => annotation(line, typical))
+  if (enclosedAnnotations.length >= 4) {
+    const safeEnclosed = enclosed.filter(line => {
+      if (annotation(line, typical)) return true
+      const trimmed = line.text.trim()
+      if (diagramPrompt.test(trimmed)) return true
+      // Keep full-size Latin or CJK body sentences as potential content-overlap conflicts.
+      if (isSubstantiveBodySentence(line, typical)) return false
+      return true
+    })
+    const combined = new Set([...base, ...safeEnclosed])
+    return [...combined]
+  }
+  return base
 }
 
 /** A short centered caption may sit in the gap between panels. Only extend
@@ -123,7 +214,16 @@ function rowsConnect(a: PdfBox, b: PdfBox, lines: Line[], typical: number) {
   return groups.length >= 3 && alignedRows(groups, typical).length === groups.length
 }
 
-function nearestGroup(caption: Line, captions: Line[], graphics: PdfGraphicElement[], lines: Line[], typical: number): Candidate {
+function nearestGroup(
+  caption: Line,
+  captions: Line[],
+  graphics: PdfGraphicElement[],
+  lines: Line[],
+  typical: number,
+  numberedEquations: ReadonlySet<Line>,
+  claimedTableGraphics?: ReadonlySet<PdfGraphicElement>,
+  gutter: PageGutter | null = null,
+): Candidate {
   const { kind, label } = caption.caption!
   const box = caption.box
   const result: Candidate = { kind, label, caption, box, graphics: [], lines: [], reasons: [] }
@@ -139,7 +239,8 @@ function nearestGroup(caption: Line, captions: Line[], graphics: PdfGraphicEleme
   }
   // A nearby bitmap alone is not table evidence. In particular, it can be a
   // figure beside its own caption, immediately before the next table heading.
-  const nearby = graphics.filter(g => (kind !== 'table' || g.kind === 'path')
+  // Also prevent a subsequent table caption from re-claiming rules owned by an established preceding table.
+  const nearby = graphics.filter(g => (kind !== 'table' || (g.kind === 'path' && !claimedTableGraphics?.has(g)))
     && inLane(g.box) && centerY(g.box) > top && centerY(g.box) < foot)
   const along = (b: PdfBox, above: boolean) => above ? box.y - bottom(b) : b.y - bottom(box)
   const seeds = nearby.filter(g => isPanel(g.box) || (kind === 'table' && isRule(g.box)))
@@ -154,9 +255,73 @@ function nearestGroup(caption: Line, captions: Line[], graphics: PdfGraphicEleme
     .sort((a, b) => along(a.box, above) - along(b.box, above))
 
   // A caption can name several aligned panels or a cluster of vector paths.
-  // Extend across short gaps or a continuous table, never across prose.
+  // Extend across short gaps or a continuous table, never across genuine body prose.
+  // Precompute same-baseline peers restricted to this table's lane & column in one sorted sliding window.
+  const laneLines = lines
+    .filter(l => l !== caption && inLane(l.box))
+    .sort((a, b) => centerY(a.box) - centerY(b.box))
+  const sameLanePeers = new Set<Line>()
+  let peerStart = 0
+  for (let i = 0; i < laneLines.length; i++) {
+    const a = laneLines[i]
+    const ay = centerY(a.box)
+    while (peerStart < i && ay - centerY(laneLines[peerStart].box) >= typical * 0.5) peerStart++
+    const start = Math.max(peerStart, i - 32)
+    for (let j = start; j < i; j++) {
+      const b = laneLines[j]
+      if (overlapX(a.box, b.box) > 0.01) continue
+      if (crossesDetectedGutter(a.box, b.box, gutter)) continue
+      sameLanePeers.add(a)
+      sameLanePeers.add(b)
+    }
+  }
+  const candidateRules = kind === 'table' ? candidates.filter(g => isRule(g.box)) : []
+  const maxRuleWidth = candidateRules.reduce((m, g) => Math.max(m, g.box.width), 0)
+  const minRuleX = candidateRules.length ? Math.min(...candidateRules.map(g => g.box.x)) : 0
+  const maxRuleRight = candidateRules.length ? Math.max(...candidateRules.map(g => right(g.box))) : 1
+  const hasInnerSubRules = candidateRules.some(g => g.box.width < maxRuleWidth * 0.92)
+  const ruleAlongs = candidateRules.map(g => along(g.box, above)).sort((a, b) => a - b)
+  const lowerBoundNum = (arr: readonly number[], target: number) => {
+    let lo = 0, hi = arr.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (arr[mid] < target) lo = mid + 1
+      else hi = mid
+    }
+    return lo
+  }
+  const maxRuleAlong = ruleAlongs.length ? ruleAlongs[ruleAlongs.length - 1] : -Infinity
+  const isTableObstacle = (l: Line) => {
+    if (l.kind === 'caption' || l.kind === 'heading') return true
+    if (l.text.length <= 65) return false
+    const dist = along(l.box, above)
+    const withinRuleSpan = maxRuleWidth > 0.25
+      && l.box.x >= minRuleX - 0.015
+      && right(l.box) <= maxRuleRight + 0.015
+    // Multi-cell rows inside the same column/lane and numeric-heavy rows belong inside a table, not as prose obstacles.
+    if (sameLanePeers.has(l) && (!maxRuleWidth || withinRuleSpan)) return false
+    const digits = (l.text.match(/\d/g) ?? []).length
+    if (digits / Math.max(1, l.text.length) >= 0.18) return false
+    // A wrapped sub-column cell or tightly-sandwiched text row sitting inside horizontal rules
+    // (e.g. a textual survey table with midrules) belongs inside the table, not as a prose obstacle.
+    if (withinRuleSpan && l.box.width < maxRuleWidth * 0.72 && maxRuleAlong > dist) {
+      return false
+    }
+    if (withinRuleSpan && hasInnerSubRules && ruleAlongs.length >= 2) {
+      const nextIdx = lowerBoundNum(ruleAlongs, dist + 1e-6)
+      const prevRule = nextIdx > 0 ? ruleAlongs[nextIdx - 1] : -Infinity
+      const nextRule = nextIdx < ruleAlongs.length ? ruleAlongs[nextIdx] : Infinity
+      if (dist - prevRule <= 0.055 && nextRule - dist <= 0.075) return false
+    }
+    // A short explanatory note immediately between a table caption and the top rule does not block the table.
+    if (dist >= 0 && dist < 2.2 * typical && ruleAlongs.length) {
+      const nextIdx = lowerBoundNum(ruleAlongs, dist + 1e-6)
+      if (nextIdx < ruleAlongs.length && ruleAlongs[nextIdx] < dist + 2.5 * typical) return false
+    }
+    return true
+  }
   const obstacles = lines.filter(l => l !== caption && inLane(l.box)
-    && (kind === 'figure' ? !annotation(l, typical) : l.kind === 'caption' || l.text.length > 65))
+    && (kind === 'figure' ? !annotation(l, typical) : isTableObstacle(l)))
   const stop = obstacles.reduce((d, l) => {
     const delta = along(l.box, above)
     return delta >= 0 ? Math.min(d, delta + l.box.height) : d
@@ -187,7 +352,7 @@ function nearestGroup(caption: Line, captions: Line[], graphics: PdfGraphicEleme
     if (side.length === 1) result.graphics = side
   }
   if (kind === 'table') {
-    const rows = lines.filter(l => l.kind === 'paragraph'
+    const rows = lines.filter(l => (l.kind === 'paragraph' || l.kind === 'formula')
       && (centerY(l.box) < centerY(box)) === above && l.box.y >= top && bottom(l.box) <= foot)
     const bounds = result.graphics.length ? envelope(result.graphics) : null
     if (bounds && isPanel(bounds)) {
@@ -216,7 +381,7 @@ function nearestGroup(caption: Line, captions: Line[], graphics: PdfGraphicEleme
     }
   } else if (result.graphics.length) {
     const visual = envelope(result.graphics)
-    result.lines = figureLabels(visual, lines, typical)
+    result.lines = figureLabels(visual, lines, typical, numberedEquations)
     // Tick labels can sit between the plotted region and its axis title.
     // Extend once, only below the plot and above this figure's caption.
     const edge = bottom(envelope([...result.graphics, ...result.lines]))
@@ -246,7 +411,13 @@ function nearestGroup(caption: Line, captions: Line[], graphics: PdfGraphicEleme
   return result
 }
 
-export function pageCandidates(lines: Line[], graphics: PdfGraphicElement[], typical: number, warnings: string[]) {
+export function pageCandidates(
+  lines: Line[],
+  graphics: PdfGraphicElement[],
+  typical: number,
+  warnings: string[],
+  gutter: PageGutter | null = null,
+) {
   const objects: Candidate[] = []
   const captions = lines.filter(l => l.caption)
   const scan = graphics.some(g => g.kind === 'image' && g.box.width >= 0.85 && g.box.height >= 0.85)
@@ -256,14 +427,23 @@ export function pageCandidates(lines: Line[], graphics: PdfGraphicElement[], typ
     warnings.push('too-many-captions')
     return objects
   }
-  for (const caption of captions) objects.push(nearestGroup(caption, captions, ink, lines, typical))
+  const hasFigureGraphics = ink.some(g => isPanel(g.box))
+  const numberedEquations = hasFigureGraphics ? findNumberedEquationLines(lines, typical, gutter) : new Set<Line>()
+  const claimedTableGraphics = new Set<PdfGraphicElement>()
+  for (const caption of captions) {
+    const candidate = nearestGroup(caption, captions, ink, lines, typical, numberedEquations, claimedTableGraphics, gutter)
+    if (candidate.kind === 'table' && candidate.lines.length >= 4) {
+      for (const g of candidate.graphics) claimedTableGraphics.add(g)
+    }
+    objects.push(candidate)
+  }
   const assigned = new Set(objects.flatMap(o => o.graphics))
   if (!scan) {
     for (const g of ink) {
       if (objects.length >= MAX_CANDIDATES) break
       if (assigned.has(g) || g.kind !== 'image' || !isPanel(g.box)
         || g.box.width * g.box.height < 0.015 || bottom(g.box) <= 0.09 || g.box.y >= 0.91) continue
-      const labels = figureLabels(g.box, lines, typical)
+      const labels = figureLabels(g.box, lines, typical, numberedEquations)
       const near = captions.some(c => overlapY(c.box, g.box) > -0.1 && overlapX(c.box, g.box) > -0.025)
       const panel = lines.some(l => panelMarker.test(l.text) && inColumn(l.box, g.box)
         && overlapY(l.box, g.box) > -2 * typical)
@@ -272,7 +452,7 @@ export function pageCandidates(lines: Line[], graphics: PdfGraphicElement[], typ
     }
   }
   const claimed = new Set(objects.flatMap(o => o.lines))
-  for (const group of groupFormulas(lines.filter(l => !claimed.has(l)), typical, MAX_CANDIDATES - objects.length)) {
+  for (const group of groupFormulas(lines.filter(l => !claimed.has(l)), typical, MAX_CANDIDATES - objects.length, gutter)) {
     objects.push({ kind: 'formula', ...group, box: envelope(group.lines), graphics: [],
       reasons: ['unverified-formula-layout'] })
   }

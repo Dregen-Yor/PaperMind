@@ -11,7 +11,10 @@ describe('Docling official service at the real HTTP boundary', () => {
       response.writeHead(302, { Location: '/credential-sink' })
       response.end()
     })
-    await new Promise<void>(resolve => { server.listen(0, '127.0.0.1', resolve) })
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', resolve)
+    })
     try {
       const port = (server.address() as { port: number }).port
       const request = ((_url: string | URL | Request, init?: RequestInit) => fetch(`http://127.0.0.1:${port}/openapi.json`, init)) as typeof fetch

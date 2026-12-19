@@ -1,3 +1,4 @@
+import { mockChatAudit } from './fixtures/sag2Decision'
 import { describe, expect, it } from 'vitest'
 import {
   PDF_EXTRACTION_VERSION, PDF_STRUCTURE_VERSION, SAG2_INDEX_VERSION, type PdfAnalysis,
@@ -77,7 +78,7 @@ describe('pdfTextProjection and SAG2 v2', () => {
     const analysis = makeAnalysis()
     const { index } = buildSag2Document(analysis)
     const retrieval = await retrieveSag2(index, 'stability', async () =>
-      JSON.stringify({ selectedIds: index.hierarchy!.units.map(u => u.id), sufficient: true, bridgeTerms: [] }))
+      mockChatAudit())
     const pool = buildSentenceCitationPool([{ documentId: analysis.documentId }], [retrieval])
     const rightColEntry = [...pool.citations.values()].find(c => c.quote.includes('99.1%'))
     expect(rightColEntry?.region).toEqual({ x: 0.54, y: 0.15, width: 0.38, height: 0.2 })
@@ -134,7 +135,7 @@ describe('pdfTextProjection and SAG2 v2', () => {
     }
     const { index } = buildSag2Document(analysis)
     const retrieval = await retrieveSag2(index, 'accuracy', async () =>
-      JSON.stringify({ selectedIds: index.hierarchy!.units.map(u => u.id), sufficient: true, bridgeTerms: [] }))
+      mockChatAudit())
     const pool = buildSentenceCitationPool([{ documentId: analysis.documentId }], [retrieval])
     const wrappedEntry = [...pool.citations.values()].find(c => c.quote === 'The proposed method improves accuracy significantly.')
     expect(wrappedEntry?.region).toEqual(wrappedBox)

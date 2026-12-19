@@ -3,6 +3,9 @@ import { objectMentions } from '../pdfBlocks'
 import { toModelTurn, type ChatTurn } from '../queryRewrite'
 import { extractExactIdentifiers } from './lexical'
 import { asksForOverview } from './questionScope'
+import { extractSectionReferences } from './sectionRefs'
+
+export { extractSectionReferences }
 
 export type QueryIntent = 'overview' | 'object' | 'factual' | 'other'
 
@@ -13,26 +16,15 @@ export interface QueryPlan {
   exactTerms: string[]
   /** Normalized object keys like `figure:1`, `table:2`, `formula:3`. */
   objectReferences: string[]
-  /** Explicit section/appendix references like `4.3`, `A`, `3`. */
+  /** Explicit section/appendix references like `4.4`, `A`, `3`. */
   sectionReferences: string[]
   intent: QueryIntent
   usedLlm: boolean
   rewritten: boolean
 }
 
-const SECTION_REF_PATTERN = /\b(?:section|sec\.?|chapter|ch\.?)\s*(\d+(?:\.\d+)*)\b|\b(?:appendix|app\.?)\s*([A-Z](?:\.\d+)*)\b|第\s*(\d+(?:\.\d+)*)\s*[节章节]|附录\s*([A-Z\d]+(?:\.\d+)*)/gi
-
-export function extractSectionReferences(text: string): string[] {
-  const refs = new Set<string>()
-  for (const match of text.matchAll(SECTION_REF_PATTERN)) {
-    const value = (match[1] ?? match[2] ?? match[3] ?? match[4] ?? '').trim()
-    if (value) refs.add(value.toUpperCase())
-  }
-  return [...refs]
-}
-
 export function extractAllObjectReferences(text: string): string[] {
-  return [...new Set(objectMentions(text).map(m => m.key))]
+  return [...new Set(objectMentions(text.normalize('NFKC')).map(m => m.key))]
 }
 
 export function hasCrossScriptGap(query: string, paperTexts: Iterable<string>): boolean {
@@ -86,10 +78,20 @@ export interface PlanQueryOptions {
   llm?: LLMFn
 }
 
+function hasConflictingRefs(candidateRefs: readonly string[], authoritativeRefs: readonly string[]): boolean {
+  if (!authoritativeRefs.length || !candidateRefs.length) return false
+  const allowed = new Set(authoritativeRefs)
+  return candidateRefs.some(ref => !allowed.has(ref))
+}
+
 /**
  * Build a unified `QueryPlan` combining deterministic local parsing (exact terms,
  * object references, section references, intent) with at most ONE conditional LLM
  * planning call when multi-turn rewrite or cross-lingual expansion is needed.
+ *
+ * When the user supplied explicit section or object references, any conflicting LLM
+ * rewrite or lexical variant introducing incompatible structural references is rejected
+ * so downstream routing and decision models never drift to the wrong section/object.
  */
 export async function buildQueryPlan({
   query,
@@ -99,10 +101,10 @@ export async function buildQueryPlan({
   llm,
 }: PlanQueryOptions): Promise<QueryPlan> {
   const trimmed = query.trim()
-  const objectReferences = extractAllObjectReferences(trimmed)
-  const sectionReferences = extractSectionReferences(trimmed)
-  const exactTerms = extractExactIdentifiers(trimmed)
-  const intent: QueryIntent = objectReferences.length > 0
+  const originalObjectReferences = extractAllObjectReferences(trimmed)
+  const originalSectionReferences = extractSectionReferences(trimmed)
+  const originalExactTerms = extractExactIdentifiers(trimmed)
+  const intent: QueryIntent = originalObjectReferences.length > 0
     ? 'object'
     : asksForOverview(trimmed)
       ? 'overview'
@@ -113,9 +115,9 @@ export async function buildQueryPlan({
       originalQuery: trimmed,
       standaloneQuery: trimmed,
       lexicalVariants: [],
-      exactTerms,
-      objectReferences,
-      sectionReferences,
+      exactTerms: originalExactTerms,
+      objectReferences: originalObjectReferences,
+      sectionReferences: originalSectionReferences,
       intent,
       usedLlm: false,
       rewritten: false,
@@ -137,7 +139,7 @@ export async function buildQueryPlan({
     needsBilingualExpansion
       ? 'Provide 3 to 6 concise English and Chinese `lexicalVariants` (technical terms, synonyms, and concept equivalents) for lexical search.'
       : 'Optionally provide 2 to 4 concise `lexicalVariants` if helpful.',
-    'Preserve exact identifiers, acronyms, figure/table/equation numbers, and section numbers.',
+    'Preserve exact identifiers, acronyms, figure/table/equation numbers, and section numbers verbatim.',
     'Return ONLY JSON: {"standaloneQuery":"...","lexicalVariants":["..."]}.',
   ]
   if (needsRewrite && recent) instructions.push(`Conversation:\n${recent}`)
@@ -146,15 +148,69 @@ export async function buildQueryPlan({
   try {
     const raw = await llm(instructions.join('\n'))
     const parsed = parsePlanJson(raw)
-    const standaloneQuery = parsed?.standaloneQuery || trimmed
-    const lexicalVariants = parsed?.lexicalVariants ?? []
+    const rawStandalone = parsed?.standaloneQuery || trimmed
+    const rawVariants = parsed?.lexicalVariants ?? []
+
+    const rewrittenSectionRefs = extractSectionReferences(rawStandalone)
+    const rewrittenObjectRefs = extractAllObjectReferences(rawStandalone)
+    const conflictsSection = hasConflictingRefs(rewrittenSectionRefs, originalSectionReferences)
+    const conflictsObject = hasConflictingRefs(rewrittenObjectRefs, originalObjectReferences)
+    // Require EVERY explicit user section and object reference to survive rewriting (blocks partial drops!).
+    const droppedUserSection = originalSectionReferences.some(r => !rewrittenSectionRefs.includes(r))
+    const droppedUserObject = originalObjectReferences.some(r => !rewrittenObjectRefs.includes(r))
+    // Symmetric cross-category guard: block planner-invented section OR object obligations.
+    const inventedSectionOnExplicitObject = originalObjectReferences.length > 0
+      && originalSectionReferences.length === 0
+      && rewrittenSectionRefs.length > 0
+    const inventedObjectOnExplicitSection = originalSectionReferences.length > 0
+      && originalObjectReferences.length === 0
+      && rewrittenObjectRefs.length > 0
+
+    const rewriteRejected = conflictsSection
+      || conflictsObject
+      || droppedUserSection
+      || droppedUserObject
+      || inventedSectionOnExplicitObject
+      || inventedObjectOnExplicitSection
+
+    const standaloneQuery = rewriteRejected ? trimmed : rawStandalone
+
+    // Derive ALL structural references and exact identifiers strictly from the accepted query.
+    const acceptedSectionRefs = extractSectionReferences(standaloneQuery)
+    const acceptedObjectRefs = extractAllObjectReferences(standaloneQuery)
+
+    const sectionReferences = originalSectionReferences.length > 0
+      ? originalSectionReferences
+      : (!rewriteRejected && needsRewrite ? acceptedSectionRefs : [])
+    const objectReferences = originalObjectReferences.length > 0
+      ? originalObjectReferences
+      : (!rewriteRejected && needsRewrite ? acceptedObjectRefs : [])
+
+    // Filter out any lexical variants introducing structural references incompatible with accepted scope,
+    // including cross-category inventions (e.g. "Table 9" on an explicit "Section 2" query) even when the
+    // standalone rewrite itself was accepted.
+    const hasAuthoritativeScope = sectionReferences.length > 0 || objectReferences.length > 0
+    const lexicalVariants = rawVariants.filter(variant => {
+      const varSections = extractSectionReferences(variant)
+      const varObjects = extractAllObjectReferences(variant)
+      if (hasConflictingRefs(varSections, sectionReferences)) return false
+      if (hasConflictingRefs(varObjects, objectReferences)) return false
+      if ((hasAuthoritativeScope || rewriteRejected) && sectionReferences.length === 0 && varSections.length > 0) return false
+      if ((hasAuthoritativeScope || rewriteRejected) && objectReferences.length === 0 && varObjects.length > 0) return false
+      return true
+    })
+
+    const exactTerms = standaloneQuery === trimmed
+      ? originalExactTerms
+      : [...new Set([...originalExactTerms, ...extractExactIdentifiers(standaloneQuery)])]
+
     return {
       originalQuery: trimmed,
       standaloneQuery,
       lexicalVariants,
-      exactTerms: [...new Set([...exactTerms, ...extractExactIdentifiers(standaloneQuery)])],
-      objectReferences: [...new Set([...objectReferences, ...extractAllObjectReferences(standaloneQuery)])],
-      sectionReferences: [...new Set([...sectionReferences, ...extractSectionReferences(standaloneQuery)])],
+      exactTerms,
+      objectReferences,
+      sectionReferences,
       intent,
       usedLlm: true,
       rewritten: standaloneQuery !== trimmed,
@@ -164,9 +220,9 @@ export async function buildQueryPlan({
       originalQuery: trimmed,
       standaloneQuery: trimmed,
       lexicalVariants: [],
-      exactTerms,
-      objectReferences,
-      sectionReferences,
+      exactTerms: originalExactTerms,
+      objectReferences: originalObjectReferences,
+      sectionReferences: originalSectionReferences,
       intent,
       usedLlm: true,
       rewritten: false,

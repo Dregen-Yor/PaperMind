@@ -3,6 +3,13 @@ import type { DbApi, IpcArgs, IpcChannel, IpcResult, TypedInvoke } from '../type
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false
 type Assert<T extends true> = T
 
+type JevSuccess = Extract<IpcResult<'jev:request'>, { scores: [string, number][] }>
+type JevChoices = Assert<Equal<JevSuccess['choices'], [string, {
+  choice: string
+  probabilities: Record<string, number>
+  confidence?: number
+}][] | undefined>>
+
 type RenameArgs = Assert<Equal<IpcArgs<'kb:rename'>, [string, string]>>
 type InspectArgs = Assert<Equal<IpcArgs<'document:inspectMetadata'>, [string]>>
 type MetadataArgs = Assert<Equal<IpcArgs<'document:fillPdfMetadata'>, [string]>>

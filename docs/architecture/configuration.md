@@ -12,7 +12,7 @@
 | `sag2_decision_config` | 检索决策的模式、根地址、模型、自定义标记和独立 API Key 或对话配置 ID。未保存过配置时由对话模型决策，已保存的配置损坏时提示重新保存 |
 | `ek5_context_chars` | 沿用旧键保存 SAG2 参考内容上限，默认 120,000 字符，可设为 4,000 至 1,000,000，包含证据句编号 |
 
-[模型配置校验](../../src/utils/llmProfile.ts) 禁止 URL 凭据、查询串和片段，远程服务要求 HTTPS，本机回环允许 HTTP。[决策服务](../../src/utils/sag2/decisionProviders.ts) 提供百炼（北京业务空间）、方舟、EdgeOne、Modelink、OpenRouter 和自定义 System One。旧配置保留原地址、模型与独立密钥。填写根地址，客户端追加 `/systemone`。只有 `localhost`、`127.0.0.1` 可在 JEV 下使用 HTTP 或留空 Key。连接测试发送示例，检索请求会包含问题和候选段或已选证据。
+[模型配置校验](../../src/utils/llmProfile.ts) 禁止 URL 凭据、查询串和片段，远程服务要求 HTTPS，本机回环允许 HTTP。[决策服务](../../src/utils/sag2/decisionProviders.ts) 提供百炼（北京业务空间）、方舟、EdgeOne、Modelink、OpenRouter 和自定义 System One。旧配置保留原地址、模型与独立密钥。填写根地址，客户端追加 `/systemone`。只有 `localhost`、`127.0.0.1` 可在 JEV 下使用 HTTP 或留空 Key。连接测试用合成示例分别验证 `noul` 和四选项 `choice`，两项通过才显示成功。检索请求会包含问题和候选段或已选证据。
 
 复用时只将对话服务 ID 写入 `keyProfileId`，决策配置的 `apiKey` 为空。测试和每轮检索开始时按 ID 核对 OpenAI 兼容服务的完整规范化地址，百炼要求相同业务空间，方舟允许同一北京服务的对话路径 `/api/v3` 对应决策路径 `/api/v1`。来源删除、地址不匹配或缺少密钥时停止并提示重新配置。自定义地址仅用单独填写的密钥。对话服务的测试连接请求模型列表，不更改启用项。
 
@@ -23,8 +23,10 @@
 | 路径 | 检查与失败边界 |
 |---|---|
 | [导入与资源](./data-flow.md#原生导入与补回) | 按源文件、DOCX 包结构和 Markdown 图片分别限额。调整预算需更新对应边界测试 |
-| [SAG2](../../src/utils/sag2/retrieve.ts) | 默认最多 2 跳，每批最多 12 段候选，每篇保留至多 8 段。JEV 首跳至多 4 段 |
-| [System One](../../src/utils/sag2/systemOneDecision.ts) | [专用请求](../../src/utils/sag2/jevTransport.ts)单次 POST 限 30 秒，请求 48 KiB、响应 64 KiB，拒绝重定向，无自动重试。`noul` 相关性阈值 0.60，充分性阈值 0.85 |
+| [SAG2](../../src/utils/sag2/retrieve.ts) | `RagOptions.sag2Strategy` 只影响当次分层检索。默认每批选 `k = 4` 个区域、`kPrime = 8` 个证据单元，`maxRounds = 2`。三者须为正整数，不随文档大小调整。多目标超出席位时分批。远程选择每批最多接收 `max(6k, 24)` 个章节或 `max(3kPrime, 24)` 个单元 |
+| [审核策略](../../src/utils/sag2/audit.ts) | 首轮 `round1SelectionMode` 在对话模式下默认 `local`、在 JEV 模式下默认 `decision`（均可显式覆写），JEV 首轮 `decision` 跳过跨语言对话扩词。默认 `auditPolicy = each-round`，`final-only` 在末轮或候选耗尽时审核。对话审核请求最多 28,000 字符，缺失提示和桥接词各最多 6 条，每条最多 80 字符，每组最多 320 字符 |
+| [System One](../../src/utils/sag2/systemOneDecision.ts) | [专用请求](../../src/utils/sag2/jevTransport.ts)单次 POST 限 30 秒，请求 48 KiB、响应 64 KiB，拒绝重定向，无自动重试。分批按 UTF-8 完整请求预留 1 KiB。章节与单元选择使用 `noul`，阈值分别为 0.40 和 0.55，单元无人达标时以 0.42 再筛至多两条 |
+| JEV 证据审核 | 默认 `choice` 四分类。充分概率为恰好与过量之和，阈值 0.80。噪声概率为过量与不足且过量之和，阈值 0.50。无关或重复角色的概率达到 0.80 才建议删除。仅显式传入 `auditMode: 'noul-compat'` 才使用同一服务的二元问题，不自动降级 |
 | [PDF 阅读材料](../../src/utils/visualSummaryPdf.ts) | 最多 120 页。上下文页图 JPEG 长边目标 1,280 像素，质量参数 0.85，页图合计 48 MiB。超过页数或页图预算时停止生成 |
 | [PDF 版面提取](../../src/utils/pdfLayout.ts) | 每页最多 4,000 个文本片段、2,000 条图形线索、100,000 个绘制操作、1,024 个结构节点。全篇最多 120,000 个布局元素。超限时记录警告，限制布局分析，保留逐页全文和上下文页图 |
 | [PDF 对象分析](../../src/utils/pdfFigures.ts) | 每页至多 48 个候选对象。图注超过该上限时跳过该页对象分组，保留阅读材料 |
@@ -34,6 +36,8 @@
 | [论文摘要存储](../../electron/db/documentSummary.ts) | 材料、任务和解析报告分别存储，每条 JSON 负载至多 96 MiB。保存素材时核对格式、文件签名和大小 |
 | [实时来源](../../electron/liveWebSource.ts) | 稳定性检查限 8 秒，顶层 HTML 最多 8 MiB。网页问答和摘要共用的解析器另限 200,000 个节点、深度 512 |
 | [网页摘要图片](../../electron/webSummaryCapture.ts) | 材料采集限 30 秒。PNG、JPEG、WebP 每张最多 16,000,000 像素和 12 MiB，去重后至多 120 张、共 48 MiB。[临时任务](../../electron/webSummaryTasks.ts) 默认 16 分钟过期 |
+
+`retrieveSag2` 按字段优先采用 `sag2Strategy`。未指定 `maxRounds` 时沿用显式传入的 `maxHops`。未指定 `kPrime` 时，显式传入的 `maxPassages` 同时限制每批选择数和跨轮累计证据数。
 
 ## 网页与本地内容
 

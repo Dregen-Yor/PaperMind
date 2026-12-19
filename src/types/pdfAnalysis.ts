@@ -52,6 +52,8 @@ export interface PdfContentBlock {
   text: string
   memberIds: string[]
   objectId?: string
+  /** Logical natural paragraph ID linking physical blocks across column/page continuations. */
+  paragraphId?: string
 }
 
 export interface PdfObject {

@@ -27,7 +27,7 @@
 .markdown-document-body :is(h1, h2, h3, h4, h5, h6) { margin-top: 1.8em; scroll-margin-top: 24px; }
 .markdown-document-body p { margin-bottom: 1em; }
 .markdown-document-body :is(pre, table, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-.markdown-document-body a[data-document-href] { cursor: pointer; text-decoration: underline; text-underline-offset: .18em; }
+.markdown-document-body a[data-document-href], .markdown-document-body a[data-document-target] { cursor: pointer; text-decoration: underline; text-underline-offset: .18em; }
 .markdown-document-body a[aria-disabled] { color: var(--text-secondary); text-decoration: underline dotted; }
 .markdown-document-body img { display: inline-block; vertical-align: middle; }
 .markdown-document-body .document-image-unavailable { color: var(--text-secondary); font-size: .9em; }

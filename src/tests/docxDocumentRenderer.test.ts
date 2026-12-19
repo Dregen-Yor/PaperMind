@@ -368,5 +368,69 @@ describe('DOCX render policy', () => {
     expect(tree.querySelector('a')!.getAttribute('data-document-href')).toBe('https://example.org/a')
     expect(tree.querySelector('img')!.getAttribute('src')).toBe('data:image/png;base64,AAAA')
     expect(tree.querySelector('math')).not.toBeNull()
+    expect(tree.querySelector('.docx-textbox p')!.textContent).toBe('f')
+  })
+
+  it('reconstructs VML textbox paragraphs safely without duplicating search or promoting foreign namespaces', async () => {
+    fake(container => {
+      container.innerHTML = '<section class="docx">'
+        + '<header><p><span><svg><rect width="10" height="10"/><foreignObject><p>Header Box</p></foreignObject></svg></span></p></header>'
+        + '<article>'
+        + '<p>Outer prose <span><svg><g><foreignObject><style>.docx{background:url(https://evil.test/s)}</style>'
+        + '<script>evil()</script><img src="https://evil.test/track.png" onerror="evil()">'
+        + '<p data-document-anchor="forged" onclick="evil()" style="color:green;background:url(https://evil.test/b)">First Box <a href="https://evil.test/l">Link Text</a></p>'
+        + '<svg><foreignObject><p>Nested Foreign</p></foreignObject></svg></foreignObject></g></svg></span>'
+        + '<span><svg><foreignObject><p style="text-align: center">Second Box</p></foreignObject></svg></span></p>'
+        + '<p><span><svg><foreignObject><p>Direct Child Box</p></foreignObject></svg></span></p>'
+        + '</article></section>'
+      // Inject an SVG-namespace element literally named "p" inside a foreignObject to verify namespace rejection.
+      const directFo = container.querySelectorAll('foreignObject')[3]
+      const svgP = document.createElementNS('http://www.w3.org/2000/svg', 'p')
+      svgP.textContent = 'SVG Namespace Spoof'
+      directFo.appendChild(svgP)
+    })
+    const adapter = await open()
+    const html = shadowHtml()
+    expect(html).not.toMatch(/foreignobject|<script|evil\.test|onclick|onerror|data-document-anchor="forged"|Nested Foreign|SVG Namespace Spoof|<a\b/i)
+    // Sibling SVG geometry survives, and direct-child foreignObject SVG retains an inert element for rAF getBBox().
+    expect(shadow().querySelector('header svg rect')).not.toBeNull()
+    expect(shadow().querySelectorAll('article svg')[2].firstElementChild).not.toBeNull()
+    expect(shadow().querySelector('header')?.textContent).toContain('Header Box')
+    // Header textbox stays excluded from body search; multiple sibling SVG textboxes preserve exact document order.
+    expect(await adapter.search('Header Box')).toEqual([])
+    expect((await adapter.search('Box')).map(r => r.text)).toEqual([
+      'First Box Link Text',
+      'Second Box',
+      'Direct Child Box',
+    ])
+    expect((await adapter.search('Outer prose')).map(r => r.text)).toEqual(['Outer prose'])
+    // Unsafe url() style is rejected outright before copying; safe style survives.
+    const firstBoxP = Array.from(shadow().querySelectorAll('.docx-textbox p')).find(p => p.textContent?.includes('First Box'))!
+    const secondBoxP = Array.from(shadow().querySelectorAll('.docx-textbox p')).find(p => p.textContent === 'Second Box')!
+    expect(firstBoxP.getAttribute('style')).toBeNull()
+    expect((secondBoxP as HTMLElement).style.textAlign).toBe('center')
+  })
+
+  it('reconstructs Word tables inside VML textboxes safely without discarding cell text', async () => {
+    fake(container => {
+      container.innerHTML = '<section class="docx"><article>'
+        + '<p><span><svg><foreignObject>'
+        + '<p>First paragraph</p>'
+        + '<table onclick="evil()"><tbody><tr><th scope="col" colspan="2">Header Cell</th></tr><tr><td>Cell text</td><td><a href="https://evil.test/t">Cell link</a></td></tr></tbody></table>'
+        + '<p>Last paragraph</p>'
+        + '</foreignObject></svg></span></p>'
+        + '</article></section>'
+    })
+    const adapter = await open()
+    const html = shadowHtml()
+    expect(html).not.toMatch(/foreignobject|onclick|evil\.test|<a\b/i)
+    const table = shadow().querySelector('.docx-textbox table')
+    expect(table).not.toBeNull()
+    expect(table!.querySelector('th')?.getAttribute('colspan')).toBe('2')
+    expect(shadow().textContent).toContain('First paragraph')
+    expect(shadow().textContent).toContain('Cell text')
+    expect(shadow().textContent).toContain('Cell link')
+    expect(shadow().textContent).toContain('Last paragraph')
+    expect((await adapter.search('Cell text')).length).toBeGreaterThan(0)
   })
 })

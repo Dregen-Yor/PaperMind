@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { invalidChoiceFields, mixedQuestions, mockJevChoice } from './fixtures/sag2Decision'
 import { pdfFixture } from './pdfFixture'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs'
@@ -229,6 +230,45 @@ describe('same backup import task before and after IPC boundary changes', () => 
     await cancel(trustedEvent, 'active')
     await expect(running).resolves.toMatchObject({ error: 'JEV 请求已取消。' })
     expect(appPath.jevFetch.mock.calls[1][1]?.signal?.aborted).toBe(true)
+  })
+
+  it('returns reconstructed mixed JEV answers across IPC with optional confidence', async () => {
+    const request = appPath.handlers.get('jev:request')!
+    const config = { mode: 'jev', baseUrl: 'http://localhost:11434', model: 'm', apiKey: '' }
+    const body = JSON.stringify({ model: 'm', state: {}, questions: mixedQuestions })
+    for (const confidence of [undefined, 0, 1]) {
+      const choice = mockJevChoice('no', mixedQuestions.audit.criteria, confidence)
+      appPath.jevFetch.mockResolvedValueOnce(Response.json({
+        answers: { audit: { ...choice, extra: 'private' }, p_0: { type: 'noul', noul: 0.25 } },
+      }))
+      await expect(request(trustedEvent, 'mixed', config, body)).resolves.toStrictEqual({
+        scores: [['p_0', 0.25]],
+        choices: [['audit', {
+          choice: 'no', probabilities: { yes: 0, no: 1 },
+          ...(confidence === undefined ? {} : { confidence }),
+        }]],
+      })
+    }
+  })
+
+  it('rejects malformed or oversized mixed answers atomically without exposing upstream text', async () => {
+    const request = appPath.handlers.get('jev:request')!
+    const config = { mode: 'jev', baseUrl: 'http://localhost:11434', model: 'm', apiKey: '' }
+    const send = (query = 'query') => request(trustedEvent, 'audit', config, JSON.stringify({
+      model: 'm', state: { query }, questions: mixedQuestions,
+    }))
+    const valid = mockJevChoice('yes', mixedQuestions.audit.criteria)
+    for (const fields of invalidChoiceFields) {
+      appPath.jevFetch.mockResolvedValueOnce(Response.json({
+        answers: { p_0: { type: 'noul', noul: 1 }, audit: { ...valid, ...fields, message: 'private paper' } },
+      }))
+      await expect(send()).resolves.toEqual({ error: 'JEV 响应协议错误。' })
+    }
+    const calls = appPath.jevFetch.mock.calls.length
+    await expect(send('汉'.repeat(16 * 1024))).resolves.toEqual({ error: 'JEV 请求体超过 48 KiB。' })
+    expect(appPath.jevFetch).toHaveBeenCalledTimes(calls)
+    appPath.jevFetch.mockResolvedValueOnce(Response.json({ padding: 'x'.repeat(64 * 1024) }))
+    await expect(send()).resolves.toEqual({ error: 'JEV 响应体超过 64 KiB。' })
   })
 
   it('rejects every registered privileged channel before dispatch for unknown windows or child frames', () => {

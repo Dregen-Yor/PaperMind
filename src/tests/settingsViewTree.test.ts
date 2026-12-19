@@ -65,7 +65,9 @@ describe('SAG2 settings', () => {
     expect(store.sag2DecisionConfig.mode).toBe('chat')
     expect(window.db.settings.set).not.toHaveBeenCalledWith(SAG2_DECISION_CONFIG_KEY, expect.anything())
 
-    const probe = vi.spyOn(systemOne, 'probeSystemOne').mockResolvedValue('系统网络策略为代理。')
+    const probe = vi.spyOn(systemOne, 'probeSystemOneCapabilities').mockResolvedValue({
+      noul: true, choice: true, errors: {}, detail: '系统网络策略为代理。',
+    })
     await wrapper.get('[data-test="sag2-probe"]').trigger('click')
     await flushPromises()
     expect(probe).toHaveBeenCalledWith({
@@ -75,6 +77,12 @@ describe('SAG2 settings', () => {
     expect(wrapper.text()).toContain('问题和候选段落将发送至')
     expect(wrapper.get('.jev-result').text()).toContain('连接成功')
     expect(wrapper.get('.jev-result').text()).toContain('代理')
+    probe.mockResolvedValueOnce({ noul: true, choice: false, errors: { choice: 'JEV 响应协议错误。' } })
+    await wrapper.get('[data-test="sag2-probe"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.jev-result.error').text()).toContain('noul 测试通过，四选项 choice 证据审核测试失败')
+    expect(wrapper.text()).not.toContain('连接成功')
+    expect(store.sag2DecisionConfig.mode).toBe('chat')
     probe.mockRejectedValueOnce(new Error('JEV 访问被拒绝（HTTP 403）。'))
     await wrapper.get('[data-test="sag2-probe"]').trigger('click')
     await flushPromises()
@@ -111,7 +119,7 @@ describe('SAG2 settings', () => {
     expect(store.sag2DecisionStatus).toBe('ready')
     await store.updateProfile(id, { baseUrl: 'https://example.com/v1' })
     expect(store.sag2DecisionStatus).toBe('missing-key')
-    const probe = vi.spyOn(systemOne, 'probeSystemOne').mockResolvedValue(undefined)
+    const probe = vi.spyOn(systemOne, 'probeSystemOneCapabilities').mockResolvedValue({ noul: true, choice: true, errors: {} })
     await wrapper.get('[data-test="sag2-probe"]').trigger('click')
     expect(probe).not.toHaveBeenCalled()
     expect(wrapper.get('.jev-result').text()).toContain('不可用')

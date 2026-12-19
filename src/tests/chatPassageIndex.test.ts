@@ -1,3 +1,4 @@
+import { auditByText } from './fixtures/sag2Decision'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useChatStore } from '../stores/chat'
@@ -13,7 +14,7 @@ vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({ GlobalWorkerOptions: {} }))
 vi.mock('../utils/pdfAnalysisExtractor', () => ({ extractPdfAnalysis: vi.fn() }))
 vi.mock('../utils/transformersEmbedder', () => ({ createTransformersEmbedder: vi.fn() }))
 const records = new Map<string, { indexJson: string; pagesJson: string }>()
-function mockCompletion(answer: string | string[], selectedIds = ['p1-0']) {
+function mockCompletion(answer: string | string[], selectMatch: string | string[] | null = 'Lasers succeed.') {
   global.fetch = vi.fn(async (_url: string, init: RequestInit) => {
     const body = JSON.parse(init.body as string)
     if (body.stream) {
@@ -21,11 +22,17 @@ function mockCompletion(answer: string | string[], selectedIds = ['p1-0']) {
       return { ok: true, status: 200, body: new Response(chunks.join('') + 'data: [DONE]\n\n').body }
     }
     const prompt: string = body.messages.at(-1).content
-    const content = prompt.startsWith('Based on the following conversation')
-      ? 'lasers'
-      : prompt.startsWith('Expand the question')
-        ? '["lasers","method","激光"]'
-        : JSON.stringify({ selectedIds, sufficient: true, bridgeTerms: [] })
+    let content: string
+    if (prompt.startsWith('Based on the following conversation')) {
+      content = 'lasers'
+    } else if (prompt.startsWith('Expand the question')) {
+      content = '["lasers","method","激光"]'
+    } else if (prompt.startsWith('Prepare a retrieval plan')) {
+      content = '{"standaloneQuery":"lasers","lexicalVariants":["lasers","method"]}'
+    } else {
+      content = auditByText(prompt, text => selectMatch !== null
+        && [selectMatch].flat().some(match => text.includes(match)))
+    }
     return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) }
   }) as unknown as typeof fetch
 }
@@ -42,6 +49,7 @@ beforeEach(() => {
   vi.mocked(window.db.document.readPdfSource).mockResolvedValue('PDF')
   vi.mocked(window.db.index.get).mockImplementation(async id => records.get(id) ?? null as any)
   vi.mocked(window.db.index.set).mockImplementation(async (id, indexJson, pagesJson) => { records.set(id, { indexJson, pagesJson }) })
+  vi.mocked(window.db.documentStructure.get).mockResolvedValue(null)
   vi.mocked(window.db.settings.get).mockResolvedValue(null)
   vi.mocked(window.db.chat.listConversations).mockResolvedValue([])
   mockCompletion('Answer')
@@ -58,7 +66,7 @@ describe('SAG2 product index lifecycle', () => {
     expect(a.papers[0].passageIndex).toBeUndefined()
     expect(a.papers[0].semantic).toBeUndefined()
     expect(extractPdfAnalysis).toHaveBeenCalledTimes(1)
-    expect(JSON.parse(records.get('p')!.indexJson).version).toBe('sag2-v3')
+    expect(JSON.parse(records.get('p')!.indexJson).version).toBe('sag2-v4')
   })
   it('deduplicates concurrent import and question builds', async () => {
     const store = useChatStore()
@@ -95,14 +103,50 @@ describe('SAG2 product index lifecycle', () => {
     await store.indexPaper('p')
     expect(store.indexedPapers.has('p')).toBe(true)
   })
-  it('reuses persisted indexes across store instances without PDF parsing', async () => {
-    const { index, pages } = buildSag2Document(analysisFromExtractedPdf({ documentId: 'p', sourceHash: 'a'.repeat(64) }, ek5Doc))
+  it('reuses persisted indexes across store instances without PDF parsing when canonical structure cache is present', async () => {
+    const analysis = analysisFromExtractedPdf({ documentId: 'p', sourceHash: 'a'.repeat(64) }, ek5Doc)
+    const { index, pages } = buildSag2Document(analysis)
     records.set('p', { indexJson: JSON.stringify(index), pagesJson: JSON.stringify(pages) })
+    vi.mocked(window.db.documentStructure.get).mockResolvedValue(analysis)
     await useChatStore().indexPaper('p')
     setActivePinia(createPinia())
     useChatStore().chatProfile.apiKey = 'test'
     await useChatStore().indexPaper('p')
     expect(extractPdfAnalysis).not.toHaveBeenCalled()
+  })
+
+  it('rebuilds a restored index independently when document_structures cache is absent', async () => {
+    const analysis = analysisFromExtractedPdf({ documentId: 'p', sourceHash: 'a'.repeat(64) }, ek5Doc)
+    const { index, pages } = buildSag2Document(analysis)
+    records.set('p', { indexJson: JSON.stringify(index), pagesJson: JSON.stringify(pages) })
+    vi.mocked(window.db.documentStructure.get).mockResolvedValueOnce(null)
+    await useChatStore().indexPaper('p')
+    expect(extractPdfAnalysis).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects a backup-restored index with empty document sourceHash and absent structure cache', async () => {
+    const analysis = analysisFromExtractedPdf({ documentId: 'p', sourceHash: 'a'.repeat(64) }, ek5Doc)
+    const { index, pages } = buildSag2Document(analysis)
+    records.set('p', { indexJson: JSON.stringify(index), pagesJson: JSON.stringify(pages) })
+    vi.mocked(window.db.document.get).mockResolvedValueOnce({
+      id: 'p', title: 'Restored', type: 'pdf', knowledgeBaseId: 'default', creators: [], description: '',
+      year: 0, tags: [], status: 'unread', sourceName: 'p.pdf', sourceHash: '', sourceSize: 0, addedAt: 0, updatedAt: 0,
+    })
+    vi.mocked(window.db.documentStructure.get).mockResolvedValueOnce(null)
+    vi.mocked(window.db.document.readPdfSource).mockResolvedValueOnce(null)
+    await expect(createSag2Store().load('p')).rejects.toThrow()
+    expect(extractPdfAnalysis).not.toHaveBeenCalled()
+  })
+
+  it('upgrades a cached sag2-v3 index to sag2-v4 using validated document_structures without re-extracting PDF', async () => {
+    const analysis = analysisFromExtractedPdf({ documentId: 'p', sourceHash: 'a'.repeat(64) }, ek5Doc)
+    const { index, pages } = buildSag2Document(analysis)
+    const v3Stub = { ...index, version: 'sag2-v3' }
+    records.set('p', { indexJson: JSON.stringify(v3Stub), pagesJson: JSON.stringify(pages) })
+    vi.mocked(window.db.documentStructure.get).mockResolvedValue(analysis)
+    await useChatStore().indexPaper('p')
+    expect(extractPdfAnalysis).not.toHaveBeenCalled()
+    expect(JSON.parse(records.get('p')!.indexJson).version).toBe('sag2-v4')
   })
   it('rebuilds damaged records and never revives deleted cache entries', async () => {
     const store = useChatStore()
@@ -294,7 +338,7 @@ describe('SAG2 product index lifecycle', () => {
     const target = conv.messages.at(-1)!
     const sources = target.sources
     vi.mocked(window.db.chat.updateMessage).mockClear()
-    mockCompletion(['\n[S', '999] '], ['p0-0'])
+    mockCompletion(['\n[S', '999] '], 'Our method uses lasers.')
 
     await expect(store.continueMessage(conv.id, target.id)).rejects.toThrow('有效回答')
 

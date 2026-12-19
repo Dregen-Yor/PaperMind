@@ -66,17 +66,47 @@ export function validateStructuredDocument(
   const blocksById = new Map<string, PdfContentBlock>()
   const objectIds = new Set<string>()
   const blocks: PdfContentBlock[] = []
+  const seenTextBlockMemberIds = new Set<string>()
+  const seenVisualBlockMemberIds = new Set<string>()
+  const seenTextRunIds = new Set<string>()
+  let prevPage = -1
 
   for (const raw of structure.blocks) {
     if (!raw || typeof raw !== 'object') return false
     const block = raw as PdfContentBlock
     if (!isBoundedString(block.id, 128, false) || blocksById.has(block.id)) return false
     if (!Number.isInteger(block.page) || block.page < 0 || block.page >= pageCount) return false
+    if (block.page < prevPage) return false
+    prevPage = block.page
     if (!validEvidenceRegion(block.box)) return false
     if (!BLOCK_KINDS.has(block.kind)) return false
     if (!isBoundedString(block.text, MAX_STRING_LENGTH, true)) return false
     if (!Array.isArray(block.memberIds) || !block.memberIds.every(id => isBoundedString(id, 128, false))) return false
+    // Enforce exclusive text-run ownership within and across physical blocks while allowing
+    // overlapping figure/table objects to share graphic element IDs.
+    const isVisualBlock = block.kind === 'figure' || block.kind === 'table'
+    const blockLocalIds = new Set<string>()
+    for (const memberId of block.memberIds) {
+      if (blockLocalIds.has(memberId)) return false
+      blockLocalIds.add(memberId)
+      const isExplicitTextRun = /-t\d+$/.test(memberId)
+      if (isExplicitTextRun) {
+        if (seenTextRunIds.has(memberId)) return false
+        seenTextRunIds.add(memberId)
+      }
+      if (!isVisualBlock) {
+        if (seenTextBlockMemberIds.has(memberId) || seenVisualBlockMemberIds.has(memberId)) return false
+        seenTextBlockMemberIds.add(memberId)
+      } else {
+        if (seenTextBlockMemberIds.has(memberId)) return false
+        seenVisualBlockMemberIds.add(memberId)
+      }
+    }
     if (block.objectId !== undefined && !isBoundedString(block.objectId, 128, false)) return false
+    if (block.paragraphId !== undefined
+      && (block.kind !== 'paragraph' || !isBoundedString(block.paragraphId, 128, false) || !/^P[1-9]\d*$/.test(block.paragraphId))) {
+      return false
+    }
     blocksById.set(block.id, block)
     blocks.push(block)
   }

@@ -16,7 +16,7 @@ export function createJevClient(send: JevFetch, resolveProxy?: (url: string) => 
         const result = await requestJev(config, body, controller.signal, (url, init) => {
           // Only the synthetic probe needs diagnostics. Never expose proxy addresses
           // or delay the request waiting for a PAC lookup.
-          if (resolveProxy && Object.hasOwn(JSON.parse(body).questions, 'probe')) {
+          if (resolveProxy && Object.keys(JSON.parse(body).questions).join() === 'probe') {
             void resolveProxy(url).then(policy => {
               if (!policy) return
               proxyPolicy = policy === 'DIRECT' ? 'direct' : policy.includes('DIRECT') ? 'mixed' : 'proxy'

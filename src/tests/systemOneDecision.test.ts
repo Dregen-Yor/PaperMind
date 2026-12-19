@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SAG2_DECISION_CONFIG, normalizeSystemOneBaseUrl } from '../utils/sag2/decisionConfig'
-import { createSystemOneDecision, probeSystemOne } from '../utils/sag2/systemOneDecision'
+import { requestJev } from '../utils/sag2/jevTransport'
+import { invalidChoiceFields, mixedQuestions, mockJevChoice } from './fixtures/sag2Decision'
+import { createSystemOneDecision, probeSystemOne, probeSystemOneCapabilities } from '../utils/sag2/systemOneDecision'
 
 const config = { ...DEFAULT_SAG2_DECISION_CONFIG, mode: 'jev' as const, apiKey: 'secret' }
 const passages = Array.from({ length: 6 }, (_, i) => ({
@@ -149,5 +151,85 @@ describe('System One', () => {
     await checked
     await expect(probeSystemOne(config, { signal: controller.signal, fetchImpl })).rejects.toThrow('已取消')
     expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('System One choice protocol', () => {
+  const serialize = (questions: object, query = '') => JSON.stringify({ model: config.model, state: { query }, questions })
+  const body = serialize(mixedQuestions)
+  const choice = mockJevChoice('yes', mixedQuestions.audit.criteria)
+  const send = (answers: object) => requestJev(config, body, new AbortController().signal, async () => response(answers))
+
+  it.each([undefined, 0, 1])('accepts confidence %s and strips upstream metadata', async confidence => {
+    const audit = mockJevChoice('yes', mixedQuestions.audit.criteria, confidence)
+    const result = await send({ audit: { ...audit, debug: 'private' }, p_0: noul(0), unrelated: noul(1) })
+    expect(result).toStrictEqual({
+      scores: [['p_0', 0]],
+      choices: [['audit', {
+        choice: 'yes', probabilities: { yes: 1, no: 0 },
+        ...(confidence === undefined ? {} : { confidence }),
+      }]],
+    })
+  })
+
+  it.each(invalidChoiceFields)('rejects malformed choice %j', async fields => {
+    await expect(send({ audit: { ...choice, ...fields, debug: 'private' }, p_0: noul(1) }))
+      .resolves.toEqual({ error: 'JEV 响应协议错误。' })
+  })
+
+  it('requires every question to be answered with its own requested type', async () => {
+    for (const answers of [{ p_0: noul(1) }, { audit: choice }, { audit: choice, p_0: choice }]) {
+      await expect(send(answers)).resolves.toEqual({ error: 'JEV 响应协议错误。' })
+    }
+    await expect(send({ audit: { ...choice, probabilities: { yes: 0.7, no: 0.3009 } }, p_0: noul(1) }))
+      .resolves.toHaveProperty('choices')
+  })
+
+  it('rejects malformed choice questions before sending', async () => {
+    const fetchImpl = vi.fn()
+    for (const fields of [
+      { criteria: {} }, { criteria: [] }, { criteria: { yes: '' } }, { criteria: { yes: 1 } },
+      { instructions: ' ' }, { instructions: null }, { type: 'score' },
+    ]) {
+      const request = serialize({ audit: { ...mixedQuestions.audit, ...fields } })
+      await expect(requestJev(config, request, new AbortController().signal, fetchImpl))
+        .resolves.toEqual({ error: 'JEV 请求格式无效。' })
+    }
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('measures the full UTF-8 request and bounded response at both byte limits', async () => {
+    const signal = new AbortController().signal
+    const size = (text: string) => new TextEncoder().encode(text).length
+    const prefix = '汉'.repeat(1000)
+    const query = prefix + 'a'.repeat(48 * 1024 - size(serialize(mixedQuestions, prefix)))
+    const answers = { audit: choice, p_0: noul(1) }
+    const json = JSON.stringify({ answers })
+    const full = json.padEnd(64 * 1024)
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(full))
+      .mockResolvedValueOnce(new Response(full + ' '))
+    const request = serialize(mixedQuestions, query)
+    await expect(requestJev(config, request, signal, fetchImpl)).resolves.toHaveProperty('choices')
+    await expect(requestJev(config, request + ' ', signal, fetchImpl)).resolves.toEqual({ error: 'JEV 请求体超过 48 KiB。' })
+    await expect(requestJev(config, request, signal, fetchImpl)).resolves.toEqual({ error: 'JEV 响应体超过 64 KiB。' })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([true, false])('probes noul and choice independently with synthetic data (choice supported = %s)', async supported => {
+    const fourWay = mockJevChoice('just_right', {
+      just_right: 'complete', insufficient: 'missing', overflow: 'excess', insufficient_and_overflow: 'both',
+    })
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response({ probe: noul(1) }))
+      .mockResolvedValueOnce(supported ? response({ probe: fourWay }) : new Response('private', { status: 400 }))
+    const result = await probeSystemOneCapabilities(config, { fetchImpl })
+    expect(result).toMatchObject({ noul: true, choice: supported })
+    if (!supported) expect(result.errors.choice).toContain('HTTP 400')
+    expect(JSON.stringify(result)).not.toContain('private')
+    const requests = fetchImpl.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
+    expect(requests.map(r => r.questions.probe.type)).toEqual(['noul', 'choice'])
+    expect(Object.keys(requests[1].questions.probe.criteria).sort()).toEqual(Object.keys(fourWay.probabilities).sort())
+    for (const request of requests) expect(request.state).toEqual({ p_0: 'Water freezes at 0 °C.' })
   })
 })
